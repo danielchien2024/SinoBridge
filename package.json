@@ -1,0 +1,19 @@
+{
+  "name": "sinobridge",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Context-aware bilingual AI assistant for WhatsApp groups (PT-BR / ZH-CN).",
+  "type": "module",
+  "engines": {
+    "node": ">=26.0.0"
+  },
+  "scripts": {
+    "test": "node --test \"test/**/*.test.ts\"",
+    "typecheck": "tsc --noEmit"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/danielchien2024/SinoBridge.git"
+  },
+  "license": "UNLICENSED"
+}
