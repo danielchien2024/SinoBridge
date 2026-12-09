@@ -15,5 +15,9 @@
     "type": "git",
     "url": "https://github.com/danielchien2024/SinoBridge.git"
   },
-  "license": "UNLICENSED"
+  "license": "UNLICENSED",
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "typescript": "7.0.2"
+  }
 }
