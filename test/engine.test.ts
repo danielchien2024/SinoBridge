@@ -540,4 +540,34 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     );
     assert.equal(llm.expandCalls.length, 1);
   });
+
+  it('retries truncated Gemini responses with doubled maxOutputTokens and appends notice if still truncated', async () => {
+    const { engine, wa, llm, store, groupId } = setup({ GEMINI_MAX_ATTEMPTS: '2', GEMINI_MAX_OUTPUT_TOKENS: '1024' });
+
+    // Case 1: first attempt truncated -> retries with doubled maxOutputTokens (2048 -> 4096) and succeeds cleanly.
+    let call = 0;
+    const seenCaps: number[] = [];
+    llm.onRespond = async (input) => {
+      call++;
+      seenCaps.push(input.maxOutputTokens);
+      if (call === 1) return { text: 'Trecho cortado...', truncated: true, usage: { inputTokens: 300, outputTokens: 2048 } };
+      return { text: 'Resposta completa após retry.', truncated: false, usage: { inputTokens: 300, outputTokens: 600 } };
+    };
+
+    const r1 = await engine.onMessage(
+      groupMsg(groupId, { messageId: 'tr_ok', sender: { jid: '5511999991111@s.whatsapp.net' }, text: '@SinoBridge explique tudo' }),
+    );
+    assert.equal(r1.status, 'replied');
+    assert.deepEqual(seenCaps, [2048, 4096]);
+    assert.equal(wa.sent.at(-1)?.text, 'Resposta completa após retry.');
+
+    // Case 2: still truncated on final attempt -> appends localized notice so user knows it was cut off.
+    llm.onRespond = async () => ({ text: 'Parcial ainda...', truncated: true, usage: { inputTokens: 300, outputTokens: 4096 } });
+    const r2 = await engine.onMessage(
+      groupMsg(groupId, { messageId: 'tr_warn', sender: { jid: '5511999991111@s.whatsapp.net' }, text: '@SinoBridge resuma tudo' }),
+    );
+    assert.equal(r2.status, 'replied');
+    assert.ok(wa.sent.at(-1)?.text.includes('limite de tamanho'));
+    if (r2.status === 'replied') assert.equal(store.getRequest(r2.requestId)?.statusReason, 'truncated');
+  });
 });

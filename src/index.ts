@@ -34,7 +34,7 @@ export { toIndexText, extractTerms, buildFtsQuery } from './memory/search.ts';
 export { retrieveContext } from './memory/retrieval.ts';
 export type { RetrievalConfig, RetrievalInput, RetrievedContext } from './memory/retrieval.ts';
 
-export { costMicros, priceFor, microsToUsd, usdToMicros, UnknownModelPriceError } from './budget/pricing.ts';
+export { costMicros, effectiveMaxOutputTokens, priceFor, microsToUsd, usdToMicros, UnknownModelPriceError } from './budget/pricing.ts';
 export type { ModelPrice, PriceTable, TokenUsage } from './budget/pricing.ts';
 export { BudgetLedger, budgetPeriod } from './budget/ledger.ts';
 export type { BudgetConfig, BudgetDenyReason, BudgetSnapshot, ReserveInput, ReserveResult, SettleResult } from './budget/ledger.ts';
@@ -55,3 +55,18 @@ export type { GeminiAdapterOptions, GeminiModelsClient } from './ai/gemini.ts';
 export { DEFAULT_GEMINI_PRICING, STEADY_STATE_2027_PRICING, resolvePricingTable, thinkingConfigFor } from './ai/models.ts';
 export type { GeminiThinkingLevel } from './ai/models.ts';
 export { PROMPT_VERSION, RESPOND_SYSTEM_PROMPT, TRANSCRIBE_SYSTEM_PROMPT, EXPAND_QUERY_SYSTEM_PROMPT, buildRespondUserPrompt } from './ai/prompts.ts';
+
+export { createSqliteAuthState } from './whatsapp/auth-store.ts';
+export type { SqliteAuthHandle } from './whatsapp/auth-store.ts';
+export { InMemoryMediaCache } from './whatsapp/media-cache.ts';
+export {
+  buildPersonRef,
+  extractIdentityRefFromLidMapping,
+  extractIdentityRefsFromContacts,
+  extractIdentityRefsFromKey,
+  normalizeCall,
+  normalizeGroupParticipants,
+  normalizeMessage,
+} from './whatsapp/normalize.ts';
+export { BaileysAdapter } from './whatsapp/baileys-adapter.ts';
+export type { BaileysAdapterOptions, BaileysEngineHooks, BaileysSocketLike, ConnectionPhase } from './whatsapp/baileys-adapter.ts';

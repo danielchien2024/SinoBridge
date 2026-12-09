@@ -40,38 +40,37 @@ Cada fase só começa após **aprovação explícita** do responsável pelo proj
 - Deduplicação, isolamento entre conversas, busca de termos chineses curtos (1–2 caracteres) e recuperação entre idiomas validados em testes.
 - Controle de orçamento impede ultrapassar US\$ 2/dia ou US\$ 20/mês (mensal prevalece), inclusive sob concorrência, transcrição passiva e retries; alerta mensal dispara uma única vez aos US\$ 15.
 
-## Fase 2 — Adaptador Gemini ✅ (validada em `feat/phase-2-gemini`, aguardando aprovação)
+## Fase 2 — Adaptador Gemini ✅ (aprovada e integrada em `main`)
 
 - [x] Instalação de `@google/genai@3.8.0` e implementação de `GeminiLlmAdapter` sobre `LlmPort` (detecção de truncamento `MAX_TOKENS`, contabilização de tokens de áudio/thinking, fallback conservador sem `usageMetadata` e `GEMINI_THINKING_LEVEL` configurável)
 - [x] Prompts versionados (`2026-12-09.4`) em `src/ai/prompts.ts` reforçando a identidade de intérprete contextual objetivo para grupos profissionais (aduana/comex, jurídico, contábil, técnico) e de amigos, preservando valores, prazos, condições, exigências e ressalvas sem repetição desnecessária
-- [x] Descoberta de modelos ativos e benchmark real de 6 categorias (`gemini-2.5-flash-lite` [404 aposentado], `gemini-3.1-flash-lite`, `gemini-3.5-flash-lite`, `gemini-3.5-flash`, `gemini-3.8-flash`, `gemini-4-hydrogen`, `gemini-4-neon`) + avaliação empresarial comparando `LOW` × `MEDIUM` × `HIGH` em `gemini-4-hydrogen` (consumo acumulado total: **US\$ 0,62 / US\$ 2,00**)
-- [x] Validação ponta a ponta (`SinoBridgeEngine` + SQLite + `GeminiLlmAdapter`) com 2 áudios reais do WhatsApp (pt-BR e zh-Hans): ingestão silenciosa, transcrição passiva única, reuso 0-token (`/transcrever` e SHA-256 no privado), proteção do perfil em encaminhamentos e recuperação bilíngue fora da janela recente
-- [x] Relatório técnico consolidado em [docs/FASE2_AVALIACAO.md](docs/FASE2_AVALIACAO.md) e CLIs locais `npm run eval`, `npm run eval:models` e `npm run try`
+- [x] Descoberta de modelos ativos e benchmark real de 6 categorias + avaliação empresarial `LOW` × `MEDIUM` × `HIGH` em `gemini-4-hydrogen` (consumo acumulado total: **US\$ 0,62 / US\$ 2,00**)
+- [x] Validação ponta a ponta (`SinoBridgeEngine` + SQLite + `GeminiLlmAdapter`) com 2 áudios reais do WhatsApp (pt-BR e zh-Hans)
+- [x] Relatório consolidado em [docs/FASE2_AVALIACAO.md](docs/FASE2_AVALIACAO.md) integrado em `main` (`64547b4`)
 
-**Critérios de aceitação da Fase 2**
-- [x] Avaliações semânticas reais (cenários cotidianos + 7 cenários empresariais: despachante, advogado, contador, engenheiro, síntese conflitante e subtexto diplomático) revisadas qualitativamente.
-- [x] Transcrição fiel e interpretação contextualizada nos áudios reais pt-BR e zh-Hans; reuso via `/transcrever` e encaminhamento idêntico gasta 0 tokens de transcrição.
-- [x] Expansão de consulta recupera mensagens e áudios em chinês a partir de perguntas em português e vice-versa (5/5 + E2E).
-- [x] Decisão fundamentada de modelo único (`gemini-4-hydrogen`, `thinkingLevel=LOW`) dentro do orçamento acumulado (US\$ 0,62 / US\$ 2,00); nenhuma chave em logs ou Git.
+## Fase 3 — Adaptador WhatsApp em modo silencioso 🔄 (implementada em `feat/phase-3-whatsapp`, aguardando pareamento real)
 
-## Fase 3 — Adaptador WhatsApp em modo silencioso (aguardando aprovação)
+- [x] Refinamentos pós-revisão da Fase 2: tratamento de respostas truncadas (`MAX_TOKENS` com retry + aviso localizado), coerência única `effectiveMaxOutputTokens()` entre reserva e geração, e documentação de `GEMINI_THINKING_LEVEL` por operação
+- [x] Estratégia de memória contextual de longo prazo documentada (ADR-009, para validação na Fase 4)
+- [x] Instalação de `baileys@7.2.0` (versão fixa) e `qrcode-terminal@0.12.0` (0 dependências transitivas)
+- [x] `createSqliteAuthState` sobre `node:sqlite` (`<DATA_DIR>/wa-session.db`, isolado de `sinobridge.db`, sem `useMultiFileAuthState` nem addons nativos)
+- [x] `normalize.ts` (mensagens, wrappers ephemeral/viewOnce, áudios, citações, menções, encaminhamentos, LID + `participantAlt`/`remoteJidAlt`, participantes e chamadas) e `InMemoryMediaCache` (zero mídias em disco)
+- [x] `BaileysAdapter` + `src/main.ts` (`npm run start:shadow`): modo silencioso (`WA_SHADOW_MODE=true`), QR no terminal ou código de 8 dígitos (`WA_PAIRING_NUMBER`), reconexão exponencial com guarda contra sockets concorrentes, coleta de `LID ↔ telefone`, recusa de chamadas e testes offline completos
+- [ ] **Pendente (requer pareamento da conta dedicada):** validação real em modo silencioso em grupo de teste (conexão, reconexão, ingestão de texto/áudio, presença/LIDs, recusa de chamadas e saída confirmada de grupo sem autorizador)
 
-- Instalação de `baileys` (versão fixa) e implementação de `BaileysAdapter` sobre `WhatsAppPort`
-- Estado de autenticação do Baileys salvo em SQLite (sem `useMultiFileAuthState`) e pareamento por código/QR
-- Normalização de mensagens (texto, áudio, citações, menções, encaminhamentos), captura de eventos `group-participants.update`, mapeamento `LID ↔ telefone`, reconexão exponencial e `rejectCall`
-- Flag de modo sombra (`SHADOW_MODE=true`): acompanha grupos autorizados, transcreve áudios passivos e valida autorização/chamadas sem enviar respostas em grupos
-
-**Critérios de aceitação**
-- 48 h conectado em grupo de teste: 0 mensagens enviadas indevidamente, 0 duplicatas, sessão restaurada após reinício sem novo pareamento.
-- Grupo sem autorizador não armazena mensagens e é abandonado após confirmação; grupo com incerteza de LID é suspenso sem saída indevida.
+**Critérios de aceitação da Fase 3**
+- `npm run typecheck` e `npm test` passam 100% offline cobrindo `auth-store`, `normalize`, `media-cache`, `BaileysAdapter` e refinamentos de truncamento/orçamento.
+- Em teste real com a conta dedicada (`WA_SHADOW_MODE=true`): 0 mensagens enviadas indevidamente, 0 duplicatas, sessão restaurada após reinício sem novo pareamento, áudios transcritos uma vez com `media_ref=null`.
+- Grupo sem autorizador não armazena mensagens e entra em fluxo de saída confirmada; incerteza de LID suspende sem sair.
 - Ligações 1:1, em grupo e de vídeo recusadas/ignoradas sem travar o processo.
-- Decisão explícita de seguir com Baileys v7 ou acionar Plano B (Whatsmeow) com base em estabilidade medida.
+- Decisão explícita de manter Baileys v7 ou acionar Plano B (Whatsmeow) com base na estabilidade observada no teste real.
 
-## Fase 4 — Experiência completa em grupos e privado (aguardando aprovação)
+## Fase 4 — Experiência completa em grupos/privado e memória de longo prazo (aguardando aprovação)
 
-- Ativação das respostas interativas em grupos autorizados e encaminhamentos no privado
-- Ajuste fino de prompts, formato adaptativo de resposta, citações de autor/data e limites de abuso
-- Avaliação empírica da recuperação de contexto (decisão baseada em dados sobre necessidade ou não de busca semântica/embeddings)
+- Ativação das respostas interativas (`WA_SHADOW_MODE=false`) em grupos autorizados e encaminhamentos no privado
+- Ajuste fino de prompts, formato adaptativo de resposta, citações de autor/data e limites de abuso com tráfego real
+- Validação e implementação incremental da memória contextual de longo prazo (ADR-009: consolidação espaçada de decisões vigentes/substituídas, responsáveis, prazos e pendências com rastreabilidade e uso seletivo de `thinkingLevel=MEDIUM` apenas na consolidação)
+- Avaliação empírica da recuperação (decisão baseada em dados sobre necessidade ou não de busca semântica/embeddings)
 
 **Critérios de aceitação**
 - Menção isolada explica contextualmente a mensagem citada ou anterior; continuidade por resposta ao bot mantém contexto anterior.

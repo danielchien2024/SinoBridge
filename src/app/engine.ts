@@ -1,4 +1,5 @@
 import type { BudgetDenyReason, BudgetLedger, BudgetSnapshot } from '../budget/ledger.ts';
+import { effectiveMaxOutputTokens } from '../budget/pricing.ts';
 import type { Config } from '../config.ts';
 import { checkRate } from '../domain/abuse.ts';
 import { phoneJid } from '../domain/identity.ts';
@@ -7,7 +8,7 @@ import { detectLang, estimateTokens, truncate } from '../domain/text.ts';
 import type { AdminCommand, InboundCall, InboundMessage, Intent, Lang, PersonRef, StoredMessage, TargetRef, TranscriptStatus } from '../domain/types.ts';
 import { retrieveContext } from '../memory/retrieval.ts';
 import type { Store } from '../memory/store.ts';
-import { audioUnavailableReply, budgetExceededReply, errorReply, monthlyAlertMessage, statusReply } from '../ops/replies.ts';
+import { audioUnavailableReply, budgetExceededReply, errorReply, monthlyAlertMessage, statusReply, truncatedNotice } from '../ops/replies.ts';
 import { AuthService } from './auth-service.ts';
 import { LlmError, type Clock, type LlmPort, type Logger, type WhatsAppPort } from './ports.ts';
 import { Transcriber } from './transcriber.ts';
@@ -181,6 +182,11 @@ export class SinoBridgeEngine {
     if (!inserted.inserted) return { status: 'duplicate', messageId: inserted.id };
     // Never let forwarded messages corrupt the sender's own language preference.
     if (!msg.isForwarded && lang !== 'und') this.store.bumpLang(senderId, msg.senderName ?? null, lang, now);
+
+    // Offline catch-up messages are stored in memory (and passive audio queued), never answered interactively.
+    if (msg.offline) {
+      return { status: 'stored_silent', messageId: inserted.id };
+    }
 
     const interaction = classifyInteraction(msg, {
       bot: this.wa.getBotIdentity(),
@@ -426,11 +432,12 @@ export class SinoBridgeEngine {
       expandedTerms,
     });
 
-    // 7. Call LLM with preventive budget reservation & bounded retries.
+    // 7. Call LLM with coherent preventive budget reservation, bounded retries, and truncation handling.
     // Once a direct request has started (admitted), continuation steps & retries complete without mid-flight cutoff.
     const model = this.config.llm.models.respond;
     const estimatedInput =
       this.config.llm.promptOverheadTokens + ctx.estimatedTokens + estimateTokens(instruction) + estimateTokens(triggerMessage.quotedText);
+    let respondMaxOutput = effectiveMaxOutputTokens('respond', this.config.llm.maxOutputTokens, this.config.llm.thinkingLevel);
     const maxAttempts = this.config.llm.maxAttempts;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -441,7 +448,7 @@ export class SinoBridgeEngine {
           model,
           passive: false,
           continuation: requestAdmitted || attempt > 1,
-          estimate: { inputTokens: estimatedInput, outputTokens: this.config.llm.maxOutputTokens },
+          estimate: { inputTokens: estimatedInput, outputTokens: respondMaxOutput },
           ref: `req:${requestId}#${attempt}`,
           now: this.clock.now(),
         });
@@ -478,18 +485,29 @@ export class SinoBridgeEngine {
           ambiguousTarget,
           context: ctx.messages,
           model,
-          maxOutputTokens: this.config.llm.maxOutputTokens,
+          maxOutputTokens: respondMaxOutput,
         });
 
         const settled = this.budget.settle(reservation.id, model, out.usage, this.clock.now());
         totalCostMicros += settled.actualMicros;
         if (settled.monthlyAlertTriggered) await this.notifyAdminsMonthlyAlert(settled.snapshot);
 
-        const sent = await this.sendAndStoreReply(msg.chatId, out.text, msg.messageId);
+        // If Gemini hit MAX_TOKENS, retry once with doubled output ceiling; if still truncated, append a clear notice.
+        if (out.truncated) {
+          this.log.warn('request.response_truncated', { requestId, chatId: msg.chatId, attempt, maxOutputTokens: respondMaxOutput });
+          if (attempt < maxAttempts && respondMaxOutput < 8192) {
+            respondMaxOutput = Math.min(8192, respondMaxOutput * 2);
+            continue;
+          }
+        }
+
+        const finalText = out.truncated ? `${out.text}${truncatedNotice(responseLang)}` : out.text;
+        const sent = await this.sendAndStoreReply(msg.chatId, finalText, msg.messageId);
         this.store.finishRequest(
           requestId,
           {
             status: 'done',
+            reason: out.truncated ? 'truncated' : null,
             targetMessageId: target?.id ?? null,
             responseLang,
             responseMessageId: sent.id,
@@ -505,8 +523,9 @@ export class SinoBridgeEngine {
           intent,
           responseLang,
           sourceCount: ctx.sourceIds.length,
+          truncated: out.truncated === true,
           costMicros: totalCostMicros,
-          reply: out.text,
+          reply: finalText,
         });
         return { status: 'replied', requestId, responseWaId: sent.waId, responseLang, sources: ctx.sourceIds, costMicros: totalCostMicros };
       } catch (err) {
@@ -567,6 +586,7 @@ export class SinoBridgeEngine {
     continuation: boolean,
   ): Promise<{ terms: string[]; costMicros: number; admitted: boolean }> {
     const model = this.config.llm.models.expand;
+    const expandMaxOutput = effectiveMaxOutputTokens('expand', this.config.llm.maxOutputTokens, this.config.llm.thinkingLevel);
     let reservation;
     try {
       reservation = this.budget.reserve({
@@ -574,7 +594,7 @@ export class SinoBridgeEngine {
         model,
         passive: false,
         continuation,
-        estimate: { inputTokens: estimateTokens(text) + 150, outputTokens: 128 },
+        estimate: { inputTokens: estimateTokens(text) + 150, outputTokens: expandMaxOutput },
         ref: `exp:${requestId}`,
         now: this.clock.now(),
       });
@@ -584,7 +604,7 @@ export class SinoBridgeEngine {
     if (!reservation.ok) return { terms: [], costMicros: 0, admitted: false };
 
     try {
-      const out = await this.llm.expandQuery({ text, lang, model, maxOutputTokens: 128 });
+      const out = await this.llm.expandQuery({ text, lang, model, maxOutputTokens: expandMaxOutput });
       const settled = this.budget.settle(reservation.id, model, out.usage, this.clock.now());
       if (settled.monthlyAlertTriggered) await this.notifyAdminsMonthlyAlert(settled.snapshot);
       return { terms: out.terms, costMicros: settled.actualMicros, admitted: true };

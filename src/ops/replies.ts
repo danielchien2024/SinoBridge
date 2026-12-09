@@ -39,6 +39,12 @@ export function errorReply(lang: Lang): string {
     : 'Tive uma falha temporária ao processar seu pedido. Tente novamente em instantes.';
 }
 
+export function truncatedNotice(lang: Lang): string {
+  return lang === 'zh'
+    ? '\n\n（提示：回复达到长度上限，可能未完整显示，如需后续请直接回复继续。）'
+    : '\n\n_(Aviso: a resposta atingiu o limite de tamanho e pode estar incompleta — responda pedindo para continuar se precisar do restante.)_';
+}
+
 export function statusReply(input: {
   paused: boolean;
   budget: BudgetSnapshot;

@@ -1,6 +1,6 @@
 # Arquitetura do SinoBridge
 
-> Status: **Fase 1 (núcleo offline) aprovada em `main`; Fase 2 (adaptador Gemini, prompts e validação real com áudios) concluída em `feat/phase-2-gemini` aguardando aprovação.** WhatsApp e Google Cloud seguem bloqueados até aprovação das fases seguintes.
+> Status: **Fases 0, 1 e 2 integradas em `main`; Fase 3 (adaptador WhatsApp Baileys v7 em modo silencioso) implementada em `feat/phase-3-whatsapp`, aguardando pareamento de teste e revisão.** Google Cloud segue bloqueado até aprovação da Fase 5.
 
 ## 1. Visão do produto e requisitos consolidados
 
@@ -69,9 +69,20 @@ src/
     auth-service.ts          # ciclo de vida da autorização, LID↔telefone, saída confirmada
     transcriber.ts           # fila passiva + sob demanda, deduplicação em voo
     engine.ts                # orquestração de mensagens, chamadas, comandos admin, recovery
-  ops/                       # observabilidade e respostas de sistema
+  ops/                       # observabilidade, .env nativo e respostas de sistema
+    env.ts                   # carga nativa de .env via process.loadEnvFile
     logger.ts                # JSON estruturado com redação de conteúdo por padrão
     replies.ts               # mensagens operacionais em pt-BR e zh-Hans
+  ai/                        # adaptador Gemini (@google/genai)
+    models.ts                # catálogo de preços e thinkingConfig por geração
+    prompts.ts               # prompts bilíngues versionados (intérprete contextual)
+    gemini.ts                # GeminiLlmAdapter implementando LlmPort
+  whatsapp/                  # adaptador WhatsApp (Baileys v7.2.0)
+    auth-store.ts            # sessão + chaves Signal em node:sqlite (wa-session.db)
+    media-cache.ts           # cache em memória com TTL para download de áudio (0 arquivos em disco)
+    normalize.ts             # normalização pura de mensagens, LIDs, participantes e chamadas
+    baileys-adapter.ts       # ciclo de vida, reconexão exponencial, QR/código e modo sombra
+  main.ts                    # composição e inicialização (npm start / npm run start:shadow)
 test/                        # suíte node:test 100% offline com fakes
 ```
 
@@ -97,7 +108,11 @@ Reavaliação frente aos requisitos consolidados (grupos comuns, áudios, metada
 | **whatsapp-web.js** (Puppeteer/Chromium) | Emula navegador real | 400+ MB RAM, OOM frequente em `e2-micro` (1 GB), frágil a mudanças de DOM | **Descartada** |
 | **WhatsApp Cloud API** (oficial) | Oficial | Não entra em grupos existentes (só grupos criados pela API com ≤ 8 pessoas e conta verificada) | **Incompatível** |
 
-- **Decisão:** manter **Baileys v7** (versão fixa no `package.json`, nunca autoatualizar) isolado atrás de `WhatsAppPort`, com sessão em SQLite e `markOnlineOnConnect: false`. Se durante os testes silenciosos da Fase 3 o Baileys v7 apresentar instabilidade de sessão ou de LID, trocar apenas o adaptador para uma ponte **Whatsmeow** sem alterar o núcleo.
+- **Decisão:** manter **Baileys v7** (`baileys@7.2.0`, versão fixa, nunca autoatualizar) + `qrcode-terminal@0.12.0` (0 dependências transitivas) isolados atrás de `WhatsAppPort`:
+  - **Sessão isolada em `node:sqlite` (`<DATA_DIR>/wa-session.db`):** substitui `useMultiFileAuthState` sem exigir binários nativos (`better-sqlite3`), evita contenção de escrita com `sinobridge.db` e separa chaves criptográficas Signal dos backups de memória.
+  - **Zero arquivos de mídia em disco:** `InMemoryMediaCache` mantém o envelope `WAMessage` em memória com TTL e limite de itens apenas até o download do áudio para transcrição, descartando-o logo em seguida.
+  - **Modo silencioso/sombra (`WA_SHADOW_MODE=true` por padrão na Fase 3):** executa todo o ciclo real (conexão, autorização por presença, mapeamento LID↔telefone, transcrição passiva, recusa de chamadas e captura offline sem resposta), bloqueando qualquer envio acidental ao WhatsApp.
+  - Se durante o teste real da Fase 3 o Baileys v7 apresentar instabilidade de sessão ou LID, troca-se apenas `src/whatsapp/` para uma ponte **Whatsmeow** sem tocar o núcleo.
 
 ### ADR-004 — Autorização por presença (fail-closed)
 - **Decisão:** substituir lista fixa de grupos por verificação de presença de `AUTHORIZED_NUMBERS` (telefones E.164 e/ou LIDs).
@@ -126,9 +141,21 @@ Reavaliação frente aos requisitos consolidados (grupos comuns, áudios, metada
 
 ### ADR-007 — IA (Gemini API) e controle preventivo de gastos
 - **Decisão:** preferencialmente Gemini API via `@google/genai` (Fase 2), mantendo modelo, `GEMINI_THINKING_LEVEL` e preços configuráveis (`src/ai/models.ts` + overrides em `GEMINI_PRICING_JSON`).
-  - **Seleção validada na Fase 2 (modelo único):** **`gemini-4-hydrogen`** para todas as tarefas (`respond`, `transcribe`, `expand`) com **`GEMINI_THINKING_LEVEL=low`** (ver relatório detalhado em [docs/FASE2_AVALIACAO.md](docs/FASE2_AVALIACAO.md)). A avaliação empresarial `LOW` × `MEDIUM` × `HIGH` confirmou que `LOW` preserva 100% dos valores, prazos, condições, ressalvas e terminologia profissional com metade do custo/latência de `MEDIUM`/`HIGH`. O nível de raciocínio permanece ajustável via `.env` sem complexidade adicional.
+  - **Seleção validada na Fase 2 (modelo único):** **`gemini-4-hydrogen`** para todas as tarefas (`respond`, `transcribe`, `expand`) com **`GEMINI_THINKING_LEVEL=low`** (ver relatório detalhado em [docs/FASE2_AVALIACAO.md](docs/FASE2_AVALIACAO.md)). A avaliação empresarial `LOW` × `MEDIUM` × `HIGH` confirmou que `LOW` preserva 100% dos valores, prazos, condições, ressalvas e terminologia profissional com metade do custo/latência de `MEDIUM`/`HIGH`.
+  - **Comportamento de `GEMINI_THINKING_LEVEL` por operação:**
+    - `respond`: aplica `GEMINI_THINKING_LEVEL` (padrão `low`; no Gemini 4 e 3.6–3.8 Flash, `minimal` é ajustado automaticamente para `low`, pois a API rejeita `MINIMAL`).
+    - `transcribe` e `expandQuery`: usam sempre o menor nível suportado pelo modelo (`LOW` no Gemini 4 / 3.6+; `MINIMAL` no 3.1/3.5 Flash-Lite; `thinkingBudget: 0` no 2.5 Flash), evitando gasto desnecessário de raciocínio se `GEMINI_THINKING_LEVEL` for elevado.
+  - **Coerência de limites e tratamento de truncamento:** `effectiveMaxOutputTokens()` ([pricing.ts](src/budget/pricing.ts)) define um único teto efetivo usado simultaneamente na reserva preventiva do `BudgetLedger` e na chamada ao `GeminiLlmAdapter` (sem ajustes ocultos no adaptador). Se `respond` retornar `finishReason=MAX_TOKENS`, o `SinoBridgeEngine` tenta uma nova geração com teto dobrado (até 8192 tokens) e, persistindo truncamento, anexa aviso explícito ao usuário para nunca confundir uma resposta cortada com uma resposta completa.
   - **Robustez do adaptador:** contabiliza tokens de áudio (`promptTokensDetails`) e `thoughtsTokenCount` no custo; rejeita transcrições truncadas (`finishReason=MAX_TOKENS`) escalando `maxOutputTokens` pela duração do áudio; aplica estimativa conservadora quando `usageMetadata` vier ausente.
   - **Indexação FTS5 enriquecida:** `message_fts` indexa também `sender_name` e marcador bilíngue de áudio (`audio voz 语音`), permitindo recuperar áudios por remetente/tipo mesmo sem repetir palavras do conteúdo.
+
+### ADR-009 — Evolução da memória contextual de longo prazo (planejada para Fase 4)
+- **Problema:** grupos empresariais (despacho aduaneiro, jurídico, contábil, engenharia) acumulam meses ou anos de decisões revisadas, acordos substituídos, responsáveis, prazos e pendências. Manter apenas janela recente + busca lexical pode perder o estado vigente quando múltiplas revisões ocorreram em datas distantes; por outro lado, reescrever um único documento Markdown a cada lote (como no WispBot) causa perda gradual de detalhes e falta de rastreabilidade.
+- **Estratégia em 3 camadas (a implementar e validar na Fase 4 com histórico real):**
+  1. **Camada 1 — Registro primário imutável (`messages` + `message_fts`, já ativo):** preserva indefinidamente as mensagens e transcrições originais como fonte de verdade rastreável.
+  2. **Camada 2 — Consolidação incremental e espaçada (`memory_notes`, Fase 4):** executada de forma preguiçosa e infrequente (ex.: somente após ≥ N mensagens novas *e* janela de inatividade, ou fechamento periódico — nunca a cada mensagem), processando apenas o delta desde o último cursor (`last_consolidated_msg_id`). Armazena itens estruturados por assunto/decisão com: estado (`vigente` | `substituída` | `concluída`), referência explícita à decisão substituta (`superseded_by`), responsável, prazo/condições, pendências abertas e `source_message_ids` exatos.
+  3. **Camada 3 — Escalonamento seletivo de raciocínio:** interações cotidianas permanecem em `thinkingLevel=LOW`. A consolidação periódica de memória (baixa frequência) ou consultas que conciliem muitas revisões conflitantes podem usar seletivamente `thinkingLevel=MEDIUM` (via variável dedicada opcional na Fase 4), buscando precisão de conciliação sem aumentar verbosidade das respostas.
+- **Princípio anti-overengineering:** busca vetorial/embeddings e gatilhos automáticos sofisticados só serão introduzidos se os dados reais da Fase 4 comprovarem lacuna efetiva de recuperação.
 - **Controle de orçamento (`BudgetLedger`):**
   - **Fail-closed:** modelos sem preço configurado são recusados antes de chamar a API.
   - **Conclusão de tarefas iniciadas e prioridade interativa:** limites impedem o início de **novas** tarefas quando atingidos, sem interromper solicitações diretas já em andamento (`continuation: true`), aceitando pequenas ultrapassagens de conclusão. Reservas atômicas em `BEGIN IMMEDIATE` impedem rajadas concorrentes após o teto.

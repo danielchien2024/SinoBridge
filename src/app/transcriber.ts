@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { BudgetDenyReason, BudgetLedger, BudgetSnapshot } from '../budget/ledger.ts';
+import { effectiveMaxOutputTokens } from '../budget/pricing.ts';
 import type { Config } from '../config.ts';
 import { detectLang } from '../domain/text.ts';
 import type { StoredMessage } from '../domain/types.ts';
@@ -121,8 +122,8 @@ export class Transcriber {
     const model = this.config.llm.models.transcribe;
     const seconds = Math.max(1, msg.audioSeconds ?? 30);
     const audioInputTokens = Math.ceil(seconds * this.config.audio.tokensPerSecond);
-    // Scale output cap with audio duration so multi-minute voice notes are not truncated.
-    const maxOutputTokens = Math.min(8192, Math.max(this.config.llm.maxOutputTokens, Math.ceil(seconds * 15)));
+    // Coherent limit used for both preventive budget reservation and LLM generation.
+    const maxOutputTokens = effectiveMaxOutputTokens('transcribe', this.config.llm.maxOutputTokens, this.config.llm.thinkingLevel, seconds);
     const estimate = {
       inputTokens: audioInputTokens + 200,
       audioInputTokens,

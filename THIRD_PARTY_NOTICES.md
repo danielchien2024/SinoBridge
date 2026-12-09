@@ -7,11 +7,12 @@ Este arquivo registra o código e o material de terceiros reutilizados no SinoBr
 - **Projeto:** https://github.com/najibelmokhtari/wispbot
 - **Versão de referência:** commit `6e48097`
 - **Licença:** MIT
-- **Uso no SinoBridge:** até agora, apenas como **referência arquitetural** (Fase 0). Nenhum arquivo foi copiado. Os trechos portados no futuro serão listados abaixo e levarão um cabeçalho de atribuição.
+- **Uso no SinoBridge:** referência arquitetural e reaproveitamento seletivo de padrões de normalização de mensagens, reconexão e detecção offline do Baileys (reescritos em TypeScript para Baileys v7).
 
 | Arquivo SinoBridge | Origem WispBot | Tipo de uso |
 |---|---|---|
-| _(nenhum até o momento)_ | | |
+| `src/whatsapp/normalize.ts` | `src/bot.js` (L183–247) | Padrões de extração de texto, mídia, citação e mapeamento de tipos adaptados para Baileys v7 |
+| `src/whatsapp/baileys-adapter.ts` | `src/bot.js` (L623–664, L987–1267) | Padrões de espera exponencial na reconexão, detecção de mensagens offline e coleta de LIDs (sem autoatualização) |
 
 ```
 MIT License

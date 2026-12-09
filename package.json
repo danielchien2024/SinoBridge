@@ -8,6 +8,8 @@
     "node": ">=26.0.0"
   },
   "scripts": {
+    "start": "node src/main.ts",
+    "start:shadow": "node src/main.ts --shadow",
     "test": "node --test \"test/**/*.test.ts\"",
     "typecheck": "tsc --noEmit",
     "eval:models": "node src/cli/eval.ts --list-models",
@@ -24,6 +26,8 @@
     "typescript": "7.0.2"
   },
   "dependencies": {
-    "@google/genai": "3.8.0"
+    "@google/genai": "3.8.0",
+    "baileys": "7.2.0",
+    "qrcode-terminal": "0.12.0"
   }
 }

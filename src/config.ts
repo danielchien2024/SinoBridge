@@ -61,6 +61,18 @@ export interface Config {
     timeZone: string;
     reservationTtlMs: number;
   };
+  wa: {
+    sessionDbPath: string;
+    /** When true (Phase 3 silent validation), suppresses all outgoing WhatsApp messages while running full ingestion/auth/audio. */
+    shadowMode: boolean;
+    /** Digits-only phone number for 8-digit pairing code (optional; if unset, prints terminal QR). */
+    pairingNumber: string | null;
+    markOnline: boolean;
+    mediaCacheTtlMs: number;
+    mediaCacheMaxItems: number;
+    reconnectMaxDelayMs: number;
+    maintenanceIntervalMs: number;
+  };
 }
 
 export class ConfigError extends Error {
@@ -190,6 +202,14 @@ export function loadConfig(env: Env = process.env, platform: NodeJS.Platform = p
     }
   }
 
+  const pairingRaw = env['WA_PAIRING_NUMBER']?.trim();
+  let pairingNumber: string | null = null;
+  if (pairingRaw) {
+    const p = normalizePhone(pairingRaw);
+    if (p) pairingNumber = p;
+    else problems.push(`WA_PAIRING_NUMBER: "${pairingRaw}" is not a valid phone number (digits with country code)`);
+  }
+
   const config: Config = {
     nodeEnv: oneOf('NODE_ENV', ['development', 'production', 'test'] as const, 'development'),
     logLevel: oneOf('LOG_LEVEL', ['debug', 'info', 'warn', 'error'] as const, 'info'),
@@ -237,6 +257,16 @@ export function loadConfig(env: Env = process.env, platform: NodeJS.Platform = p
       pricing,
     },
     budget,
+    wa: {
+      sessionDbPath: pathApi.join(dataDir, 'wa-session.db'),
+      shadowMode: bool('WA_SHADOW_MODE', true),
+      pairingNumber,
+      markOnline: bool('WA_MARK_ONLINE', false),
+      mediaCacheTtlMs: num('WA_MEDIA_CACHE_TTL_MS', 30 * 60_000, { min: 10_000, int: true }),
+      mediaCacheMaxItems: num('WA_MEDIA_CACHE_MAX_ITEMS', 200, { min: 10, max: 5000, int: true }),
+      reconnectMaxDelayMs: num('WA_RECONNECT_MAX_DELAY_MS', 60_000, { min: 1000, int: true }),
+      maintenanceIntervalMs: num('WA_MAINTENANCE_INTERVAL_MS', 60_000, { min: 5000, int: true }),
+    },
   };
 
   if (problems.length > 0) throw new ConfigError(problems);

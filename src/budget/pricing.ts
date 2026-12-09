@@ -40,3 +40,27 @@ export function costMicros(price: ModelPrice, usage: TokenUsage): number {
 
 export const microsToUsd = (micros: number): number => micros / 1_000_000;
 export const usdToMicros = (usd: number): number => Math.round(usd * 1_000_000);
+
+/**
+ * Single source of truth for effective maxOutputTokens across both preventive
+ * budget reservations and Gemini generation calls (includes thinking-token headroom).
+ */
+export function effectiveMaxOutputTokens(
+  task: 'transcribe' | 'expand' | 'respond',
+  configuredMax: number,
+  thinkingLevel: 'minimal' | 'low' | 'medium' | 'high' | null = null,
+  audioSeconds?: number,
+): number {
+  if (task === 'transcribe') {
+    const secs = Math.max(1, audioSeconds ?? 30);
+    return Math.min(8192, Math.max(configuredMax, 2048, Math.ceil(secs * 15)));
+  }
+  if (task === 'expand') {
+    return 512;
+  }
+  // respond: thinking tokens share maxOutputTokens on Gemini 3/4.
+  if (thinkingLevel === 'high') return Math.max(configuredMax, 8192);
+  if (thinkingLevel === 'medium') return Math.max(configuredMax, 4096);
+  if (thinkingLevel === 'minimal') return configuredMax;
+  return Math.max(configuredMax, 2048);
+}

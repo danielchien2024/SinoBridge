@@ -141,8 +141,6 @@ export class GeminiLlmAdapter implements LlmPort {
   async transcribe(input: TranscribeInput): Promise<TranscribeOutput> {
     const audioBase64 = Buffer.from(input.audio).toString('base64');
     const thinking = thinkingConfigFor(input.model, 'transcribe');
-    // Ensure output headroom accounts for thinking tokens so long WhatsApp audios don't truncate.
-    const maxOutputTokens = Math.max(input.maxOutputTokens, 2048);
 
     const res = await this.call({
       model: input.model,
@@ -152,7 +150,7 @@ export class GeminiLlmAdapter implements LlmPort {
       ],
       config: {
         systemInstruction: TRANSCRIBE_SYSTEM_PROMPT,
-        maxOutputTokens,
+        maxOutputTokens: input.maxOutputTokens,
         temperature: 0,
         responseMimeType: 'application/json',
         responseJsonSchema: TRANSCRIBE_JSON_SCHEMA,
@@ -183,15 +181,13 @@ export class GeminiLlmAdapter implements LlmPort {
   async expandQuery(input: ExpandQueryInput): Promise<ExpandQueryOutput> {
     const thinking = thinkingConfigFor(input.model, 'expand');
     const userPrompt = buildExpandUserPrompt(input.text, input.lang);
-    // Provide headroom when models allocate low/minimal thinking tokens alongside JSON output.
-    const maxOutputTokens = Math.max(input.maxOutputTokens, 512);
 
     const res = await this.call({
       model: input.model,
       contents: [{ text: userPrompt }],
       config: {
         systemInstruction: EXPAND_QUERY_SYSTEM_PROMPT,
-        maxOutputTokens,
+        maxOutputTokens: input.maxOutputTokens,
         temperature: 0.1,
         responseMimeType: 'application/json',
         responseJsonSchema: EXPAND_QUERY_JSON_SCHEMA,
@@ -222,23 +218,13 @@ export class GeminiLlmAdapter implements LlmPort {
   async respond(input: RespondInput): Promise<RespondOutput> {
     const thinking = thinkingConfigFor(input.model, 'respond', this.thinkingLevel);
     const userPrompt = buildRespondUserPrompt(input, this.timeZone);
-    // Reserve sufficient headroom when thinking tokens share maxOutputTokens (especially at MEDIUM/HIGH).
-    const minForThinking =
-      thinking?.thinkingLevel === 'HIGH'
-        ? 8192
-        : thinking?.thinkingLevel === 'MEDIUM'
-          ? 4096
-          : thinking?.thinkingLevel
-            ? 2048
-            : input.maxOutputTokens;
-    const maxOutputTokens = Math.max(input.maxOutputTokens, minForThinking);
 
     const res = await this.call({
       model: input.model,
       contents: [{ text: userPrompt }],
       config: {
         systemInstruction: RESPOND_SYSTEM_PROMPT,
-        maxOutputTokens,
+        maxOutputTokens: input.maxOutputTokens,
         temperature: input.intent === 'translate' ? 0.15 : 0.35,
         ...(thinking ? { thinkingConfig: thinking as GenerateContentConfig['thinkingConfig'] } : {}),
       },

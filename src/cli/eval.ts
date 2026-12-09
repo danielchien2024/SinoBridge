@@ -6,7 +6,7 @@ import { PROMPT_VERSION } from '../ai/prompts.ts';
 import { SinoBridgeEngine } from '../app/engine.ts';
 import { systemClock, type WhatsAppPort } from '../app/ports.ts';
 import { BudgetLedger } from '../budget/ledger.ts';
-import { costMicros, microsToUsd, usdToMicros } from '../budget/pricing.ts';
+import { costMicros, effectiveMaxOutputTokens, microsToUsd, usdToMicros } from '../budget/pricing.ts';
 import { loadConfig } from '../config.ts';
 import { detectLang } from '../domain/text.ts';
 import type { Lang, StoredMessage } from '../domain/types.ts';
@@ -383,18 +383,19 @@ async function runThinkingEval(opts: {
 
     for (const c of cases) {
       if (opts.budget.totalSpentMicros() >= opts.maxCumulativeMicros) break;
+      const maxOut = effectiveMaxOutputTokens('respond', 1536, level.toLowerCase() as 'low' | 'medium' | 'high');
       const res = opts.budget.reserve({
         task: 'respond',
         model: opts.model,
         passive: false,
-        estimate: { inputTokens: 1500, outputTokens: level === 'HIGH' ? 3000 : level === 'MEDIUM' ? 1800 : 1024 },
+        estimate: { inputTokens: 1500, outputTokens: maxOut },
         ref: `think:${opts.model}:${level}:${c.id}`,
         now: Date.now(),
       });
       if (!res.ok) break;
       const t0 = performance.now();
       try {
-        const out = await adapter.respond({ ...c.input, model: opts.model, maxOutputTokens: 1536 });
+        const out = await adapter.respond({ ...c.input, model: opts.model, maxOutputTokens: maxOut });
         const ms = Math.round(performance.now() - t0);
         const settled = opts.budget.settle(res.id, opts.model, out.usage, Date.now());
         const thoughts = out.usage.thoughtsTokens ?? 0;
@@ -607,11 +608,12 @@ async function main(): Promise<void> {
         stats.errors.push(`${c.id}: cumulative_budget_reached`);
         break;
       }
+      const respondMaxOut = effectiveMaxOutputTokens('respond', 1024, null);
       const res = budget.reserve({
         task: 'respond',
         model,
         passive: false,
-        estimate: { inputTokens: 1200, outputTokens: 1024 },
+        estimate: { inputTokens: 1200, outputTokens: respondMaxOut },
         ref: `eval:${model}:${c.id}`,
         now: Date.now(),
       });
@@ -621,7 +623,7 @@ async function main(): Promise<void> {
       }
       const t0 = performance.now();
       try {
-        const out = await adapter.respond({ ...c.input, model, maxOutputTokens: 1024 });
+        const out = await adapter.respond({ ...c.input, model, maxOutputTokens: respondMaxOut });
         const latencyMs = Math.round(performance.now() - t0);
         const settled = budget.settle(res.id, model, out.usage, Date.now());
         stats.latenciesMs.push(latencyMs);
@@ -690,11 +692,12 @@ async function main(): Promise<void> {
         stats.errors.push(`${rc.id}: cumulative_budget_reached`);
         break;
       }
+      const expandMaxOut = effectiveMaxOutputTokens('expand', 1024, null);
       const res = budget.reserve({
         task: 'expand',
         model,
         passive: false,
-        estimate: { inputTokens: 300, outputTokens: 256 },
+        estimate: { inputTokens: 300, outputTokens: expandMaxOut },
         ref: `eval-rag:${model}:${rc.id}`,
         now: Date.now(),
       });
@@ -704,7 +707,7 @@ async function main(): Promise<void> {
       }
       const t0 = performance.now();
       try {
-        const out = await adapter.expandQuery({ text: rc.query, lang: rc.queryLang, model, maxOutputTokens: 256 });
+        const out = await adapter.expandQuery({ text: rc.query, lang: rc.queryLang, model, maxOutputTokens: expandMaxOut });
         const latencyMs = Math.round(performance.now() - t0);
         const settled = budget.settle(res.id, model, out.usage, Date.now());
         stats.latenciesMs.push(latencyMs);

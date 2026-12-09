@@ -47,6 +47,8 @@ export interface InboundMessage {
   mentions: string[];
   isForwarded: boolean;
   fromMe: boolean;
+  /** True when delivered via offline catch-up/history sync: stored in memory, never replied to. */
+  offline?: boolean;
 }
 
 export interface InboundCall {
