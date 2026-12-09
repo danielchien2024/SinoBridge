@@ -1,164 +1,153 @@
 # Arquitetura do SinoBridge
 
-> Status: **proposta aguardando aprovação** (Fase 0). Nenhuma funcionalidade foi implementada ainda.
+> Status: **Fase 1 (núcleo offline) implementada e validada com testes automatizados.** Integrações externas (Gemini API, WhatsApp e Google Cloud) seguem bloqueadas até aprovação das fases seguintes.
 
-## 1. Objetivo e requisitos
+## 1. Visão do produto e requisitos consolidados
 
-Assistente bilíngue (**pt-BR ⇄ zh-Hans**) que participa de grupos comuns do WhatsApp como um integrante virtual.
+O SinoBridge é um **intérprete conversacional bilíngue com memória contextual** (pt-BR ⇄ zh-Hans), de uso privado e pequena escala, que participa de grupos comuns do WhatsApp como um integrante virtual. A intenção implícita padrão é **compreensão contextualizada** (referências implícitas, acontecimentos anteriores, nuances culturais e ambiguidades) — não tradução literal.
 
-| ID | Requisito | Tipo |
+| ID | Requisito | Categoria |
 |---|---|---|
-| R1 | Acompanhar apenas os grupos **autorizados** (lista de permissões explícita) | Funcional |
-| R2 | Entender texto e **áudio** (transcrição) | Funcional |
-| R3 | Guardar uma **memória persistente** completa (sem descartar mensagens) | Funcional |
-| R4 | Traduzir mensagens **sob demanda** (texto ou áudio citado) | Funcional |
-| R5 | Responder perguntas **com base no histórico**, citando a fonte | Funcional |
-| R6 | Responder no **idioma de quem perguntou** | Funcional |
-| R7 | **Silêncio absoluto** quando não for acionado (sem chamadas de LLM para decidir) | Funcional |
-| R8 | Custo mensal bem abaixo de US\$ 10, com teto rígido | Não funcional |
-| R9 | Funcionamento contínuo, com reconexão automática | Não funcional |
-| R10 | Segurança e privacidade (LGPD): sem segredos no repositório e logs sem conteúdo das mensagens | Não funcional |
+| R1 | **Autorização por presença:** qualquer grupo com ≥ 1 pessoa autorizadora ativa o serviço para todos os participantes; grupos sem autorizador não são processados e são abandonados após confirmação; saída da última autorizadora interrompe o serviço; incerteza suspende o processamento; privado de não autorizados é ignorado | Segurança / Funcional |
+| R2 | Compreender **mensagens textuais e áudios**, incluindo áudios passivos não direcionados ao bot, com transcrição única reutilizável e sem retenção desnecessária de mídias | Funcional |
+| R3 | **Memória persistente** com mensagens originais e transcrições como fontes primárias, deduplicação, isolamento entre conversas, recuperação após falhas e rastreabilidade (`sources`) | Funcional |
+| R4 | **Experiência contextual:** menção isolada → compreensão da mensagem citada ou relevante anterior; resposta ao bot → continuidade; encaminhamentos/áudios no privado por autorizados → compreensão em `DM_DEFAULT_LANG` (`pt` padrão); tradução/transcrição integral quando pedida; instruções explícitas prevalecem | Funcional |
+| R5 | Responder perguntas fundamentadas no histórico no **idioma do solicitante**, sem inventar informações nem presumir contexto indisponível | Funcional |
+| R6 | **Silêncio absoluto** quando não solicitado (sem chamadas de IA para decidir gatilhos ou autorização) | Funcional / Custo |
+| R7 | Recusar ligações 1:1, chamadas em grupo e videochamadas quando possível, ignorando nos demais casos | Operacional |
+| R8 | **Controle preventivo e persistente de gastos** (incluindo transcrições passivas, concorrência, falhas e retries): diário US\$ 2, alerta mensal US\$ 15, limite mensal bruto US\$ 20 (mensal prevalece sobre diário) | Custo |
+| R9 | Operação contínua 24/7 na nuvem (Google Cloud econômico, inclusive após os créditos promocionais); PC pessoal só para desenvolvimento/testes | Operacional |
+| R10 | Simplicidade e segurança proporcional ao uso privado: sem painel web, sem cadastro/SaaS, logs sem conteúdo das mensagens por padrão, dados fora do OneDrive | Segurança / Simplicidade |
 
-## 2. Visão geral
+## 2. Visão geral da arquitetura
 
-Arquitetura **hexagonal (portas e adaptadores)**: o núcleo não depende do Baileys nem do Gemini. Assim, os testes rodam offline e qualquer adaptador pode ser trocado (por exemplo, se o Baileys deixar de funcionar).
+Arquitetura **hexagonal (portas e adaptadores)**. O núcleo (`domain/`, `memory/`, `budget/`, `app/`) não importa Baileys nem `@google/genai`: toda interação externa passa por `WhatsAppPort` e `LlmPort`, permitindo testes 100% offline e substituição de adaptadores sem reescrever regras de negócio.
 
 ```mermaid
 flowchart LR
-  WA["WhatsApp (grupos)"] <--> BA["Adaptador Baileys v7"]
-  BA --> ING["Ingestão + filtro de grupos permitidos"]
-  ING --> DB[("SQLite node:sqlite\nmensagens · FTS5 · resumos")]
-  ING -- "áudio" --> TR["Transcrição (modelo rápido)"]
-  TR --> DB
-  ING --> TRG{"Gatilho?\nmenção · resposta ao bot · comando"}
-  TRG -- "não" --> SIL["Silêncio (0 tokens)"]
-  TRG -- "traduzir" --> TL["Tradução (modelo rápido + cache)"]
-  TRG -- "perguntar" --> QA["Recuperação (FTS + janela + resumos)\n→ resposta (modelo inteligente)"]
-  TL --> BUD["Controle de orçamento"]
-  QA --> BUD
-  BUD --> GEM["Adaptador Gemini (@google/genai)"]
-  TL --> BA
-  QA --> BA
-  SUM["Resumos diários (modelo rápido)"] --> DB
+  WA["WhatsApp\n(grupos, privado, chamadas)"] <--> PORT["WhatsAppPort\n(Fase 3: Baileys v7)"]
+  PORT -- "chamadas" --> CALL["Recusar / ignorar"]
+  PORT -- "eventos de participantes / reconexão" --> AUTH["AuthService\n(presença + confirmação de saída)"]
+  PORT -- "mensagens" --> ENG["SinoBridgeEngine"]
+  AUTH <--> DB[("SQLite (node:sqlite)\nchats · identities · messages\nFTS5 · requests · budget_ledger")]
+  ENG --> DB
+  ENG -- "áudio passivo / sob demanda" --> TR["Transcriber\n(dedup em voo + uso único)"]
+  ENG -- "sem gatilho" --> SIL["Silêncio (0 tokens)"]
+  ENG -- "gatilho determinístico" --> ABU["Rate limit\n(sem IA)"]
+  ABU --> RET["Retrieval seletivo\n(alvo + vizinhos + FTS + janela)"]
+  RET --> DB
+  TR --> BUD["BudgetLedger\n(reserva preventiva em SQLite)"]
+  ENG --> BUD
+  BUD --> LLM["LlmPort\n(Fase 2: Gemini API)"]
+  ENG --> PORT
 ```
 
-### Estrutura de diretórios (a criar a partir da Fase 1)
+### Estrutura de diretórios
 
 ```
 src/
-  main.ts              # ponto de composição: monta as dependências e inicia
-  config.ts            # lê e valida variáveis de ambiente (falha rápido se algo estiver errado)
-  domain/              # código puro: tipos, detecção de idioma, parser de gatilhos, formatação
-  memory/              # node:sqlite, migrações, repositórios, busca FTS, resumos
-  ai/                  # porta LlmClient + adaptador Gemini + prompts versionados
-  whatsapp/            # adaptador Baileys: conexão, normalização, sessão em SQLite
-  app/                 # casos de uso: ingest, transcribe, translate, ask, budget
-  ops/                 # logger (pino), health, backup
-test/                  # node:test; fakes de LlmClient e WhatsApp
-docs/                  # auditoria, ADRs complementares
+  index.ts                   # exportações públicas do núcleo
+  config.ts                  # leitura/validação fail-fast de env + DATA_DIR portátil
+  domain/                    # código puro, sem I/O
+    types.ts                 # tipos agnósticos de transporte e IA
+    text.ts                  # detecção de idioma pt/zh (0 tokens), estimativa de tokens
+    identity.ts              # normalização JID/LID/telefone
+    authorization.ts         # regra pura de acesso por presença (autorizado/não/incerto)
+    interaction.ts           # classificação determinística de gatilhos e idioma de resposta
+    abuse.ts                 # controle determinístico de taxa (cooldown e teto/hora)
+  memory/                    # persistência e busca (node:sqlite)
+    database.ts              # WAL, PRAGMAs, transações BEGIN IMMEDIATE, migrações
+    migrations.ts            # esquema versionado (PRAGMA user_version)
+    search.ts                # tokenização bilíngue (Han espaçado + stem leve pt) e FTS5
+    store.ts                 # repositórios isolados por chat, fila de transcrição, requests
+    retrieval.ts             # montagem de contexto sob orçamento de tokens + rastreabilidade
+  budget/                    # controle preventivo e persistente de consumo
+    pricing.ts               # tabela de preços por modelo em micro-dólares (fail-closed)
+    ledger.ts                # reserva atômica, liquidação, alerta mensal, crash recovery
+  app/                       # casos de uso e portas
+    ports.ts                 # interfaces WhatsAppPort, LlmPort, Clock, Logger, LlmError
+    auth-service.ts          # ciclo de vida da autorização, LID↔telefone, saída confirmada
+    transcriber.ts           # fila passiva + sob demanda, deduplicação em voo
+    engine.ts                # orquestração de mensagens, chamadas, comandos admin, recovery
+  ops/                       # observabilidade e respostas de sistema
+    logger.ts                # JSON estruturado com redação de conteúdo por padrão
+    replies.ts               # mensagens operacionais em pt-BR e zh-Hans
+test/                        # suíte node:test 100% offline com fakes
 ```
 
 ## 3. Decisões arquiteturais (ADRs)
 
-### ADR-001 — Estratégia: implementação própria com reaproveitamento seletivo
-- **Decisão:** abordagem híbrida C+B (ver [auditoria](docs/AUDITORIA_WISPBOT.md#8-comparação-das-três-estratégias)).
-- **Motivo:** 58% do WispBot é painel web; a memória descarta mensagens; o áudio não é transcrito; o SDK está descontinuado; e há autoatualização insegura.
-- **Consequência:** trechos portados levam atribuição MIT ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+### ADR-001 — Implementação própria com reaproveitamento seletivo
+- **Decisão:** núcleo próprio em TypeScript, reaproveitando apenas padrões úteis do WispBot com atribuição MIT ([docs/AUDITORIA_WISPBOT.md](docs/AUDITORIA_WISPBOT.md), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+- **Motivo:** 58% do WispBot é painel web, sua memória descarta mensagens acima de 1000, áudios não são transcritos, o SDK Gemini está descontinuado e há autoatualização insegura.
 
-### ADR-002 — Runtime: Node.js 26 LTS + TypeScript executado nativamente
-- Node 26.14 já está instalado e executa `.ts` diretamente (testado), sem etapa de build.
-- Só será usada sintaxe TS "apagável" (`erasableSyntaxOnly`): sem `enum`, `namespace` nem parameter properties. O `tsc --noEmit` serve apenas para checar tipos.
-- **Alternativas descartadas:** JS puro (sem tipos em um código que trata protocolos complexos); Bun/Deno (não instalados e com menor compatibilidade com o Baileys); Python (não instalado e o Baileys é JS).
+### ADR-002 — Runtime: Node.js 26 LTS + TypeScript nativo
+- **Decisão:** ESM, TypeScript executado diretamente pelo Node 26.14 (`erasableSyntaxOnly`, `verbatimModuleSyntax`, `strict: true`), sem etapa de build; `tsc --noEmit` apenas para checagem de tipos.
+- **Dependências da Fase 1:** zero dependências de runtime; apenas `typescript@7.0.2` e `@types/node@26.6.11` em `devDependencies`.
 
-### ADR-003 — WhatsApp: Baileys v7 (pacote `baileys`), versão fixa
-- **Por quê:** é a única forma prática de entrar em **grupos comuns**. A Cloud API oficial não entra em grupos já existentes (só em grupos criados pela própria empresa, com até 8 participantes, e exige conta oficial verificada).
-- **Alternativas:** whatsapp-web.js (Chromium, 300–500 MB de RAM); whatsmeow (Go, robusto, mas outra linguagem; fica como plano B pelo adaptador); Evolution API (servidor Docker que encapsula o Baileys: mais pesado).
-- **Regras:** versão **exata** no `package.json`; **nunca** autoatualizar em execução; sessão salva em SQLite (não usar `useMultiFileAuthState`); `markOnlineOnConnect: false`; usar um número dedicado.
+### ADR-003 — Reavaliação da integração com WhatsApp (Baileys 7 × alternativas)
 
-### ADR-004 — LLM: Gemini via `@google/genai`, em dois níveis de modelo
-- **Modelo rápido** (família *Flash-Lite*): transcrição, tradução, palavras-chave de busca e resumos.
-- **Modelo inteligente** (família *Flash*): perguntas sobre o histórico.
-- Os modelos são definidos por variável de ambiente, sem nomes fixos no código, porque a linha de modelos muda com frequência.
-- `systemInstruction` estável no início do prompt, para aproveitar o cache implícito; *thinking* desligado ou baixo; `maxOutputTokens` com limite; saída em JSON estruturado quando aplicável.
-- **Alternativa descartada:** Whisper local (exige Python e ffmpeg, que não estão instalados, além de muita CPU).
+Reavaliação frente aos requisitos consolidados (grupos comuns, áudios, metadados de participantes, LIDs, recusa de chamadas, baixa RAM em VM econômica):
 
-### ADR-005 — Persistência: SQLite embutido do Node (`node:sqlite`) + FTS5 trigram
-- Não há dependência nativa para compilar no Windows (o `sqlite3` do WispBot exige isso). Testado: SQLite 3.54.1 com FTS5 `trigram` encontra trechos em **chinês e português**.
-- Modo WAL, migrações versionadas, `UNIQUE(group_jid, wa_msg_id)` para deduplicação real.
-- **Os dados ficam fora do OneDrive** (`DATA_DIR`): a sincronização do OneDrive pode travar ou corromper o WAL do SQLite e os arquivos de sessão.
-- Embeddings vetoriais ficam **adiados** (ADR-007).
+| Alternativa | Prós | Contras | Adequação |
+|---|---|---|---|
+| **Baileys v7** (`baileys@7.2.x`, Node/TS) | WebSocket direto sem navegador (~80–150 MB RAM); mesmo processo do núcleo; suporte nativo a LID, `rejectCall`, `groupMetadata`, `groupLeave` e eventos de participantes; sem Docker | Não oficial (risco ToS); exige sessão em banco (não usar `useMultiFileAuthState`) e tratamento cuidadoso de LIDs e reconexões | **Preferencial (Fase 3)** |
+| **Whatsmeow** (Go) | Altíssima estabilidade em produção; consumo mínimo (~30–60 MB RAM); tratamento maduro de LID e protobuf | Outra linguagem (Go não instalado); exige reescrever o núcleo ou manter ponte IPC/HTTP de dois processos | **Melhor Plano B** (viabilizado pelo `WhatsAppPort`) |
+| **WAHA** (Docker; engines `GOWS`/`NOWEB`/`WEBJS`) | Hoje 100% open-source (Core inclui antigos recursos Plus); expõe `GOWS` (Whatsmeow) via HTTP/webhook | Adiciona Docker + 2º processo + camada HTTP; documentação recomenda 2 vCPU / 4 GB RAM (~200+ MB só o container), apertado para `e2-micro` de 1 GB RAM | Descartada para o MVP; alternativa secundária ao Plano B |
+| **whatsapp-web.js** (Puppeteer/Chromium) | Emula navegador real | 400+ MB RAM, OOM frequente em `e2-micro` (1 GB), frágil a mudanças de DOM | **Descartada** |
+| **WhatsApp Cloud API** (oficial) | Oficial | Não entra em grupos existentes (só grupos criados pela API com ≤ 8 pessoas e conta verificada) | **Incompatível** |
 
-### ADR-006 — Gatilhos determinísticos e silêncio por padrão
-- O bot só age quando é **@mencionado**, quando alguém **responde a uma mensagem dele** ou com um **comando** (`/t`, `/tr`, `/翻译`, `/p`, `/问`…).
-- Nenhuma chamada de LLM é feita para decidir se deve falar. O único processamento automático é a transcrição de áudio (configurável: `eager` | `lazy` | `off`).
-- **Idioma da resposta:** detectado localmente pela proporção de caracteres CJK (0 tokens), com uma preferência por usuário como alternativa.
+- **Decisão:** manter **Baileys v7** (versão fixa no `package.json`, nunca autoatualizar) isolado atrás de `WhatsAppPort`, com sessão em SQLite e `markOnlineOnConnect: false`. Se durante os testes silenciosos da Fase 3 o Baileys v7 apresentar instabilidade de sessão ou de LID, trocar apenas o adaptador para uma ponte **Whatsmeow** sem alterar o núcleo.
 
-### ADR-007 — Memória em camadas, sem embeddings no MVP
-1. **Registro completo** de mensagens e transcrições, consultável por FTS.
-2. **Janela recente** das últimas N mensagens.
-3. **Resumos diários** por grupo, feitos de forma incremental pelo modelo rápido.
-4. **Pergunta → busca:** o modelo rápido gera palavras-chave em pt **e** zh (só assim a busca funciona entre idiomas), e o FTS retorna as mensagens relevantes. A resposta cita autor e data.
-- **Motivo:** é suficiente para grupos pequenos e médios, custa quase nada e não exige um banco vetorial. Embeddings podem ser revistos se as métricas de acerto ficarem abaixo do critério de aceitação.
+### ADR-004 — Autorização por presença (fail-closed)
+- **Decisão:** substituir lista fixa de grupos por verificação de presença de `AUTHORIZED_NUMBERS` (telefones E.164 e/ou LIDs).
+  - **Grupo com ≥ 1 autorizador confirmado** → `active` (todos os membros podem interagir).
+  - **Incerteza** (metadados indisponíveis, lista vazia ou participantes com LID não resolvido sem nenhum autorizador confirmado) → `suspended` (interrompe processamento; **nunca** abandona o grupo por incerteza).
+  - **Sem autorizador** (todos os participantes não-bot resolvidos e nenhum autorizador) → `pending_leave` com prazo `LEAVE_CONFIRM_DELAY_MS` (padrão 10 min); após o prazo, realiza nova consulta fresca de participantes e só chama `leaveGroup` se continuar confirmado não autorizado.
+  - **Saída da última autorizadora** (`group-participants.update`) e **reconexão** reavaliam imediatamente e interrompem o serviço naquele grupo.
+  - **Privado (DM):** mensagens de não autorizados são ignoradas antes de qualquer armazenamento; apenas `ADMIN_NUMBERS` (subconjunto de `AUTHORIZED_NUMBERS`) executam comandos administrativos (`/status`, `/pausar`, `/retomar`).
+  - Mapeamentos `LID ↔ telefone` são persistidos na tabela `identity_links` para sobreviver a reinícios e reconexões.
 
-### ADR-008 — Sem painel web no MVP
-- A configuração fica no `.env` e em comandos de administrador no WhatsApp, aceitos apenas de `OWNER_NUMBERS`. Isso reduz a superfície de ataque e o tamanho do código.
+### ADR-005 — Persistência e busca bilíngue (`node:sqlite` + FTS5 com Han espaçado)
+- **Decisão:** SQLite embutido (`node:sqlite`, SQLite 3.54.1, modo WAL, zero binários nativos) com migrações versionadas (`PRAGMA user_version`) e deduplicação por `UNIQUE(chat_id, wa_id)`.
+- **Revisão importante em relação à Fase 0:** o tokenizador `trigram` do FTS5 **não encontra termos chineses de 1 ou 2 caracteres** (como `钱`, `合同`, `发票`, `开会`). Por isso, adotamos `unicode61 remove_diacritics 2` pré-processando caracteres Han com espaços ao redor (`"合同明天签"` → `"合 同 明 天 签"`) e consultando termos chineses como frases exatas (`"合 同"`), combinados com prefixos e stemming leve em português (`fornecedor*`, `reuni*`).
+- **Resultados:** busca precisa para termos chineses de **1+ caracteres** e português sem sensibilidade a acentos/plural, mantendo o texto original intacto na tabela `messages`.
+- **Recuperação entre idiomas:** o `LlmPort.expandQuery` opcional gera termos equivalentes em pt e zh antes da busca FTS, retornando `sourceIds` rastreáveis. Embeddings vetoriais permanecem adiados até que testes reais na Fase 4 demonstrem lacuna efetiva de recall.
+- **Armazenamento portátil:** por padrão `%LOCALAPPDATA%\SinoBridge` no Windows (fora do OneDrive) e `$XDG_DATA_HOME/sinobridge` (`~/.local/share/sinobridge`) no Linux, sobrescrevível via `DATA_DIR`.
 
-### ADR-009 — Orçamento e limites
-- Controle de orçamento: custo estimado registrado por chamada e **teto diário e mensal rígido** (ao ser atingido, o bot avisa uma única vez e para de usar o LLM).
-- Intervalo mínimo por usuário, limite por grupo e duração máxima de áudio.
+### ADR-006 — Interação determinística e intenção padrão contextual
+- **Decisão:** nenhuma chamada de IA decide gatilhos ou autorização.
+  - **Grupos:** responde apenas a `@menção`, resposta a mensagem do bot (`continue`) ou comando `/` (`/t`, `/翻译`, `/transcrever`, `/e`, `/p`, `/问`…). Qualquer outra mensagem é apenas armazenada em silêncio (0 tokens interativos).
+  - **Menção isolada:** intenção `explain` sobre a mensagem citada ou a mensagem relevante anterior de outro participante.
+  - **Privado autorizado:** encaminhamentos, áudios e textos em idioma estrangeiro disparam `explain` no idioma `DM_DEFAULT_LANG` (padrão `pt`). Encaminhamentos nunca acionam comandos administrativos por acidente.
+  - **Transcrição única e reutilizável:** áudios são transcritos uma vez (passivamente em `eager` ou sob demanda em `lazy`), com deduplicação de execuções simultâneas (`inFlight`) e remoção de `media_ref` após concluir. Pedidos puros de `/transcrever` reutilizam a transcrição salva com **0 tokens adicionais**.
+  - **Idioma de resposta:** detectado localmente (incluindo frases mistas como `"o que é 发票?"` → `pt` e `"这是 WhatsApp 吗"` → `zh`), respeitando perfil do solicitante e instruções explícitas acima das heurísticas.
 
-### ADR-010 — Dependências mínimas
-- Execução: `baileys`, `@google/genai` (+ `pino`, que já vem com o Baileys). Pareamento por **código** (sem QR) ou `qrcode-terminal` opcional.
-- Desenvolvimento: `typescript`, `@types/node`. Testes com `node:test` (nativo).
-- Comparação: o WispBot tem 17 dependências diretas.
+### ADR-007 — IA (Gemini API) e controle preventivo de gastos
+- **Decisão:** preferencialmente Gemini API via `@google/genai` (Fase 2), sem fixar prematuramente modelos no código (`GEMINI_MODEL_FAST`, `GEMINI_MODEL_SMART`, `GEMINI_MODEL_TRANSCRIBE`, `GEMINI_MODEL_EXPAND` e `GEMINI_PRICING_JSON` configuráveis).
+- **Controle de orçamento (`BudgetLedger`):**
+  - **Fail-closed:** modelos sem preço configurado são recusados antes de chamar a API.
+  - **Reserva preventiva atômica:** antes de cada chamada (incluindo transcrição passiva, expansão de consulta e retries), o custo máximo estimado é reservado em `budget_ledger` dentro de `BEGIN IMMEDIATE` — impedindo que chamadas concorrentes estourem o teto.
+  - **Precedência:** limite mensal bruto (padrão **US\$ 20**) sempre prevalece sobre o limite diário (**US\$ 2**). Subteto diário para trabalho passivo (`BUDGET_PASSIVE_DAILY_SHARE`, padrão 50%) impede que áudios longos esgotem o orçamento de respostas interativas.
+  - **Alerta mensal:** disparado uma única vez por mês (`kv`) quando o gasto acumulado atinge **US\$ 15**, notificando os administradores no privado.
+  - **Falhas, retries e crash recovery:** erros pré-chamada (`possiblyBilled: false`, ex.: download falhou ou HTTP 429/400) liberam a reserva (`released`); erros ambíguos (timeout) e reservas órfãs após crash (`reconcileStale`) são liquidados conservadoramente no valor reservado para nunca subcontar o consumo.
 
-## 4. Modelo de dados (rascunho)
+### ADR-008 — Hospedagem econômica no Google Cloud (Fase 5)
+- **Decisão preliminar:** VM única **Compute Engine `e2-micro`** (2 vCPU compartilhadas, 1 GB RAM) + **30 GB `pd-standard`** em região elegível ao *Always Free* (`us-central1`, `us-east1` ou `us-west1`), rodando Linux + Node 26 via `systemd` e SQLite local com backup diário.
+- **Motivo:** WhatsApp WebSocket exige conexão persistente 24/7 com estado local (Cloud Run cobraria instância mínima sempre ativa ~US\$ 15–25/mês).
+- **Custo pós-créditos promocionais (US\$ 300):**
+  - A VM `e2-micro` + 30 GB `pd-standard` custam **US\$ 0/mês** no *Always Free*.
+  - Atenção ao **IPv4 externo**, que o GCP cobra à parte (~US\$ 3,65/mês). Na Fase 5, testaremos **IPv6-only** (tanto WhatsApp quanto Gemini API suportam IPv6 nativamente) para aproximar a infraestrutura de **US\$ 0/mês**; caso alguma dependência operacional exija IPv4, o custo teto da VM permanece ~US\$ 3,65/mês.
+- Os US\$ 300 promocionais do GCP cobrem apenas infraestrutura (não a Gemini API); o consumo de IA usa os créditos do Google AI Pro (~US\$ 10/mês, saldo atual ~R\$ 65 no GDP) dentro dos tetos rígidos configurados.
 
-| Tabela | Campos principais |
+## 4. Limitações conhecidas e riscos
+
+| Risco / Limitação | Mitigação |
 |---|---|
-| `groups` | `jid` PK, `name`, `enabled`, `settings` JSON |
-| `participants` | `jid` PK, `lid`, `phone`, `display_name`, `preferred_lang` |
-| `messages` | `id` PK, `group_jid`, `wa_msg_id`, `sender_jid`, `ts`, `kind`, `text`, `transcript`, `lang`, `quoted_wa_msg_id`, `UNIQUE(group_jid, wa_msg_id)` |
-| `messages_fts` | FTS5 trigram (conteúdo externo: `text`, `transcript`) |
-| `translations` | `message_id`, `target_lang`, `text`, `model` (cache) |
-| `summaries` | `group_jid`, `day`, `text`, `last_message_id` |
-| `usage` | `day`, `model`, `input_tokens`, `output_tokens`, `cost_usd` |
-| `wa_auth` | chave/valor da sessão do Baileys |
-
-## 5. Estimativa de custo (ordem de grandeza)
-
-Cenário de referência: 3 grupos, 300 mensagens/dia, 20 áudios/dia de 40 s, 20 traduções/dia e 10 perguntas/dia. O áudio é tokenizado a cerca de 25 tokens/s. Preços de referência por 1M de tokens: rápido ≈ US\$ 0,50 de entrada (áudio) e US\$ 1,50 de saída; inteligente ≈ US\$ 1,50 de entrada e US\$ 7,50 de saída (estimativa conservadora).
-
-| Uso | Estimativa mensal |
-|---|---|
-| Transcrição de áudio (~0,8M tokens) | ≈ US\$ 0,50 |
-| Traduções | ≈ US\$ 0,20 |
-| Perguntas (~1,2M de entrada) | ≈ US\$ 2,50 |
-| Resumos diários | ≈ US\$ 0,40 |
-| **Total** | **≈ US\$ 3–4** (meta de teto: US\$ 8) |
-
-> [!WARNING]
-> Os preços e nomes de modelos do Gemini mudam com frequência. Eles devem ser confirmados no AI Studio na Fase 2. Também falta confirmar se os créditos mensais do Google AI Pro podem pagar o uso da Gemini API (exige um projeto com faturamento, o que **não** será feito sem autorização).
-
-## 6. Limitações e riscos
-
-| Risco | Impacto | Mitigação |
-|---|---|---|
-| Baileys é **não oficial** e viola os Termos de Uso do WhatsApp | O número pode ser banido | Número dedicado, baixo volume, só responde quando acionado, sem envios em massa |
-| Mudanças de protocolo do WhatsApp | Interrupção | Versão fixa, atualização manual revisada, adaptador isolado (plano B: whatsmeow) |
-| LID substitui o número de telefone | Identidade inconsistente | Tabela `participants` com `lid` e `phone`; mapeamento persistido |
-| PC Windows desligado, suspenso ou atualizando | Indisponibilidade | Fase 5: Agendador de Tarefas/serviço; avaliar uma VM gratuita (com autorização) |
-| Projeto dentro do OneDrive | Corrupção de SQLite e sessão, `node_modules` lento | `DATA_DIR` fora do OneDrive; recomendado mover o repositório para `C:\dev\SinoBridge` |
-| Alucinação nas respostas sobre o histórico | Informação falsa | Responder só com base nas mensagens recuperadas, citar a fonte e dizer "não encontrei" quando não houver base |
-| Prompt injection via mensagens do grupo | Comportamento indevido | As mensagens entram como dados delimitados; o bot não executa ações nem tem ferramentas |
-| Privacidade (LGPD) | Problema legal ou de confiança | Avisar os membros, retenção configurável, comando de exclusão, áudio apagado após transcrição |
-| Free tier ou créditos insuficientes | Bot sem resposta | Teto de orçamento, cache de traduções, modelo rápido por padrão |
-| Imagens, vídeos e documentos | Fora do MVP | Fase 6 (opcional) |
-
-## 7. Segurança
-
-- Segredos apenas no `.env` (ignorado pelo Git). A sessão do WhatsApp e o banco ficam em `DATA_DIR`, também fora do Git.
-- Logs **sem conteúdo de mensagens** por padrão (`LOG_MESSAGE_CONTENT=false`).
-- Lista de grupos permitidos: mensagens de outros grupos são descartadas **antes** de serem armazenadas.
-- Sem `child_process`, sem autoatualização e sem servidor HTTP exposto no MVP.
-- `npm audit` e versões fixas; `package-lock.json` versionado.
+| Cliente WhatsApp não oficial (violação de ToS) | Número dedicado, baixo volume, silêncio padrão, recusa de chamadas, sem disparos em massa |
+| Mudanças de protocolo ou LIDs não resolvidos | Adaptador isolado (`WhatsAppPort`), versão fixa, mapeamento persistido, suspensão em caso de incerteza |
+| Áudios/mensagens anteriores à entrada do bot | `targetUnavailable` explícito para o modelo nunca inventar conteúdo ausente |
+| Recall puramente lexical para sinônimos conceituais abstratos | Expansão bilíngue de termos na Fase 2; avaliação de busca semântica/embeddings só se métricas reais da Fase 4 indicarem necessidade |
+| Privacidade (LGPD) em grupos privados | Avisar participantes, logs sem texto por padrão, sem retenção de arquivos de áudio após transcrição, comandos de pausa e exclusão |
+| Prompt injection em mensagens de grupo | Mensagens entram como dados delimitados; o bot não executa ações externas nem expõe ferramentas |
+| Imagens, vídeos e documentos | Fora do escopo do MVP (Fase 6 opcional) |

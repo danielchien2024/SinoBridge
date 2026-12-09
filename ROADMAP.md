@@ -1,91 +1,96 @@
 # Roadmap do SinoBridge
 
-Cada fase só começa depois da **aprovação explícita** do responsável pelo projeto. Toda publicação no GitHub (`git push`) também exige autorização.
+Cada fase só começa após **aprovação explícita** do responsável pelo projeto. Toda publicação no GitHub (`git push`) também exige autorização.
 
 | Fase | Entrega | Recursos externos |
 |---|---|---|
-| 0 | Auditoria e fundação | Nenhum |
-| 1 | Núcleo offline (domínio + memória) | Nenhum |
-| 2 | Adaptador Gemini (tradução, transcrição, orçamento) | Chave da Gemini API (free tier), configurada pelo próprio usuário |
-| 3 | Conexão com o WhatsApp (somente ingestão, em silêncio) | Número dedicado |
-| 4 | Tradução e perguntas no grupo | Fases 2 e 3 |
-| 5 | Operação contínua | Decisão de hospedagem |
-| 6 | Melhorias opcionais | A definir |
+| 0 | Auditoria do WispBot e fundação | Nenhum |
+| 1 | Núcleo offline (domínio, autorização, memória, busca, orçamento, engine) | Nenhum (apenas `typescript` e `@types/node`) |
+| 2 | Adaptador Gemini (prompts bilíngues, transcrição, expansão de busca, CLI de teste) | Gemini API (somente após aprovação) |
+| 3 | Adaptador WhatsApp (Baileys v7) em modo silencioso + gestão de presença/chamadas | Número dedicado (somente após aprovação) |
+| 4 | Operação interativa em grupos e privado (compreensão contextual, tradução, histórico) | Fases 2 e 3 |
+| 5 | Implantação 24/7 no Google Cloud (`e2-micro` Always Free) e operação contínua | GCP (somente após aprovação) |
+| 6 | Melhorias opcionais (avaliação semântica, imagens, glossário, comando esquecer) | A definir |
 
 ---
 
-## Fase 0 — Auditoria e fundação ✅ (aguardando aprovação)
+## Fase 0 — Auditoria e fundação ✅ (aprovada)
 
-- [x] Auditoria do WispBot ([docs/AUDITORIA_WISPBOT.md](docs/AUDITORIA_WISPBOT.md))
+- [x] Auditoria integral do WispBot ([docs/AUDITORIA_WISPBOT.md](docs/AUDITORIA_WISPBOT.md)) sem alterar a cópia original
 - [x] Comparação de estratégias e recomendação (ADR-001)
-- [x] Inventário das ferramentas instaladas
-- [x] `README.md`, `AGENTS.md`, `ARCHITECTURE.md`, `ROADMAP.md`, `.gitignore`, `.env.example`, `THIRD_PARTY_NOTICES.md`
-- [x] Repositório local vinculado a `origin` (sem push)
+- [x] Inventário de ferramentas instaladas
+- [x] Documentação base, atribuições MIT ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)) e vínculo ao remoto `origin` (sem push)
 
-**Critérios de aceitação:** documentos revisados e aprovados; nenhum segredo no repositório; a pasta do WispBot não foi alterada.
+## Fase 1 — Núcleo offline ✅ (implementada, aguardando aprovação)
 
-## Fase 1 — Núcleo offline
+- [x] Reavaliação de Baileys v7 × Whatsmeow × WAHA × whatsapp-web.js e hospedagem GCP ([ARCHITECTURE.md](ARCHITECTURE.md))
+- [x] Instalação das dependências de desenvolvimento (`typescript@7.0.2`, `@types/node@26.6.11`)
+- [x] `config.ts` com validação fail-fast, orçamento (US\$ 2/dia, alerta US\$ 15/mês, limite US\$ 20/mês) e `DATA_DIR` portátil (`%LOCALAPPDATA%\SinoBridge` no Windows, XDG no Linux)
+- [x] Domínio puro: detecção de idioma pt/zh (incluindo frases mistas), normalização JID/LID/telefone, autorização por presença (fail-closed em incerteza), classificação determinística de interações (grupos + privado + encaminhamentos + continuidade + comandos admin) e controle determinístico de taxa
+- [x] Persistência SQLite (`node:sqlite`): migrações versionadas, deduplicação `(chat_id, wa_id)`, isolamento entre chats, persistência de `LID ↔ telefone`, fila de transcrição única e rastreabilidade de fontes (`requests.sources`)
+- [x] Busca lexical bilíngue FTS5 com Han espaçado (suporte a termos chineses de 1+ caracteres e português sem acentos/plural) + recuperação seletiva com orçamento de tokens e vizinhança
+- [x] `BudgetLedger`: reservas preventivas atômicas, precedência mensal > diário, subteto passivo, alerta mensal único, tratamento de concorrência/falhas/retries e reconciliação após crash
+- [x] `AuthService`, `Transcriber` (deduplicação em voo + reuso 0-token), `SinoBridgeEngine` (incluindo recusa/ignorar chamadas e crash recovery) e suíte automatizada 100% offline com fakes
 
-- `npm install` apenas das dependências de desenvolvimento (`typescript`, `@types/node`)
-- `config.ts` com validação das variáveis de ambiente
-- Detecção de idioma (pt/zh/outro) e parser de gatilhos e comandos
-- `node:sqlite`: migrações, repositórios, FTS5 trigram, deduplicação
-- Controle de orçamento (cálculo e teto) com relógio injetável
-- Fakes de `LlmClient` e `WhatsAppPort`
+**Critérios de aceitação da Fase 1**
+- `npm run typecheck` e `npm test` passam sem acesso à rede e sem credenciais.
+- Detecção de idioma ≥ 98% de acerto em ≥ 100 frases reais de pt-BR, zh-Hans e code-switching.
+- 100% de silêncio em mensagens sem gatilho em grupos; 100% dos privados não autorizados ignorados sem armazenamento.
+- Autorização por presença: grupos sem autorizador são suspensos/agendados para saída e só abandonados após reconfirmação; saída da última autorizadora interrompe o serviço; incerteza suspende sem abandonar.
+- Deduplicação, isolamento entre conversas, busca de termos chineses curtos (1–2 caracteres) e recuperação entre idiomas validados em testes.
+- Controle de orçamento impede ultrapassar US\$ 2/dia ou US\$ 20/mês (mensal prevalece), inclusive sob concorrência, transcrição passiva e retries; alerta mensal dispara uma única vez aos US\$ 15.
 
-**Critérios de aceitação**
-- `npm test` e `npm run typecheck` passam sem acesso à rede.
-- Detecção de idioma ≥ 98% de acerto em um conjunto de teste com 100 frases reais de pt e zh.
-- O parser de gatilhos ignora 100% das mensagens que não são gatilhos no conjunto de teste.
-- Inserir a mesma mensagem duas vezes gera um único registro.
-- Uma busca FTS em zh e pt retorna a mensagem esperada.
+## Fase 2 — Adaptador Gemini (aguardando aprovação)
 
-## Fase 2 — Adaptador Gemini
-
-- `@google/genai`, prompts versionados em `src/ai/prompts/`
-- Casos de uso `translate` (com cache) e `transcribe` (JSON: idioma e texto)
-- Registro de uso e custo; teto diário e mensal
-- CLI local de teste (`node src/cli/try.ts`), sem WhatsApp
-
-**Critérios de aceitação**
-- Tradução pt→zh e zh→pt revisada manualmente em 30 frases, com ≥ 90% avaliadas como naturais.
-- Repetir uma tradução usa o cache (0 tokens).
-- Ao atingir o teto, a chamada é bloqueada e o motivo é registrado.
-- Nenhuma chave aparece em logs ou no Git.
-
-## Fase 3 — WhatsApp em modo silencioso
-
-- Baileys v7 com versão exata; sessão em SQLite; pareamento por código
-- Normalizador de mensagens (com atribuição ao WispBot, se houver porte), mapeamento LID↔telefone persistido
-- Lista de grupos permitidos; ingestão de texto e áudio; transcrição `eager` com limite de duração; áudio apagado depois de transcrito
-- Reconexão com espera exponencial; deduplicação; mensagens recebidas offline são armazenadas e nunca respondidas
+- Instalação de `@google/genai` e implementação de `GeminiLlmAdapter` sobre `LlmPort`
+- Prompts versionados em `src/ai/prompts/`:
+  - Interpretação contextualizada (padrão), tradução literal integral, resposta fundamentada no histórico com citações e regra estrita de não alucinar
+  - Transcrição fiel em JSON (texto + idioma)
+  - Expansão de consulta bilíngue (pt ⇄ zh)
+- Avaliação comparativa de modelos Gemini (qualidade pt/zh, latência e custo real por tarefa) com tabela de preços validada no AI Studio
+- CLI local offline/interativa (`src/cli/try.ts`) para testar com áudio e diálogos reais sem conectar WhatsApp
 
 **Critérios de aceitação**
-- 48 h conectado em um grupo de teste: **0 mensagens enviadas**, 100% das mensagens armazenadas e sem duplicatas.
-- Mensagens de grupos fora da lista não são gravadas.
-- Depois de um reinício, a sessão é retomada sem novo pareamento.
+- Avaliações manuais de compreensão contextual e tradução (≥ 30 casos reais pt/zh, incluindo ambiguidades e referências implícitas) com ≥ 90% aprovadas como naturais e precisas.
+- Transcrição fiel em áudios pt-BR e zh-Hans; reuso da transcrição gasta 0 tokens.
+- Expansão de consulta recupera mensagens em chinês a partir de perguntas em português e vice-versa.
+- Orçamento e alerta mensal validados com uso real controlado; nenhuma chave em logs ou Git.
 
-## Fase 4 — Tradução e perguntas no grupo
+## Fase 3 — Adaptador WhatsApp em modo silencioso (aguardando aprovação)
 
-- Gatilhos: @menção, resposta ao bot, `/t` `/tr` `/翻译` (tradução da mensagem citada), `/p` `/问` (pergunta)
-- Respostas no idioma de quem perguntou; recuperação por FTS + janela recente + resumos diários; citação de autor e data
-- Intervalo mínimo por usuário; indicador "digitando…"; atraso curto
+- Instalação de `baileys` (versão fixa) e implementação de `BaileysAdapter` sobre `WhatsAppPort`
+- Estado de autenticação do Baileys salvo em SQLite (sem `useMultiFileAuthState`) e pareamento por código/QR
+- Normalização de mensagens (texto, áudio, citações, menções, encaminhamentos), captura de eventos `group-participants.update`, mapeamento `LID ↔ telefone`, reconexão exponencial e `rejectCall`
+- Flag de modo sombra (`SHADOW_MODE=true`): acompanha grupos autorizados, transcreve áudios passivos e valida autorização/chamadas sem enviar respostas em grupos
 
 **Critérios de aceitação**
-- Tradução de uma mensagem citada (texto ou áudio) em ≤ 10 s no p95.
-- Em 20 perguntas com resposta conhecida, ≥ 85% corretas e com citação; nas perguntas sem base, responde "não encontrei" (0 alucinações).
-- Idioma da resposta = idioma da pergunta em ≥ 98% dos casos.
-- Custo projetado ≤ US\$ 5/mês no cenário de referência do ARCHITECTURE.md.
+- 48 h conectado em grupo de teste: 0 mensagens enviadas indevidamente, 0 duplicatas, sessão restaurada após reinício sem novo pareamento.
+- Grupo sem autorizador não armazena mensagens e é abandonado após confirmação; grupo com incerteza de LID é suspenso sem saída indevida.
+- Ligações 1:1, em grupo e de vídeo recusadas/ignoradas sem travar o processo.
+- Decisão explícita de seguir com Baileys v7 ou acionar Plano B (Whatsmeow) com base em estabilidade medida.
 
-## Fase 5 — Operação contínua
+## Fase 4 — Experiência completa em grupos e privado (aguardando aprovação)
 
-- Supervisão do processo (Agendador de Tarefas/serviço no Windows ou systemd em Linux)
-- Backup diário do SQLite, rotação de logs, verificação de saúde, alerta ao dono por mensagem privada
-- Retenção configurável e comandos de administrador: pausar, retomar, esquecer período e status/custo
-- Decisão sobre hospedagem 24/7 (PC local × VM gratuita), **com autorização**
+- Ativação das respostas interativas em grupos autorizados e encaminhamentos no privado
+- Ajuste fino de prompts, formato adaptativo de resposta, citações de autor/data e limites de abuso
+- Avaliação empírica da recuperação de contexto (decisão baseada em dados sobre necessidade ou não de busca semântica/embeddings)
 
-**Critérios de aceitação:** 7 dias seguidos sem intervenção manual; a restauração do backup funciona; o comando "esquecer" remove os dados do período.
+**Critérios de aceitação**
+- Menção isolada explica contextualmente a mensagem citada ou anterior; continuidade por resposta ao bot mantém contexto anterior.
+- Encaminhamentos e áudios no privado por autorizados respondidos em pt-BR por padrão.
+- Em ≥ 20 perguntas com histórico conhecido (incluindo buscas entre idiomas e termos chineses curtos), ≥ 85% corretas e rastreáveis; 0 alucinações quando o contexto não existe.
+- Idioma da resposta corresponde ao solicitante (ou instrução explícita) em ≥ 98% dos casos.
 
-## Fase 6 — Opcional
+## Fase 5 — Operação contínua no Google Cloud (aguardando aprovação)
 
-Descrição de imagens sob demanda; embeddings se o acerto da Fase 4 ficar abaixo da meta; glossário por grupo (termos comerciais e nomes próprios); resumo diário bilíngue sob demanda.
+- Provisionamento econômico em GCP (`e2-micro` Always Free + 30 GB `pd-standard`, validação de conectividade IPv6-only × IPv4)
+- Execução via `systemd`, backup diário do SQLite, rotação de logs, monitoramento de saúde e alerta ao dono
+- Comandos administrativos adicionais (ex.: retenção/exclusão de período)
+
+**Critérios de aceitação:** 7 dias contínuos na nuvem sem intervenção manual; backup restaurável testado; custo de infraestrutura validado dentro do planejado para o período pós-créditos.
+
+## Fase 6 — Melhorias opcionais
+
+- Busca semântica/embeddings (somente se métricas da Fase 4 mostrarem necessidade real)
+- Compreensão de imagens/documentos sob demanda
+- Glossário contextual por grupo (nomes próprios, termos de trabalho/amigos)

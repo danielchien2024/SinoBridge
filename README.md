@@ -1,52 +1,51 @@
 # SinoBridge
 
-Assistente conversacional bilíngue (**português brasileiro ⇄ chinês simplificado**) que participa de grupos do WhatsApp como um integrante virtual: acompanha as conversas, entende textos e áudios, mantém memória persistente e **só fala quando é chamado**.
+**Intérprete conversacional bilíngue com memória contextual** (**português brasileiro ⇄ chinês simplificado**) para grupos comuns do WhatsApp. Ferramenta privada e de pequena escala para ajudar amigos a se entenderem além da tradução literal.
 
 > [!IMPORTANT]
-> Status: **Fase 0, fundação.** Ainda não há código funcional. Veja o [ROADMAP](ROADMAP.md).
+> Status: **Fase 1 (núcleo offline) implementada e testada.** WhatsApp, Gemini API e Google Cloud ainda não foram conectados. Veja o [ROADMAP](ROADMAP.md).
 
-## O que ele fará
+## Como funciona
 
-- **Traduzir sob demanda:** responda a uma mensagem (texto ou áudio) com `/t` ou `/翻译`.
-- **Responder sobre o histórico:** `@SinoBridge o que o fornecedor disse ontem sobre o prazo?` A resposta vem no idioma da pergunta e cita autor e data.
-- **Transcrever áudios** uma única vez e guardar o texto na memória.
-- **Ficar em silêncio** em qualquer outra situação, sem gastar tokens.
-- Funcionar **apenas nos grupos autorizados**.
+- **Compreensão contextualizada por padrão:** ao mencionar o bot isoladamente (`@SinoBridge`), ele explica a mensagem citada ou a mensagem relevante anterior considerando o histórico, nuances culturais e referências implícitas.
+- **Tradução e transcrição integrais sob demanda:** `/t`, `/翻译`, `/transcrever` ou instruções explícitas em linguagem natural.
+- **Perguntas sobre o histórico:** responde no idioma de quem perguntou, citando o contexto recuperado, sem inventar informações.
+- **Continuidade natural:** responder a uma mensagem do próprio bot continua o assunto com o contexto anterior.
+- **Encaminhamentos no privado:** mensagens e áudios encaminhados no privado por pessoas autorizadas são explicados em português brasileiro (configurável via `DM_DEFAULT_LANG`).
+- **Áudios passivos:** compreende também áudios não direcionados ao bot, transcrevendo uma única vez e reutilizando o texto sem acumular arquivos de mídia.
+- **Silêncio padrão e recusa de chamadas:** nunca fala sem ser chamado (0 tokens interativos) e recusa/ignora ligações e videochamadas.
+- **Autorização por presença:** qualquer grupo com pelo menos uma pessoa autorizadora fica ativo para todos os membros; sem autorizador, o serviço é interrompido e o grupo é abandonado após confirmação.
 
 ## Stack
 
 | Camada | Escolha |
 |---|---|
-| Runtime | Node.js 26 LTS, TypeScript executado nativamente (sem build) |
-| WhatsApp | [Baileys](https://github.com/WhiskeySockets/Baileys) v7 (não oficial) |
-| IA | Gemini API via `@google/genai` (modelo rápido + modelo inteligente) |
-| Memória | SQLite embutido (`node:sqlite`) + busca FTS5 |
-| Testes | `node:test` (nativo) |
+| Runtime | Node.js 26 LTS + TypeScript executado nativamente (sem build) |
+| WhatsApp (Fase 3) | Baileys v7 (preferencial, atrás de `WhatsAppPort`; Whatsmeow como Plano B) |
+| IA (Fase 2) | Gemini API via `@google/genai` (modelos configuráveis) |
+| Memória e busca | SQLite nativo (`node:sqlite`) + FTS5 bilíngue (suporte a termos chineses de 1+ caracteres) |
+| Orçamento | Controle preventivo e persistente em SQLite (diário US\$ 2 · alerta US\$ 15 · limite mensal US\$ 20) |
+| Testes | `node:test` (100% offline com adaptadores simulados) |
+| Hospedagem (Fase 5) | Google Cloud (`e2-micro` Always Free em Linux) |
 
-Os detalhes e as justificativas estão em [ARCHITECTURE.md](ARCHITECTURE.md). A análise do projeto de referência está em [docs/AUDITORIA_WISPBOT.md](docs/AUDITORIA_WISPBOT.md).
+Detalhes em [ARCHITECTURE.md](ARCHITECTURE.md) e auditoria do projeto de referência em [docs/AUDITORIA_WISPBOT.md](docs/AUDITORIA_WISPBOT.md).
 
-## Pré-requisitos
-
-- Node.js ≥ 26 (já instalado: v26.14.0)
-- Um número de WhatsApp **dedicado** ao bot (necessário a partir da Fase 3)
-- Uma chave da Gemini API configurada no seu `.env` local (necessária a partir da Fase 2)
-
-## Configuração (a partir da Fase 1)
+## Desenvolvimento local
 
 ```powershell
 Copy-Item .env.example .env   # preencha localmente; nunca versione o .env
-npm install
+npm install                   # instala apenas typescript e @types/node (Fase 1)
+npm run typecheck
 npm test
 ```
 
+Por padrão, os dados locais ficam em `%LOCALAPPDATA%\SinoBridge` no Windows (fora do OneDrive) e `~/.local/share/sinobridge` no Linux.
+
 ## Aviso
 
-O Baileys é um cliente **não oficial** do WhatsApp Web. Usá-lo viola os Termos de Uso do WhatsApp e pode levar ao banimento do número. Use um número que você aceite perder e avise os membros dos grupos de que um assistente registra as conversas.
+O acesso a grupos comuns do WhatsApp utiliza clientes não oficiais (como Baileys), o que viola os Termos de Uso do WhatsApp e implica risco de banimento da conta. Use um número dedicado e informe os participantes do grupo.
 
-## Créditos
+## Créditos e licença
 
-Algumas decisões e padrões vieram do [WispBot](https://github.com/najibelmokhtari/wispbot) (MIT, © 2026 Najib El Mokhtari). Veja [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-
-## Licença
-
-Repositório privado. A licença ainda não foi definida pelo proprietário.
+Referência arquitetural: [WispBot](https://github.com/najibelmokhtari/wispbot) (MIT, © 2026 Najib El Mokhtari) — veja [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Repositório privado (`UNLICENSED`).
