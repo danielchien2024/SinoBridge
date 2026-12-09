@@ -56,7 +56,6 @@ export class FakeWhatsApp implements WhatsAppPort {
   readonly metadataErrorChats = new Set<string>();
   readonly audios = new Map<string, { bytes: Uint8Array; mimeType: string }>();
   readonly downloadErrorRefs = new Set<string>();
-  readonly releasedMedia: string[] = [];
   readonly leftGroups: string[] = [];
   readonly sent: Array<{ chatId: string; text: string; replyToWaId?: string; waId: string }> = [];
   readonly rejectedCalls: Array<{ callId: string; fromJid: string }> = [];
@@ -81,11 +80,6 @@ export class FakeWhatsApp implements WhatsAppPort {
     this.downloadCalls++;
     if (this.downloadErrorRefs.has(mediaRef)) throw new Error('download_network_error');
     return this.audios.get(mediaRef) ?? null;
-  }
-
-  releaseMedia(mediaRef: string): void {
-    this.releasedMedia.push(mediaRef);
-    this.audios.delete(mediaRef);
   }
 
   async sendMessage(chatId: string, text: string, opts?: { replyToWaId?: string }): Promise<{ waId: string }> {

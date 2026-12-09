@@ -28,6 +28,7 @@ import { createSqliteAuthState, type SqliteAuthHandle } from './auth-store.ts';
 import { InMemoryMediaCache } from './media-cache.ts';
 import {
   buildPersonRef,
+  deserializeAudioMediaRef,
   extractIdentityRefFromLidMapping,
   extractIdentityRefsFromContacts,
   extractIdentityRefsFromKey,
@@ -211,7 +212,7 @@ export class BaileysAdapter implements WhatsAppPort {
 
   async downloadAudio(mediaRef: string): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
     if (!this.sock) throw new Error('WhatsApp socket is not connected');
-    const raw = this.mediaCache.get(mediaRef);
+    const raw = deserializeAudioMediaRef(mediaRef) ?? this.mediaCache.get(mediaRef);
     if (!raw) return null;
     const buf = await this.mediaDownloader(raw, this.sock);
     const inner = normalizeMessageContent(raw.message);
@@ -220,20 +221,16 @@ export class BaileysAdapter implements WhatsAppPort {
     return { bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength), mimeType };
   }
 
-  releaseMedia(mediaRef: string): void {
-    this.mediaCache.delete(mediaRef);
-  }
-
-  async sendMessage(chatId: string, text: string, opts?: { replyToWaId?: string }): Promise<{ waId: string }> {
+  async sendMessage(chatId: string, text: string, opts?: { replyToWaId?: string }): Promise<{ waId: string; suppressed?: boolean }> {
     if (this.config.wa.shadowMode) {
-      const waId = `shadow_${this.shadowSeq++}`;
+      const waId = `shadow_${this.clock.now()}_${this.shadowSeq++}`;
       this.log.info('wa.shadow_suppressed_send', {
         chatId,
         replyToWaId: opts?.replyToWaId ?? null,
         chars: text.length,
         reply: text,
       });
-      return { waId };
+      return { waId, suppressed: true };
     }
     if (!this.sock) throw new Error('WhatsApp socket is not connected');
     const quoted = opts?.replyToWaId ? (this.mediaCache.get(`${normalizeJid(chatId)}:${opts.replyToWaId}`) ?? undefined) : undefined;
@@ -517,10 +514,8 @@ export class BaileysAdapter implements WhatsAppPort {
         const idRefs = extractIdentityRefsFromKey(raw.key);
         if (idRefs.length > 0) this.hooks?.registerIdentities(idRefs);
 
-        const mediaRef = dedupKey;
         const msg = normalizeMessage(raw, {
           chatName: isGroupJid(chatId) ? this.groupNames.get(chatId) : undefined,
-          mediaRef,
           offline: type === 'append',
           nowMs: now,
         });
@@ -541,9 +536,9 @@ export class BaileysAdapter implements WhatsAppPort {
             ? { ...msg, offline: true }
             : msg;
 
-        // Cache raw message in memory briefly for audio download or quoted-reply support.
-        if (normalized.kind === 'audio' || !this.config.wa.shadowMode) {
-          this.mediaCache.put(mediaRef, raw);
+        // Cache raw message briefly only for quoted-reply support when sending is enabled.
+        if (!this.config.wa.shadowMode) {
+          this.mediaCache.put(dedupKey, raw);
         }
 
         await this.hooks?.onMessage(normalized);

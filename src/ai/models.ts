@@ -1,4 +1,4 @@
-import type { PriceTable } from '../budget/pricing.ts';
+import { resolveEffectiveThinkingLevel, type PriceTable } from '../budget/pricing.ts';
 
 /**
  * Verified Gemini API pricing (USD per 1M tokens, Global Standard Paid Tier — Dec 2026).
@@ -44,11 +44,8 @@ export function resolvePricingTable(overrides: PriceTable): PriceTable {
 export type GeminiThinkingLevel = 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH';
 
 /**
- * Generation-aware thinkingConfig:
- * - Gemini 4 (`hydrogen`/`neon`/`carbon`): supports LOW/MEDIUM/HIGH/XHIGH (MINIMAL returns 400 -> clamped to LOW).
- * - Gemini 3.6/3.7/3.8 Flash: supports LOW/MEDIUM/HIGH (MINIMAL returns 400 -> clamped to LOW).
- * - Gemini 3.1/3.5 Flash-Lite & 3.5 Flash: supports MINIMAL/LOW/MEDIUM/HIGH.
- * - Gemini 2.5: uses integer thinkingBudget (0 disables thinking on Flash).
+ * Generation-aware thinkingConfig, delegating directly to `resolveEffectiveThinkingLevel`
+ * so budget reservations, maxOutputTokens, and API calls always agree.
  */
 export function thinkingConfigFor(
   model: string,
@@ -56,22 +53,19 @@ export function thinkingConfigFor(
   overrideLevel?: GeminiThinkingLevel | null,
 ): { thinkingBudget?: number; thinkingLevel?: GeminiThinkingLevel } | undefined {
   const m = model.toLowerCase();
-  const level = overrideLevel ?? undefined;
+  const configured = overrideLevel ? (overrideLevel.toLowerCase() as 'minimal' | 'low' | 'medium' | 'high') : null;
+  const effective = resolveEffectiveThinkingLevel(model, task, configured);
 
-  if (m.includes('gemini-4') || /gemini-3\.[6-9]-flash/.test(m)) {
-    const resolved: GeminiThinkingLevel = level && level !== 'MINIMAL' ? level : 'LOW';
-    return { thinkingLevel: resolved };
-  }
-  if (m.includes('gemini-3')) {
-    return { thinkingLevel: level ?? (task === 'respond' ? 'LOW' : 'MINIMAL') };
+  if (m.includes('gemini-4') || m.includes('gemini-3')) {
+    return { thinkingLevel: effective.toUpperCase() as GeminiThinkingLevel };
   }
   if (m.includes('gemini-2.5-pro')) {
-    const map: Record<GeminiThinkingLevel, number> = { MINIMAL: 128, LOW: 256, MEDIUM: 1024, HIGH: 2048 };
-    return { thinkingBudget: level ? map[level] : task === 'respond' ? 256 : 128 };
+    const map = { none: 128, minimal: 128, low: 256, medium: 1024, high: 2048 } as const;
+    return { thinkingBudget: map[effective] };
   }
   if (m.includes('gemini-2.5')) {
-    const map: Record<GeminiThinkingLevel, number> = { MINIMAL: 0, LOW: 0, MEDIUM: 512, HIGH: 1024 };
-    return { thinkingBudget: level ? map[level] : 0 };
+    const map = { none: 0, minimal: 0, low: 0, medium: 512, high: 1024 } as const;
+    return { thinkingBudget: map[effective] };
   }
   return undefined;
 }

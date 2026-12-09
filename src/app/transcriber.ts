@@ -36,6 +36,7 @@ export class Transcriber {
   private readonly log: Logger;
   private readonly onMonthlyAlert: (snap: BudgetSnapshot) => Promise<void>;
   private readonly isPaused: () => boolean;
+  private readonly isChatActive: (chatId: string) => Promise<boolean>;
   private readonly inFlight = new Map<number, Promise<TranscribeAttemptResult>>();
 
   constructor(deps: {
@@ -47,6 +48,7 @@ export class Transcriber {
     clock: Clock;
     log: Logger;
     isPaused: () => boolean;
+    isChatActive?: (chatId: string) => Promise<boolean>;
     onMonthlyAlert: (snap: BudgetSnapshot) => Promise<void>;
   }) {
     this.store = deps.store;
@@ -57,6 +59,7 @@ export class Transcriber {
     this.clock = deps.clock;
     this.log = deps.log;
     this.isPaused = deps.isPaused;
+    this.isChatActive = deps.isChatActive ?? (async () => true);
     this.onMonthlyAlert = deps.onMonthlyAlert;
   }
 
@@ -124,19 +127,27 @@ export class Transcriber {
   }
 
   private async runClaimed(msg: StoredMessage, passive: boolean): Promise<TranscribeAttemptResult> {
+    const fallbackStatus = this.config.audio.mode === 'eager' ? 'pending' : 'none';
+    if (!(await this.isChatActive(msg.chatId))) {
+      this.store.releaseTranscript(msg.id, fallbackStatus);
+      return { message: this.store.getMessage(msg.id), status: 'unavailable' };
+    }
+
     const now = this.clock.now();
     const model = this.config.llm.models.transcribe;
     const seconds = Math.max(1, msg.audioSeconds ?? 30);
     const audioInputTokens = Math.ceil(seconds * this.config.audio.tokensPerSecond);
     // Coherent limit used for both preventive budget reservation and LLM generation.
-    const maxOutputTokens = effectiveMaxOutputTokens('transcribe', this.config.llm.maxOutputTokens, this.config.llm.thinkingLevel, seconds);
+    const maxOutputTokens = effectiveMaxOutputTokens('transcribe', this.config.llm.maxOutputTokens, this.config.llm.thinkingLevel, {
+      model,
+      audioSeconds: seconds,
+    });
     const estimate = {
       inputTokens: audioInputTokens + 200,
       audioInputTokens,
       outputTokens: maxOutputTokens,
     };
 
-    const fallbackStatus = this.config.audio.mode === 'eager' ? 'pending' : 'none';
     let reservation;
     try {
       reservation = this.budget.reserve({
@@ -183,13 +194,19 @@ export class Transcriber {
 
     if (!payload) {
       // Never called the LLM -> release reservation in full.
-      // A null return (cache miss / process restart) is terminal; a thrown error retries with backoff.
+      // A null return (unrecoverable missing metadata) is terminal; a thrown error retries with backoff.
       this.budget.release(reservation.id, this.clock.now());
       const terminal = !downloadFailed;
       const attempt = msg.transcriptAttempts + 1;
       const nextRetryAt = terminal ? null : this.clock.now() + retryDelayMs(attempt);
-      const nextStatus = this.store.failTranscript(msg.id, this.config.audio.maxAttempts, terminal, nextRetryAt);
-      if (mediaRef && nextStatus === 'failed') this.wa.releaseMedia?.(mediaRef);
+      this.store.failTranscript(msg.id, this.config.audio.maxAttempts, terminal, nextRetryAt);
+      return { message: this.store.getMessage(msg.id), status: 'unavailable' };
+    }
+
+    // Abort before calling Gemini if group authorization was revoked during download.
+    if (!(await this.isChatActive(msg.chatId))) {
+      this.budget.release(reservation.id, this.clock.now());
+      this.store.releaseTranscript(msg.id, fallbackStatus);
       return { message: this.store.getMessage(msg.id), status: 'unavailable' };
     }
 
@@ -199,7 +216,6 @@ export class Transcriber {
     if (cached) {
       this.budget.release(reservation.id, this.clock.now());
       this.store.completeTranscript(msg.id, cached.transcript, cached.lang, cached.model, audioSha256);
-      if (mediaRef) this.wa.releaseMedia?.(mediaRef);
       if (!msg.isForwarded && cached.lang !== 'und') {
         this.store.bumpLang(msg.senderId, msg.senderName, cached.lang, this.clock.now());
       }
@@ -217,7 +233,6 @@ export class Transcriber {
       const settled = this.budget.settle(reservation.id, model, out.usage, this.clock.now());
       const lang = out.lang === 'und' ? detectLang(out.text) : out.lang;
       this.store.completeTranscript(msg.id, out.text, lang, model, audioSha256);
-      if (mediaRef) this.wa.releaseMedia?.(mediaRef);
       if (!msg.isForwarded && lang !== 'und') {
         this.store.bumpLang(msg.senderId, msg.senderName, lang, this.clock.now());
       }
@@ -247,7 +262,6 @@ export class Transcriber {
       const attempt = msg.transcriptAttempts + 1;
       const nextRetryAt = terminal ? null : this.clock.now() + retryDelayMs(attempt);
       const nextStatus = this.store.failTranscript(msg.id, this.config.audio.maxAttempts, terminal, nextRetryAt);
-      if (mediaRef && nextStatus === 'failed') this.wa.releaseMedia?.(mediaRef);
       this.log.warn('transcribe.failed', {
         messageId: msg.id,
         attempt,

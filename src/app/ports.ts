@@ -23,9 +23,7 @@ export interface WhatsAppPort {
   leaveGroup(chatId: string): Promise<void>;
   /** Downloads an audio payload into memory (never requires persistent media files on disk). */
   downloadAudio(mediaRef: string): Promise<{ bytes: Uint8Array; mimeType: string } | null>;
-  /** Releases a cached audio reference after transcription completes or fails terminally. */
-  releaseMedia?(mediaRef: string): void;
-  sendMessage(chatId: string, text: string, opts?: { replyToWaId?: string }): Promise<{ waId: string }>;
+  sendMessage(chatId: string, text: string, opts?: { replyToWaId?: string }): Promise<{ waId: string; suppressed?: boolean }>;
   /** Attempts to reject an incoming call; returns false if unsupported or impossible. */
   rejectCall(callId: string, fromJid: string): Promise<boolean>;
 }

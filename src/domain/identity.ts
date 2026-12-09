@@ -37,24 +37,6 @@ export function normalizePhone(value: string): string | null {
   return /^\d{8,15}$/.test(digits) ? digits : null;
 }
 
-/**
- * Returns the 12↔13-digit alternate form ONLY for Brazilian mobile numbers
- * migrated under ANATEL's 9th-digit rule (`55 + DDD(11–99) + [9]? + [6–9]XXXXXXX`).
- *
- * Strictly returns null for:
- * - non-Brazilian numbers,
- * - invalid DDDs (containing 0),
- * - Brazilian landlines (`2–5`) and post-2016 `9[0–5]` mobile numbers whose 8-digit
- *   form could collide with a distinct landline subscriber.
- */
-export function brazilianMobileAlternate(phone: string): string | null {
-  const m13 = /^55([1-9][1-9])9([6-9]\d{7})$/.exec(phone);
-  if (m13) return `55${m13[1]}${m13[2]}`;
-  const m12 = /^55([1-9][1-9])([6-9]\d{7})$/.exec(phone);
-  if (m12) return `55${m12[1]}9${m12[2]}`;
-  return null;
-}
-
 export function phoneFromJid(jid: string): string | null {
   const n = normalizeJid(jid);
   if (!n.endsWith('@s.whatsapp.net')) return null;

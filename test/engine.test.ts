@@ -576,7 +576,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     if (r2.status === 'replied') assert.equal(store.getRequest(r2.requestId)?.statusReason, 'truncated');
   });
 
-  it('batches simultaneous DM forwarded texts and audios into one cohesive call, supports follow-up instructions, and preserves chat isolation & group silence', async () => {
+  it('batches simultaneous DM forwarded texts and audios into one cohesive call while keeping independent requests, chats and group silence separate', async () => {
     const { engine, wa, llm, store, clock, groupId } = setup({ FORWARD_BATCH_WINDOW_MS: '40' });
     const dm1 = '5511999991111@s.whatsapp.net';
     const dm2 = '5511999992222@s.whatsapp.net';
@@ -639,17 +639,104 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     // Group remained 100% silent.
     assert.equal(wa.sent.some((s) => s.chatId === groupId), false);
 
-    // 2. Forwarding 2 messages followed immediately by an explicit instruction attaches the instruction and flushes immediately.
+    // 2. A non-forwarded request arriving during an open forward batch flushes the batch first and runs independently (never hijacked).
     assert.equal((await engine.onMessage(dmMsg(dm1, '5511999991111', 'f1', { text: '合同价格改为12万人民币' }))).status, 'batched');
     assert.equal((await engine.onMessage(dmMsg(dm1, '5511999991111', 'f2', { text: '付款条件30%定金' }))).status, 'batched');
-    const immediateFlush = await engine.onMessage(
-      dmMsg(dm1, '5511999991111', 'f_inst', { isForwarded: false, text: 'traduz literalmente em português' }),
+    const independent = await engine.onMessage(
+      dmMsg(dm1, '5511999991111', 'indep_tr', { isForwarded: false, text: '/t Bom dia, tudo certo?' }),
     );
-    assert.equal(immediateFlush.status, 'replied');
-    const lastCall = llm.respondCalls.at(-1)!;
-    assert.equal(lastCall.intent, 'translate');
-    assert.equal(lastCall.instruction, 'traduz literalmente em português');
-    assert.equal(lastCall.targets?.length, 2);
+    assert.equal(independent.status, 'replied');
+    const prevBatchCall = llm.respondCalls.at(-2)!;
+    const indepCall = llm.respondCalls.at(-1)!;
+    assert.equal(prevBatchCall.targets?.length, 2, 'forwarded batch must flush as its own request');
+    assert.equal(indepCall.intent, 'translate');
+    assert.equal(indepCall.instruction, 'Bom dia, tudo certo?');
+    assert.equal(indepCall.targets, undefined, 'independent command must NOT be merged into the forward batch');
+  });
+
+  it('aborts in-flight group requests upon authorization loss and serializes concurrent requests without drops', async () => {
+    const { engine, wa, llm, clock, groupId } = setup();
+
+    // 1. In-flight authorization revocation: authorizer leaves while LLM is generating -> reply MUST NOT be sent.
+    let releaseLlm!: () => void;
+    const llmStarted = new Promise<void>((res) => {
+      llm.onRespond = async () => {
+        res();
+        await new Promise<void>((r) => {
+          releaseLlm = r;
+        });
+        return { text: 'Resposta que não deve ser enviada', usage: { inputTokens: 300, outputTokens: 50 } };
+      };
+    });
+
+    const inflightReq = engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'inflight_1',
+        sender: { jid: '8613800138000@s.whatsapp.net', phone: '8613800138000' },
+        text: '@SinoBridge explica',
+      }),
+    );
+    await llmStarted;
+
+    wa.groups.set(groupId, [{ jid: '5511900000000@s.whatsapp.net' }, { jid: '8613800138000@s.whatsapp.net' }]);
+    await engine.onParticipantsChanged(groupId, {
+      action: 'remove',
+      participants: [{ jid: '5511999991111@s.whatsapp.net', phone: '5511999991111' }],
+    });
+    releaseLlm();
+
+    const outcome = await inflightReq;
+    assert.equal(outcome.status, 'denied');
+    if (outcome.status === 'denied') assert.equal(outcome.reason, 'group_unauthorized');
+    assert.equal(wa.sent.length, 0, 'must not send reply after group lost authorization mid-flight');
+
+    // 2. Concurrent legitimate requests across same chat and another chat: all complete in order with 0 drops.
+    wa.groups.set(groupId, [
+      { jid: '5511900000000@s.whatsapp.net', phone: '5511900000000' },
+      { jid: '5511999991111@s.whatsapp.net', phone: '5511999991111' },
+      { jid: '8613800138000@s.whatsapp.net', phone: '8613800138000' },
+    ]);
+    await engine.onParticipantsChanged(groupId, {
+      action: 'add',
+      participants: [{ jid: '5511999991111@s.whatsapp.net', phone: '5511999991111' }],
+    });
+
+    const order: string[] = [];
+    let active = 0;
+    let maxActive = 0;
+    llm.onRespond = async (input) => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((r) => setTimeout(r, 15));
+      order.push(input.instruction);
+      active--;
+      return { text: `ok:${input.instruction}`, usage: { inputTokens: 200, outputTokens: 20 } };
+    };
+
+    const burst = await Promise.all([
+      engine.onMessage(groupMsg(groupId, { messageId: 'c1', text: '@SinoBridge q1', timestamp: clock.now() })),
+      engine.onMessage(groupMsg(groupId, { messageId: 'c2', text: '@SinoBridge q2', timestamp: clock.now() })),
+      engine.onMessage(groupMsg(groupId, { messageId: 'c3', text: '@SinoBridge q3', timestamp: clock.now() })),
+      engine.onMessage({
+        chatId: '5511999991111@s.whatsapp.net',
+        chatType: 'direct',
+        messageId: 'd1',
+        sender: { jid: '5511999991111@s.whatsapp.net', phone: '5511999991111' },
+        timestamp: clock.now(),
+        kind: 'text',
+        text: 'pergunta dm 1',
+        mentions: [],
+        isForwarded: false,
+        fromMe: false,
+      }),
+    ]);
+    assert.equal(burst.every((r) => r.status === 'replied'), true);
+    assert.deepEqual(
+      order.filter((x) => x.startsWith('q')),
+      ['q1', 'q2', 'q3'],
+      'same-chat requests must execute in strict FIFO order',
+    );
+    assert.ok(maxActive <= 3);
   });
 
   it('recovers pending audio transcriptions after transient Gemini HTTP 503 with backoff and terminates permanent cache misses', async () => {
@@ -672,9 +759,9 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal(llm.transcribeCalls.length, 2);
     assert.equal(store.getMessageByWaId(groupId, 'a20')?.transcriptStatus, 'pending');
     assert.equal(store.getMessageByWaId(groupId, 'a21')?.transcriptStatus, 'pending');
+    assert.equal(store.getMessageByWaId(groupId, 'a20')?.mediaRef, 'ref_503_1');
     assert.equal(store.getMessageByWaId(groupId, 'a20')?.transcriptAttempts, 1);
     assert.equal(store.getMessageByWaId(groupId, 'a21')?.transcriptAttempts, 1);
-    assert.deepEqual(wa.releasedMedia, [], 'media cache must NOT be released while retry is pending');
 
     // Draining again before 30s backoff expires does nothing (0 extra calls).
     clock.advance(10_000);
@@ -688,11 +775,12 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal(store.getMessageByWaId(groupId, 'a20')?.transcriptStatus, 'done');
     assert.equal(store.getMessageByWaId(groupId, 'a21')?.transcriptStatus, 'done');
     assert.equal(store.getMessageByWaId(groupId, 'a20')?.transcript, 'Áudio recuperado após 503');
-    assert.deepEqual(wa.releasedMedia.sort(), ['ref_503_1', 'ref_503_2']);
+    assert.equal(store.getMessageByWaId(groupId, 'a20')?.mediaRef, null);
+    assert.equal(store.getMessageByWaId(groupId, 'a21')?.mediaRef, null);
     assert.ok(sink.entries().some((e) => e['event'] === 'transcribe.done' && e['recovered'] === true));
 
-    // Permanent cache miss (e.g. pending audio after restart with missing mediaCache) terminates cleanly instead of staying pending forever.
-    await engine.onMessage(groupMsg(groupId, { messageId: 'a_lost', kind: 'audio', audio: { seconds: 8, mimeType: 'audio/ogg', mediaRef: 'missing_after_restart' } }));
+    // Unrecoverable missing metadata terminates cleanly instead of staying pending forever.
+    await engine.onMessage(groupMsg(groupId, { messageId: 'a_lost', kind: 'audio', audio: { seconds: 8, mimeType: 'audio/ogg', mediaRef: 'missing_meta' } }));
     assert.equal(await engine.drainTranscriptions(), 0);
     assert.equal(store.getMessageByWaId(groupId, 'a_lost')?.transcriptStatus, 'failed');
     assert.equal(store.getMessageByWaId(groupId, 'a_lost')?.mediaRef, null);

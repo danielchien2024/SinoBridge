@@ -109,15 +109,18 @@ export function buildRespondUserPrompt(input: RespondInput, timeZone = 'America/
     '</REQUEST_META>',
   ];
 
+  const targets = input.targets && input.targets.length > 0 ? input.targets : input.target ? [input.target] : [];
+  const targetIds = new Set(targets.map((t) => t.id));
+  const contextMessages = input.context.filter((m) => !targetIds.has(m.id));
+
   lines.push('', '<CONVERSATION_CONTEXT>');
-  if (input.context.length === 0) {
+  if (contextMessages.length === 0) {
     lines.push('(nenhuma mensagem de contexto recuperada)');
   } else {
-    for (const m of input.context) lines.push(formatMessageLine(m, timeZone));
+    for (const m of contextMessages) lines.push(formatMessageLine(m, timeZone));
   }
   lines.push('</CONVERSATION_CONTEXT>');
 
-  const targets = input.targets && input.targets.length > 0 ? input.targets : input.target ? [input.target] : [];
   if (targets.length > 1) {
     lines.push('', '<TARGET_MESSAGES>');
     for (const t of targets) lines.push(formatMessageLine(t, timeZone));

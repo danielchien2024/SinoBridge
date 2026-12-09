@@ -31,6 +31,7 @@ export interface RecoveryReport {
 const PAUSED_KV_KEY = 'bot_paused';
 const MAX_BATCH_MESSAGES = 10;
 const MAX_BATCH_WAIT_MS = 12_000;
+const MAX_CONCURRENT_REQUESTS = 3;
 
 interface PendingForwardBatch {
   chatId: string;
@@ -44,7 +45,8 @@ interface PendingForwardBatch {
 /**
  * Core application engine (completely offline-testable via WhatsAppPort & LlmPort).
  * Coordinates authorization, ingestion, silent tracking, passive & on-demand audio
- * transcription, DM forward batching, context retrieval, preventive budgeting, and replies.
+ * transcription, DM forward batching, per-chat request queueing, context retrieval,
+ * preventive budgeting, and replies.
  */
 export class SinoBridgeEngine {
   readonly auth: AuthService;
@@ -57,7 +59,9 @@ export class SinoBridgeEngine {
   private readonly clock: Clock;
   private readonly log: Logger;
   private readonly pendingBatches = new Map<string, PendingForwardBatch>();
-  private readonly inFlightFlushes = new Set<Promise<MessageOutcome | null>>();
+  private readonly chatChains = new Map<string, Promise<unknown>>();
+  private activeRequests = 0;
+  private readonly requestWaiters: Array<() => void> = [];
 
   constructor(deps: {
     store: Store;
@@ -79,6 +83,10 @@ export class SinoBridgeEngine {
     this.transcriber = new Transcriber({
       ...deps,
       isPaused: () => this.isPaused(),
+      isChatActive: async (chatId) => {
+        const chat = this.store.getChat(chatId);
+        return chat?.type === 'direct' ? true : this.auth.isGroupActive(chatId);
+      },
       onMonthlyAlert: (snap) => this.notifyAdminsMonthlyAlert(snap),
     });
   }
@@ -136,17 +144,15 @@ export class SinoBridgeEngine {
     return this.transcriber.drainQueue();
   }
 
-  /** Flushes all pending DM forward batches and waits for any in-flight flushes (used on shutdown/tests). */
+  /** Flushes all pending DM forward batches and waits for all queued requests to finish (shutdown/tests). */
   async flushBatches(): Promise<MessageOutcome[]> {
-    const chatIds = [...this.pendingBatches.keys()];
     const outcomes: MessageOutcome[] = [];
-    for (const chatId of chatIds) {
+    for (const chatId of [...this.pendingBatches.keys()]) {
       const res = await this.flushChatBatch(chatId);
       if (res) outcomes.push(res);
     }
-    if (this.inFlightFlushes.size > 0) {
-      const settled = await Promise.all([...this.inFlightFlushes]);
-      for (const r of settled) if (r && !outcomes.includes(r)) outcomes.push(r);
+    if (this.chatChains.size > 0) {
+      await Promise.all([...this.chatChains.values()]);
     }
     return outcomes;
   }
@@ -243,29 +249,15 @@ export class SinoBridgeEngine {
 
     const instruction = truncate(interaction.instruction, this.config.limits.maxInstructionChars);
 
-    // Simple temporal batching for multi-message forwarded bursts in authorized DMs.
+    // Temporal batching applies strictly to forwarded bursts in authorized DMs.
+    // Non-forwarded messages flush any open batch ahead of themselves and execute independently in order.
     const batchWindowMs = this.config.limits.forwardBatchWindowMs;
     if (msg.chatType === 'direct' && batchWindowMs > 0) {
-      const existingBatch = this.pendingBatches.get(msg.chatId);
       if (msg.isForwarded) {
         return this.enqueueForwardBatch(msg, senderId, inserted.id, now, batchWindowMs);
       }
-      if (existingBatch) {
-        if (!msg.quoted) {
-          if (interaction.intent === 'explain' && interaction.target.kind === 'self' && instruction === '') {
-            return this.enqueueForwardBatch(msg, senderId, inserted.id, now, batchWindowMs);
-          }
-          const flushed = await this.flushChatBatch(msg.chatId, {
-            triggerId: inserted.id,
-            msg,
-            intent: interaction.intent,
-            instruction,
-          });
-          if (flushed) return flushed;
-        } else {
-          // Quoted message (e.g. reply to an earlier bot response): flush pending forwards first, then handle independently.
-          await this.flushChatBatch(msg.chatId);
-        }
+      if (this.pendingBatches.has(msg.chatId)) {
+        void this.flushChatBatch(msg.chatId);
       }
     }
 
@@ -282,15 +274,41 @@ export class SinoBridgeEngine {
     );
     if (!req.inserted) return { status: 'duplicate', messageId: inserted.id };
 
-    return this.executeRequest({
-      requestId: req.id,
-      triggerId: inserted.id,
-      msg,
-      senderId,
-      intent: interaction.intent,
-      instruction,
-      targetRef: interaction.target,
+    return this.enqueueChatTask(msg.chatId, () =>
+      this.executeRequest({
+        requestId: req.id,
+        triggerId: inserted.id,
+        msg,
+        senderId,
+        intent: interaction.intent,
+        instruction,
+        targetRef: interaction.target,
+      }),
+    );
+  }
+
+  /** Serializes requests per chat and bounds global LLM concurrency without dropping requests. */
+  private enqueueChatTask<T>(chatId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.chatChains.get(chatId) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(() => this.withRequestSlot(fn));
+    this.chatChains.set(chatId, next);
+    void next.finally(() => {
+      if (this.chatChains.get(chatId) === next) this.chatChains.delete(chatId);
     });
+    return next;
+  }
+
+  private async withRequestSlot<T>(fn: () => Promise<T>): Promise<T> {
+    while (this.activeRequests >= MAX_CONCURRENT_REQUESTS) {
+      await new Promise<void>((resolve) => this.requestWaiters.push(resolve));
+    }
+    this.activeRequests++;
+    try {
+      return await fn();
+    } finally {
+      this.activeRequests--;
+      this.requestWaiters.shift()?.();
+    }
   }
 
   private async enqueueForwardBatch(
@@ -323,10 +341,7 @@ export class SinoBridgeEngine {
     return { status: 'batched', messageId };
   }
 
-  private flushChatBatch(
-    chatId: string,
-    override?: { triggerId: number; msg: InboundMessage; intent: Intent; instruction: string },
-  ): Promise<MessageOutcome | null> {
+  private flushChatBatch(chatId: string): Promise<MessageOutcome | null> {
     const batch = this.pendingBatches.get(chatId);
     if (!batch) return Promise.resolve(null);
     this.pendingBatches.delete(chatId);
@@ -335,23 +350,14 @@ export class SinoBridgeEngine {
       batch.timer = null;
     }
 
-    const p = this.runForwardBatch(batch, override).finally(() => {
-      this.inFlightFlushes.delete(p);
-    });
-    this.inFlightFlushes.add(p);
-    return p;
+    return this.enqueueChatTask(chatId, () => this.runForwardBatch(batch));
   }
 
-  private async runForwardBatch(
-    batch: PendingForwardBatch,
-    override?: { triggerId: number; msg: InboundMessage; intent: Intent; instruction: string },
-  ): Promise<MessageOutcome> {
+  private async runForwardBatch(batch: PendingForwardBatch): Promise<MessageOutcome> {
     if (this.isPaused()) return { status: 'ignored', reason: 'bot_paused' };
     const now = this.clock.now();
-    const triggerId = override ? override.triggerId : batch.messageIds[batch.messageIds.length - 1]!;
-    const triggerMsg = override ? override.msg : batch.lastMsg;
-    const intent = override ? override.intent : 'explain';
-    const instruction = override ? override.instruction : '';
+    const triggerId = batch.messageIds[batch.messageIds.length - 1]!;
+    const triggerMsg = batch.lastMsg;
     const targetKind = batch.messageIds.length > 1 ? 'batch' : 'self';
 
     const req = this.store.insertRequest(
@@ -359,8 +365,8 @@ export class SinoBridgeEngine {
         chatId: batch.chatId,
         triggerMessageId: triggerId,
         requesterId: batch.senderId,
-        intent,
-        instruction,
+        intent: 'explain',
+        instruction: '',
         targetKind,
       },
       now,
@@ -371,7 +377,6 @@ export class SinoBridgeEngine {
       chatId: batch.chatId,
       requestId: req.id,
       count: batch.messageIds.length,
-      hasInstruction: instruction !== '',
     });
 
     return this.executeRequest({
@@ -379,8 +384,8 @@ export class SinoBridgeEngine {
       triggerId,
       msg: triggerMsg,
       senderId: batch.senderId,
-      intent,
-      instruction,
+      intent: 'explain',
+      instruction: '',
       targetRef: { kind: 'self' },
       batchTargetIds: batch.messageIds,
     });
@@ -427,6 +432,11 @@ export class SinoBridgeEngine {
   }): Promise<MessageOutcome> {
     const now = this.clock.now();
     const { requestId, triggerId, msg, senderId, intent, instruction, targetRef, batchTargetIds } = input;
+
+    if (!(await this.isChatStillAuthorized(msg))) {
+      this.store.finishRequest(requestId, { status: 'denied', reason: 'group_unauthorized' }, now);
+      return { status: 'denied', requestId, reason: 'group_unauthorized' };
+    }
 
     const triggerMessage = this.store.getMessage(triggerId);
     if (!triggerMessage) {
@@ -528,6 +538,11 @@ export class SinoBridgeEngine {
       }
     }
 
+    if (!(await this.isChatStillAuthorized(msg))) {
+      this.store.finishRequest(requestId, { status: 'denied', reason: 'group_unauthorized', targetMessageId: targets[0]?.id ?? null }, this.clock.now());
+      return { status: 'denied', requestId, reason: 'group_unauthorized' };
+    }
+
     const primaryTarget = targets[0] ?? null;
     const extraTargets = targets.slice(1);
     const detectedTargetLang = targets.map((t) => t.transcriptLang ?? t.lang).find((l) => l === 'pt' || l === 'zh') ?? null;
@@ -617,10 +632,22 @@ export class SinoBridgeEngine {
 
     // 6. Call LLM with coherent preventive budget reservation, bounded retries, and truncation handling.
     // Once a direct request has started (admitted), continuation steps & retries complete without mid-flight cutoff.
+    if (!(await this.isChatStillAuthorized(msg))) {
+      this.store.finishRequest(
+        requestId,
+        { status: 'denied', reason: 'group_unauthorized', targetMessageId: primaryTarget?.id ?? null, responseLang, costMicros: totalCostMicros },
+        this.clock.now(),
+      );
+      return { status: 'denied', requestId, reason: 'group_unauthorized' };
+    }
+
     const model = this.config.llm.models.respond;
     const estimatedInput =
-      this.config.llm.promptOverheadTokens + ctx.estimatedTokens + estimateTokens(instruction) + estimateTokens(triggerMessage.quotedText);
-    let respondMaxOutput = effectiveMaxOutputTokens('respond', this.config.llm.maxOutputTokens, this.config.llm.thinkingLevel);
+      this.config.llm.promptOverheadTokens +
+      ctx.estimatedTokens +
+      estimateTokens(instruction) +
+      estimateTokens(primaryTarget === null ? triggerMessage.quotedText : null);
+    let respondMaxOutput = effectiveMaxOutputTokens('respond', this.config.llm.maxOutputTokens, this.config.llm.thinkingLevel, { model });
     const maxAttempts = this.config.llm.maxAttempts;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -685,6 +712,24 @@ export class SinoBridgeEngine {
           }
         }
 
+        // Stop immediately before sending if the group lost authorization while Gemini was responding.
+        if (!(await this.isChatStillAuthorized(msg))) {
+          this.store.finishRequest(
+            requestId,
+            {
+              status: 'denied',
+              reason: 'group_unauthorized',
+              targetMessageId: primaryTarget?.id ?? null,
+              responseLang,
+              sources: ctx.sourceIds,
+              model,
+              costMicros: totalCostMicros,
+            },
+            this.clock.now(),
+          );
+          return { status: 'denied', requestId, reason: 'group_unauthorized' };
+        }
+
         const finalText = out.truncated ? `${out.text}${truncatedNotice(responseLang)}` : out.text;
         const sent = await this.sendAndStoreReply(msg.chatId, finalText, msg.messageId);
         this.store.finishRequest(
@@ -735,7 +780,9 @@ export class SinoBridgeEngine {
         });
 
         if (!retryable || attempt === maxAttempts) {
-          await this.sendAndStoreReply(msg.chatId, errorReply(responseLang), msg.messageId);
+          if (await this.isChatStillAuthorized(msg)) {
+            await this.sendAndStoreReply(msg.chatId, errorReply(responseLang), msg.messageId);
+          }
           this.store.finishRequest(
             requestId,
             {
@@ -757,6 +804,11 @@ export class SinoBridgeEngine {
     return { status: 'failed', requestId, reason: 'exhausted_attempts' };
   }
 
+  private async isChatStillAuthorized(msg: InboundMessage): Promise<boolean> {
+    if (msg.chatType === 'direct') return true;
+    return this.auth.isGroupActive(msg.chatId);
+  }
+
   private resolveTarget(chatId: string, trigger: StoredMessage, senderId: string, ref: TargetRef): StoredMessage | null {
     if (ref.kind === 'none') return null;
     if (ref.kind === 'self') return trigger;
@@ -771,7 +823,7 @@ export class SinoBridgeEngine {
     continuation: boolean,
   ): Promise<{ terms: string[]; costMicros: number; admitted: boolean }> {
     const model = this.config.llm.models.expand;
-    const expandMaxOutput = effectiveMaxOutputTokens('expand', this.config.llm.maxOutputTokens, this.config.llm.thinkingLevel);
+    const expandMaxOutput = effectiveMaxOutputTokens('expand', this.config.llm.maxOutputTokens, this.config.llm.thinkingLevel, { model });
     let reservation;
     try {
       reservation = this.budget.reserve({
@@ -805,8 +857,12 @@ export class SinoBridgeEngine {
     }
   }
 
-  private async sendAndStoreReply(chatId: string, text: string, replyToWaId?: string): Promise<{ id: number; waId: string }> {
+  private async sendAndStoreReply(chatId: string, text: string, replyToWaId?: string): Promise<{ id: number | null; waId: string }> {
     const sent = await this.wa.sendMessage(chatId, text, replyToWaId ? { replyToWaId } : undefined);
+    // In shadow mode, never contaminate real conversation history with unsent simulated replies.
+    if (sent.suppressed) {
+      return { id: null, waId: sent.waId };
+    }
     const botId = [...this.wa.getBotIdentity().ids][0] ?? 'bot';
     const now = this.clock.now();
     const stored = this.store.insertMessage(

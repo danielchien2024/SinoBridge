@@ -18,8 +18,8 @@ export type {
   TranscriptStatus,
 } from './domain/types.ts';
 export { detectLang, hasHan, countHan, otherLang, estimateTokens, fold, truncate } from './domain/text.ts';
-export { normalizeJid, isGroupJid, isLidJid, isPhoneJid, normalizePhone, brazilianMobileAlternate, phoneFromJid, phoneJid, jidUser, refIds } from './domain/identity.ts';
-export { evaluateGroupAccess, hasAuthorizedPhone, isAuthorizer } from './domain/authorization.ts';
+export { normalizeJid, isGroupJid, isLidJid, isPhoneJid, normalizePhone, phoneFromJid, phoneJid, jidUser, refIds } from './domain/identity.ts';
+export { evaluateGroupAccess, isAuthorizer } from './domain/authorization.ts';
 export type { GroupAccess, ResolvedPerson } from './domain/authorization.ts';
 export { classifyInteraction, explicitResponseLang, resolveResponseLang } from './domain/interaction.ts';
 export type { BotIdentity, ClassifyOptions, Interaction, LangProfile, ResponseLangInput } from './domain/interaction.ts';
@@ -32,8 +32,8 @@ export { toIndexText, extractTerms, buildFtsQuery } from './memory/search.ts';
 export { retrieveContext } from './memory/retrieval.ts';
 export type { RetrievalConfig, RetrievalInput, RetrievedContext } from './memory/retrieval.ts';
 
-export { costMicros, effectiveMaxOutputTokens, priceFor, microsToUsd, usdToMicros, UnknownModelPriceError } from './budget/pricing.ts';
-export type { ModelPrice, PriceTable, TokenUsage } from './budget/pricing.ts';
+export { costMicros, effectiveMaxOutputTokens, resolveEffectiveThinkingLevel, priceFor, microsToUsd, usdToMicros, UnknownModelPriceError } from './budget/pricing.ts';
+export type { EffectiveThinkingLevel, ModelPrice, PriceTable, TokenUsage } from './budget/pricing.ts';
 export { BudgetLedger, budgetPeriod } from './budget/ledger.ts';
 export type { BudgetConfig, BudgetDenyReason, BudgetSnapshot, ReserveInput, ReserveResult, SettleResult } from './budget/ledger.ts';
 

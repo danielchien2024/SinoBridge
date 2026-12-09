@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Najib El Mokhtari — MIT License (see THIRD_PARTY_NOTICES.md)
 
 import {
+  BufferJSON,
   getContentType,
   normalizeMessageContent,
   type Contact,
@@ -159,6 +160,28 @@ function extractQuoted(ctx: WAContextInfo | undefined): QuotedRef | undefined {
 }
 
 /**
+ * Serializes only the minimal WhatsApp download pointer (key + audioMessage metadata, never audio bytes)
+ * so pending transcriptions survive restarts, 503 retries, and budget deferrals. Purged to NULL once done.
+ */
+export function serializeAudioMediaRef(raw: WAMessage): string | null {
+  const inner = normalizeMessageContent(raw.message);
+  if (!inner?.audioMessage || !raw.key) return null;
+  const { contextInfo: _ctx, waveform: _wf, ...audioMeta } = inner.audioMessage;
+  return JSON.stringify({ key: raw.key, message: { audioMessage: audioMeta } }, BufferJSON.replacer);
+}
+
+/** Restores a minimal WAMessage download descriptor from a persisted `media_ref` string. */
+export function deserializeAudioMediaRef(mediaRef: string): WAMessage | null {
+  if (!mediaRef.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(mediaRef, BufferJSON.reviver) as WAMessage;
+    return parsed?.key && parsed?.message?.audioMessage ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Normalizes a Baileys v7 WAMessage into a transport-agnostic InboundMessage.
  * Returns null for non-content/protocol/status/newsletter messages.
  */
@@ -192,13 +215,14 @@ export function normalizeMessage(
   const quoted = extractQuoted(ctx);
 
   let audio: AudioInfo | undefined;
-  if (kind === 'audio' && content.audioMessage && opts.mediaRef) {
+  const audioMediaRef = kind === 'audio' && content.audioMessage ? (opts.mediaRef ?? serializeAudioMediaRef(raw)) : null;
+  if (kind === 'audio' && content.audioMessage && audioMediaRef) {
     const rawMime = content.audioMessage.mimetype ?? 'audio/ogg';
     const cleanMime = rawMime.split(';')[0]?.trim() || 'audio/ogg';
     audio = {
       seconds: Math.max(1, Number(content.audioMessage.seconds ?? 1)),
       mimeType: cleanMime,
-      mediaRef: opts.mediaRef,
+      mediaRef: audioMediaRef,
     };
   }
 

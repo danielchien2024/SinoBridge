@@ -200,6 +200,11 @@ export class Store {
     );
   }
 
+  /** Clears cached evaluation freshness on active groups (forces re-verification on reconnect). */
+  invalidateActiveGroups(): void {
+    this.run("UPDATE chats SET evaluated_at = NULL WHERE type = 'group' AND status = 'active'");
+  }
+
   listChats(statuses: readonly ChatStatus[], type: ChatType = 'group'): ChatRow[] {
     const placeholders = statuses.map(() => '?').join(',');
     return this.all(`SELECT * FROM chats WHERE type = ? AND status IN (${placeholders}) ORDER BY id`, type, ...statuses).map(toChat);

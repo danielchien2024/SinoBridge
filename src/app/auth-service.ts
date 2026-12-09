@@ -1,6 +1,6 @@
 import type { Config } from '../config.ts';
 import { evaluateGroupAccess, isAuthorizer, type ResolvedPerson } from '../domain/authorization.ts';
-import { brazilianMobileAlternate, normalizeJid, phoneJid, refIds } from '../domain/identity.ts';
+import { normalizeJid, phoneJid, refIds } from '../domain/identity.ts';
 import type { PersonRef } from '../domain/types.ts';
 import type { ChatStatus, ResolvedIdentity, Store } from '../memory/store.ts';
 import type { Clock, Logger, WhatsAppPort } from './ports.ts';
@@ -16,14 +16,14 @@ export interface ParticipantChange {
   participants: readonly PersonRef[];
 }
 
-/** Re-verify cached `active` group status periodically even if a WhatsApp event is missed. */
-const ACTIVE_RECHECK_TTL_MS = 2 * 60_000;
+/** Re-verify cached group status periodically even if a WhatsApp participant event is missed. */
+const STATUS_RECHECK_TTL_MS = 2 * 60_000;
 
 /**
- * Brief window during which participants explicitly reported as removed are excluded
+ * Window during which participants explicitly reported as removed are excluded
  * if WhatsApp's eventually-consistent `groupMetadata` still echoes them.
  */
-const RECENTLY_REMOVED_TTL_MS = 15_000;
+const RECENTLY_REMOVED_TTL_MS = 60_000;
 
 /**
  * Presence-based authorization manager:
@@ -66,22 +66,28 @@ export class AuthService {
     return { authorized, admin, identity };
   }
 
+  /** Checks whether a group is still authorized, awaiting any in-flight evaluation first. */
+  async isGroupActive(chatId: string): Promise<boolean> {
+    const inflight = this.inFlightEval.get(chatId);
+    if (inflight) await inflight;
+    const chat = this.store.getChat(chatId);
+    return chat?.status === 'active' && chat.evaluatedAt !== null;
+  }
+
   /**
    * Fast path for inbound group messages:
-   * - Awaits any in-flight participant re-evaluation for this group first (never serves stale `active`).
-   * - Serves cached `active` only while within `ACTIVE_RECHECK_TTL_MS`.
+   * - Awaits any in-flight evaluation for this group first (never serves stale status).
+   * - Reuses fresh cached `active` / `pending_leave` / `unauthorized` status within TTL
+   *   (avoids redundant metadata fetches and stale reactivation after removal).
    * - Otherwise evaluates group membership before allowing storage or processing.
    */
   async checkGroupForMessage(chatId: string, chatName?: string): Promise<ChatStatus> {
     const inflight = this.inFlightEval.get(chatId);
     if (inflight) await inflight;
     const existing = this.store.getChat(chatId);
-    if (
-      existing?.status === 'active' &&
-      existing.evaluatedAt !== null &&
-      this.clock.now() - existing.evaluatedAt < ACTIVE_RECHECK_TTL_MS
-    ) {
-      return 'active';
+    const fresh = existing?.evaluatedAt !== null && existing?.evaluatedAt !== undefined && this.clock.now() - existing.evaluatedAt < STATUS_RECHECK_TTL_MS;
+    if (fresh && (existing.status === 'active' || existing.status === 'pending_leave' || existing.status === 'unauthorized')) {
+      return existing.status;
     }
     return this.evaluateGroup(chatId, chatName);
   }
@@ -112,8 +118,8 @@ export class AuthService {
 
   /**
    * Re-evaluates a group immediately when membership changes (`remove`, `add`, `modify`).
-   * Records removed participants synchronously so concurrent messages or stale `groupMetadata`
-   * cannot keep a revoked group active after the last authorizer leaves.
+   * On `remove`, records removed participants and invalidates cached active freshness synchronously
+   * so in-flight work and concurrent messages stop immediately.
    */
   async onParticipantsChanged(
     chatId: string,
@@ -133,8 +139,12 @@ export class AuthService {
     });
   }
 
-  /** Re-evaluates all tracked groups after a reconnect so stale authorizations cannot linger. */
+  /**
+   * Invalidates all cached active authorizations synchronously before re-evaluating every
+   * tracked group, so inbound messages arriving mid-reconnect cannot run on stale status.
+   */
   async onReconnect(): Promise<void> {
+    this.store.invalidateActiveGroups();
     const groups = this.store.listChats(['active', 'suspended', 'pending_leave', 'unknown'], 'group');
     for (const g of groups) {
       await this.evaluateGroup(g.id, undefined, undefined, { trigger: 'reconnect' });
@@ -153,7 +163,6 @@ export class AuthService {
 
     for (const g of pending) {
       if (g.leaveAfter === null || g.leaveAfter > now) continue;
-      // Fresh authoritative re-confirmation right before leaving.
       const rechecked = await this.evaluateGroup(g.id, undefined, undefined, {
         ignoreRecentlyRemoved: true,
         trigger: 'pending_leave_confirm',
@@ -280,7 +289,6 @@ export class AuthService {
       }
       others.push({ jid: resolved.jid, phone: resolved.phone });
     }
-    // Bot is the only remaining member in the group -> confirmed unauthorized.
     if (others.length === 0) {
       return { access: { status: 'unauthorized' as const }, participantCount: 0, staleRemovedFiltered };
     }
@@ -295,11 +303,7 @@ export class AuthService {
     const ids = refIds(ref);
     const out = [normalizeJid(resolved.jid), normalizeJid(resolved.personId)];
     if (ids.lid) out.push(ids.lid);
-    if (resolved.phone) {
-      out.push(resolved.phone, phoneJid(resolved.phone));
-      const alt = brazilianMobileAlternate(resolved.phone);
-      if (alt) out.push(alt, phoneJid(alt));
-    }
+    if (resolved.phone) out.push(resolved.phone, phoneJid(resolved.phone));
     return out;
   }
 

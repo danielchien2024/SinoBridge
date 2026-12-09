@@ -407,14 +407,14 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
     db.close();
   });
 
-  it('handles remove+promote race with stale groupMetadata, resolves BR 12/13-digit LID authorizers, and keeps mediaCache across Gemini 503 retries', async () => {
+  it('recovers pending audio across restarts via persisted metadata, isolates shadow replies from real history, resolves native LID/PN, and handles remove+promote', async () => {
     const clock = new FakeClock('2026-12-09T16:00:00Z');
     const db = openDatabase(':memory:');
     const store = new Store(db);
-    // Configured with 13-digit BR mobile, while WhatsApp reports 12-digit legacy JID via LID mapping!
+    // Exact number as recognized by WhatsApp (no implicit 9th-digit rewriting).
     const config = makeTestConfig({
-      AUTHORIZED_NUMBERS: '5541988881111',
-      ADMIN_NUMBERS: '5541988881111',
+      AUTHORIZED_NUMBERS: '554188881111',
+      ADMIN_NUMBERS: '554188881111',
       WA_SHADOW_MODE: 'true',
       AUDIO_TRANSCRIPTION: 'eager',
     });
@@ -422,111 +422,136 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
     const budget = new BudgetLedger(store, config.budget, config.llm.pricing);
     const llm = new FakeLlm();
     const authHandle = createSqliteAuthState(':memory:');
-    const sockets: FakeBaileysSocket[] = [];
-    let downloadCount = 0;
-
-    const wa = new BaileysAdapter({
-      config,
-      store,
-      log: sink.logger,
-      clock,
-      authHandle,
-      fetchVersion: async () => [2, 3000, 1],
-      socketFactory: () => {
-        const s = new FakeBaileysSocket();
-        sockets.push(s);
-        return s;
-      },
-      mediaDownloader: async () => {
-        downloadCount++;
-        return Buffer.from([5, 6, 7, 8]);
-      },
-    });
-
-    const engine = new SinoBridgeEngine({ store, wa, llm, budget, config, clock, log: sink.logger });
-    wa.bindHooks({
-      onMessage: (m) => engine.onMessage(m),
-      onCall: (c) => engine.onCall(c),
-      onParticipantsChanged: (id, change) => engine.onParticipantsChanged(id, change),
-      onReconnect: () => engine.onReconnect(),
-      registerIdentities: (refs) => engine.auth.registerIdentities(refs),
-      processPendingLeaves: () => engine.processPendingLeaves(),
-      drainTranscriptions: () => engine.drainTranscriptions(),
-    });
-
-    await wa.start();
-    const sock = sockets[0]!;
     const groupId = '1203630777@g.us';
 
-    // Baileys local lidMapping knows the Brazilian authorizer's 12-digit PN (without 9th digit).
-    sock.lidPnMap.set('br_owner@lid', '554188881111:0@s.whatsapp.net');
-    sock.groups.set(groupId, {
-      id: groupId,
-      subject: 'Comex Paraná',
-      owner: undefined,
-      participants: [
-        { id: '999000111@lid' },
-        { id: 'br_owner@lid' }, // LID-only in metadata -> resolved via signalRepository.lidMapping + BR 9th-digit match!
-        { id: '8613800138000@s.whatsapp.net' },
-      ],
-    });
-    sock.emit('connection.update', { connection: 'open' });
-    await new Promise((r) => setTimeout(r, 15));
-
-    // Audio arrives during temporary Gemini 503 outage -> BaileysAdapter MUST keep mediaCache for retry!
+    let downloadCount = 0;
     let fail503 = true;
     llm.onTranscribe = async () => {
       if (fail503) {
         throw new LlmError('Gemini server error (503): Service Unavailable', { retryable: true, possiblyBilled: true });
       }
-      return { text: 'Áudio recuperado no BaileysAdapter', lang: 'pt', usage: { inputTokens: 300, audioInputTokens: 250, outputTokens: 20 } };
+      return { text: 'Áudio recuperado após reinício', lang: 'pt', usage: { inputTokens: 300, audioInputTokens: 250, outputTokens: 20 } };
     };
 
+    const bootInstance = async () => {
+      const sockets: FakeBaileysSocket[] = [];
+      const wa = new BaileysAdapter({
+        config,
+        store,
+        log: sink.logger,
+        clock,
+        authHandle,
+        fetchVersion: async () => [2, 3000, 1],
+        socketFactory: () => {
+          const s = new FakeBaileysSocket();
+          s.lidPnMap.set('owner_lid@lid', '554188881111:0@s.whatsapp.net');
+          s.groups.set(groupId, {
+            id: groupId,
+            subject: 'Comex Paraná',
+            owner: undefined,
+            participants: [
+              { id: '999000111@lid' },
+              { id: 'owner_lid@lid' }, // resolved via native signalRepository.lidMapping
+              { id: '8613800138000@s.whatsapp.net' },
+            ],
+          });
+          sockets.push(s);
+          return s;
+        },
+        mediaDownloader: async (raw) => {
+          downloadCount++;
+          assert.ok(raw.message?.audioMessage?.directPath, 'persisted download metadata must be restored');
+          return Buffer.from([5, 6, 7, 8]);
+        },
+      });
+      const engine = new SinoBridgeEngine({ store, wa, llm, budget, config, clock, log: sink.logger });
+      wa.bindHooks({
+        onMessage: (m) => engine.onMessage(m),
+        onCall: (c) => engine.onCall(c),
+        onParticipantsChanged: (id, change) => engine.onParticipantsChanged(id, change),
+        onReconnect: () => engine.onReconnect(),
+        registerIdentities: (refs) => engine.auth.registerIdentities(refs),
+        processPendingLeaves: () => engine.processPendingLeaves(),
+        drainTranscriptions: () => engine.drainTranscriptions(),
+      });
+      await wa.start();
+      const sock = sockets[0]!;
+      sock.emit('connection.update', { connection: 'open' });
+      await new Promise((r) => setTimeout(r, 15));
+      return { wa, engine, sock };
+    };
+
+    // --- Session 1: audio hits 503 + shadow reply runs ---
+    const s1 = await bootInstance();
     const tsSec = Math.floor(clock.now() / 1000) + 1;
-    sock.emit('messages.upsert', {
+    s1.sock.emit('messages.upsert', {
       type: 'notify',
       messages: [
         {
           key: { remoteJid: groupId, id: 'aud_503', fromMe: false, participant: '8613800138000@s.whatsapp.net' },
           pushName: 'Wei',
           messageTimestamp: tsSec,
-          message: { audioMessage: { seconds: 10, mimetype: 'audio/ogg; codecs=opus', ptt: true } },
+          message: {
+            audioMessage: {
+              seconds: 10,
+              mimetype: 'audio/ogg; codecs=opus',
+              directPath: '/v/t62.7117-24/sample',
+              mediaKey: new Uint8Array([1, 2, 3, 4]),
+              ptt: true,
+            },
+          },
+        } as WAMessage,
+        {
+          key: { remoteJid: groupId, id: 'ask_shadow_1', fromMe: false, participant: 'owner_lid@lid' },
+          pushName: 'Daniel',
+          messageTimestamp: tsSec + 1,
+          message: { extendedTextMessage: { text: '@SinoBridge explica o contexto', contextInfo: { mentionedJid: ['999000111@lid'] } } },
         } as WAMessage,
       ],
     });
-    await new Promise((r) => setTimeout(r, 40));
+    await new Promise((r) => setTimeout(r, 50));
 
-    assert.equal(store.getChat(groupId)?.status, 'active', 'BR 12-digit LID authorizer must activate group');
+    assert.equal(store.getChat(groupId)?.status, 'active');
     assert.equal(downloadCount, 1);
-    assert.equal(store.getMessageByWaId(groupId, 'aud_503')?.transcriptStatus, 'pending');
+    const pendingAudio = store.getMessageByWaId(groupId, 'aud_503');
+    assert.equal(pendingAudio?.transcriptStatus, 'pending');
+    assert.ok(pendingAudio?.mediaRef?.startsWith('{'), 'minimal download metadata must be persisted in media_ref');
+    // Shadow mode must NOT store simulated bot replies in real conversation history!
+    const botRows = db.prepare('SELECT COUNT(*) AS c FROM messages WHERE is_bot = 1').get() as { c: number };
+    assert.equal(botRows.c, 0, 'shadow replies must never contaminate real messages table');
+    await s1.wa.stop();
 
-    // Advance past 30s retry backoff, clear 503 -> drain recovers audio from preserved mediaCache!
+    // --- Session 2 (full process restart with empty RAM cache): recovers pending audio cleanly! ---
     clock.advance(35_000);
     fail503 = false;
-    assert.equal(await engine.drainTranscriptions(), 1);
-    assert.equal(downloadCount, 2);
-    assert.equal(store.getMessageByWaId(groupId, 'aud_503')?.transcript, 'Áudio recuperado no BaileysAdapter');
+    const s2 = await bootInstance();
+    await new Promise((r) => setTimeout(r, 30));
 
-    // Now last authorizer leaves: WhatsApp emits `remove` AND `promote` back-to-back while groupMetadata is STILL stale!
-    sock.emit('group-participants.update', {
+    assert.equal(downloadCount, 2);
+    const recovered = store.getMessageByWaId(groupId, 'aud_503');
+    assert.equal(recovered?.transcriptStatus, 'done');
+    assert.equal(recovered?.transcript, 'Áudio recuperado após reinício');
+    assert.equal(recovered?.mediaRef, null, 'temporary download metadata must be purged once done');
+
+    // Last authorizer leaves: remove + promote back-to-back while groupMetadata is STILL stale -> revoked immediately!
+    s2.sock.emit('group-participants.update', {
       id: groupId,
-      author: 'br_owner@lid',
-      participants: [{ id: 'br_owner@lid' }],
+      author: 'owner_lid@lid',
+      participants: [{ id: 'owner_lid@lid' }],
       action: 'remove',
     });
-    sock.emit('group-participants.update', {
+    s2.sock.emit('group-participants.update', {
       id: groupId,
-      author: 'br_owner@lid',
+      author: 'owner_lid@lid',
       participants: [{ id: '8613800138000@s.whatsapp.net' }],
       action: 'promote',
     });
     await new Promise((r) => setTimeout(r, 30));
+    assert.equal(store.getChat(groupId)?.status, 'pending_leave');
 
-    assert.equal(store.getChat(groupId)?.status, 'pending_leave', 'remove+promote with stale metadata must revoke immediately');
-
-    // Any subsequent message in the group (even a direct @mention) MUST be ignored immediately and NOT stored!
+    // Subsequent message in revoked group is ignored and NOT stored.
     const respondBefore = llm.respondCalls.length;
-    sock.emit('messages.upsert', {
+    s2.sock.emit('messages.upsert', {
       type: 'notify',
       messages: [
         {
@@ -538,11 +563,10 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
       ],
     });
     await new Promise((r) => setTimeout(r, 30));
+    assert.equal(store.getMessageByWaId(groupId, 'after_leave_1'), null);
+    assert.equal(llm.respondCalls.length, respondBefore);
 
-    assert.equal(store.getMessageByWaId(groupId, 'after_leave_1'), null, 'messages after revocation must NOT be stored');
-    assert.equal(llm.respondCalls.length, respondBefore, 'messages after revocation must NOT invoke LLM');
-
-    await wa.stop();
+    await s2.wa.stop();
     authHandle.close();
     db.close();
   });

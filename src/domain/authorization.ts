@@ -1,5 +1,3 @@
-import { brazilianMobileAlternate } from './identity.ts';
-
 /**
  * Presence-based authorization (pure).
  * A group is served iff at least one *confirmed* authorizer is a participant.
@@ -19,16 +17,9 @@ export type GroupAccess =
   | { status: 'unauthorized' }
   | { status: 'uncertain'; reason: 'metadata_unavailable' | 'no_participants' | 'unresolved_identities' };
 
-/** Checks whether a phone digit string matches `authorizers` (including safe BR 9th-digit mobile alternate). */
-export function hasAuthorizedPhone(phone: string, authorizers: ReadonlySet<string>): boolean {
-  if (authorizers.has(phone)) return true;
-  const alt = brazilianMobileAlternate(phone);
-  return alt !== null && authorizers.has(alt);
-}
-
-/** `authorizers` holds phone digits and/or LID JIDs. */
+/** `authorizers` holds exact phone digits (as recognized by WhatsApp) and/or LID JIDs. */
 export function isAuthorizer(person: ResolvedPerson, authorizers: ReadonlySet<string>): boolean {
-  return (person.phone !== null && hasAuthorizedPhone(person.phone, authorizers)) || authorizers.has(person.jid);
+  return (person.phone !== null && authorizers.has(person.phone)) || authorizers.has(person.jid);
 }
 
 export function evaluateGroupAccess(

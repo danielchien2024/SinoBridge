@@ -1,6 +1,5 @@
 import path from 'node:path';
 import os from 'node:os';
-import { hasAuthorizedPhone } from './domain/authorization.ts';
 import { normalizeJid, normalizePhone } from './domain/identity.ts';
 import type { Lang } from './domain/types.ts';
 import type { PriceTable } from './budget/pricing.ts';
@@ -167,10 +166,7 @@ export function loadConfig(env: Env = process.env, platform: NodeJS.Platform = p
   const authorizers = people('AUTHORIZED_NUMBERS');
   const adminsRaw = people('ADMIN_NUMBERS');
   const admins = adminsRaw.size > 0 ? adminsRaw : new Set(authorizers);
-  for (const a of admins) {
-    const allowed = a.includes('@') ? authorizers.has(a) : hasAuthorizedPhone(a, authorizers);
-    if (!allowed) problems.push(`ADMIN_NUMBERS: ${a} must also be listed in AUTHORIZED_NUMBERS`);
-  }
+  for (const a of admins) if (!authorizers.has(a)) problems.push(`ADMIN_NUMBERS: ${a} must also be listed in AUTHORIZED_NUMBERS`);
 
   let pricing: PriceTable = {};
   const pricingRaw = env['GEMINI_PRICING_JSON']?.trim();

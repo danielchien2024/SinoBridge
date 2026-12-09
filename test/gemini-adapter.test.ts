@@ -5,6 +5,7 @@ import { extractUsage, GeminiLlmAdapter, mapGeminiError, type GeminiModelsClient
 import { resolvePricingTable, thinkingConfigFor } from '../src/ai/models.ts';
 import { buildRespondUserPrompt, RESPOND_SYSTEM_PROMPT } from '../src/ai/prompts.ts';
 import { LlmError } from '../src/app/ports.ts';
+import { effectiveMaxOutputTokens, resolveEffectiveThinkingLevel } from '../src/budget/pricing.ts';
 import { buildBusinessEvalCases, buildRespondEvalCases, buildRetrievalEvalCases } from '../src/cli/eval-suite.ts';
 
 function fakeResponse(text: string, usage?: GenerateContentResponse['usageMetadata']): GenerateContentResponse {
@@ -157,15 +158,23 @@ describe('Phase 2 Gemini adapter & prompts (offline)', () => {
     assert.ok(prompt.includes('<CONVERSATION_CONTEXT>'));
     assert.ok(prompt.includes('<TARGET_MESSAGE>'));
     assert.ok(prompt.includes('辛苦了'));
+    // Target message must NOT be duplicated inside <CONVERSATION_CONTEXT>.
+    const ctxBlock = prompt.slice(prompt.indexOf('<CONVERSATION_CONTEXT>'), prompt.indexOf('</CONVERSATION_CONTEXT>'));
+    assert.equal(ctxBlock.includes(`#${cases[0]!.input.target!.id}`), false);
 
+    const t1 = cases[0]!.input.target!;
+    const t2 = { ...t1, id: 99, text: '明天上午十点确认' };
     const batchPrompt = buildRespondUserPrompt({
       ...cases[0]!.input,
-      targets: [cases[0]!.input.target!, { ...cases[0]!.input.target!, id: 99, text: '明天上午十点确认' }],
+      context: [...cases[0]!.input.context, t2],
+      targets: [t1, t2],
       model: 'gemini-4-hydrogen',
       maxOutputTokens: 512,
     });
     assert.ok(batchPrompt.includes('<TARGET_MESSAGES>'));
     assert.ok(batchPrompt.includes('明天上午十点确认'));
+    const batchCtxBlock = batchPrompt.slice(batchPrompt.indexOf('<CONVERSATION_CONTEXT>'), batchPrompt.indexOf('</CONVERSATION_CONTEXT>'));
+    assert.equal(batchCtxBlock.includes('明天上午十点确认'), false);
 
     const table = resolvePricingTable({ 'custom-model': { inputPerMTok: 0.5, outputPerMTok: 1.0 } });
     assert.ok(table['gemini-4-hydrogen']);
@@ -176,7 +185,12 @@ describe('Phase 2 Gemini adapter & prompts (offline)', () => {
     assert.deepEqual(thinkingConfigFor('gemini-4-hydrogen', 'respond'), { thinkingLevel: 'LOW' });
     assert.deepEqual(thinkingConfigFor('gemini-4-hydrogen', 'respond', 'MEDIUM'), { thinkingLevel: 'MEDIUM' });
     assert.deepEqual(thinkingConfigFor('gemini-4-hydrogen', 'respond', 'HIGH'), { thinkingLevel: 'HIGH' });
-    // MINIMAL is unsupported on Gemini 4 -> safely clamped to LOW.
+    // MINIMAL is unsupported on Gemini 4 -> clamped to LOW consistently in BOTH thinkingConfig and maxOutputTokens!
     assert.deepEqual(thinkingConfigFor('gemini-4-hydrogen', 'respond', 'MINIMAL'), { thinkingLevel: 'LOW' });
+    assert.equal(resolveEffectiveThinkingLevel('gemini-4-hydrogen', 'respond', 'minimal'), 'low');
+    assert.equal(effectiveMaxOutputTokens('respond', 1024, 'minimal', { model: 'gemini-4-hydrogen' }), 2048);
+    assert.equal(effectiveMaxOutputTokens('expand', 1024, 'low', { model: 'gemini-4-hydrogen' }), 1024);
+    assert.equal(effectiveMaxOutputTokens('respond', 1024, 'low', { model: 'gemini-2.5-flash' }), 1024);
+    assert.equal(effectiveMaxOutputTokens('expand', 1024, 'low', { model: 'gemini-2.5-flash' }), 512);
   });
 });
