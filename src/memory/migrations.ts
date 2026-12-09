@@ -1,0 +1,122 @@
+/** Versioned schema migrations (PRAGMA user_version). Append only; never edit a released migration. */
+export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
+  {
+    version: 1,
+    sql: `
+      CREATE TABLE kv (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE chats (
+        id TEXT PRIMARY KEY,
+        type TEXT NOT NULL CHECK (type IN ('group', 'direct')),
+        name TEXT,
+        status TEXT NOT NULL DEFAULT 'unknown'
+          CHECK (status IN ('unknown', 'active', 'suspended', 'pending_leave', 'unauthorized', 'left')),
+        status_reason TEXT,
+        leave_after INTEGER,
+        evaluated_at INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      -- LID <-> phone links learned from the transport (persisted across restarts).
+      CREATE TABLE identity_links (
+        lid TEXT PRIMARY KEY,
+        phone TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      -- Per-person language habit, used to pick the reply language.
+      CREATE TABLE participant_profiles (
+        person_id TEXT PRIMARY KEY,
+        display_name TEXT,
+        pt_count INTEGER NOT NULL DEFAULT 0,
+        zh_count INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+      );
+
+      -- Primary memory: original messages and transcripts.
+      CREATE TABLE messages (
+        id INTEGER PRIMARY KEY,
+        chat_id TEXT NOT NULL REFERENCES chats(id),
+        wa_id TEXT NOT NULL,
+        sender_id TEXT NOT NULL,
+        sender_name TEXT,
+        ts INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        text TEXT,
+        lang TEXT NOT NULL DEFAULT 'und',
+        quoted_wa_id TEXT,
+        quoted_text TEXT,
+        is_bot INTEGER NOT NULL DEFAULT 0,
+        is_forwarded INTEGER NOT NULL DEFAULT 0,
+        audio_seconds INTEGER,
+        media_ref TEXT,
+        transcript TEXT,
+        transcript_lang TEXT,
+        transcript_status TEXT NOT NULL DEFAULT 'none'
+          CHECK (transcript_status IN ('none', 'pending', 'processing', 'done', 'failed', 'skipped')),
+        transcript_attempts INTEGER NOT NULL DEFAULT 0,
+        transcript_claimed_at INTEGER,
+        transcript_model TEXT,
+        created_at INTEGER NOT NULL,
+        UNIQUE (chat_id, wa_id)
+      );
+      CREATE INDEX idx_messages_chat_ts ON messages (chat_id, ts, id);
+      CREATE INDEX idx_messages_transcript_queue ON messages (transcript_status, id)
+        WHERE transcript_status IN ('pending', 'processing');
+
+      -- Full-text index over original text + transcript (bot messages are not indexed).
+      -- Han characters are space-separated before indexing, so any 1+ char Chinese term matches.
+      CREATE VIRTUAL TABLE message_fts USING fts5 (body, tokenize = 'unicode61 remove_diacritics 2');
+
+      -- Requests addressed to the bot, with traceability of the sources used.
+      CREATE TABLE requests (
+        id INTEGER PRIMARY KEY,
+        chat_id TEXT NOT NULL REFERENCES chats(id),
+        trigger_message_id INTEGER NOT NULL UNIQUE REFERENCES messages(id),
+        requester_id TEXT NOT NULL,
+        intent TEXT NOT NULL,
+        instruction TEXT NOT NULL,
+        target_kind TEXT NOT NULL,
+        target_message_id INTEGER REFERENCES messages(id),
+        response_lang TEXT,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'done', 'denied', 'failed', 'expired')),
+        status_reason TEXT,
+        response_message_id INTEGER REFERENCES messages(id),
+        sources TEXT,
+        model TEXT,
+        cost_micros INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX idx_requests_requester ON requests (requester_id, created_at);
+      CREATE INDEX idx_requests_chat ON requests (chat_id, created_at);
+      CREATE INDEX idx_requests_response ON requests (response_message_id);
+
+      -- Persistent spend ledger (micro-dollars). Reservations count as spent until settled.
+      CREATE TABLE budget_ledger (
+        id INTEGER PRIMARY KEY,
+        created_at INTEGER NOT NULL,
+        day TEXT NOT NULL,
+        month TEXT NOT NULL,
+        task TEXT NOT NULL,
+        model TEXT NOT NULL,
+        passive INTEGER NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('reserved', 'settled', 'released')),
+        reserved_micros INTEGER NOT NULL,
+        actual_micros INTEGER,
+        input_tokens INTEGER,
+        output_tokens INTEGER,
+        ref TEXT,
+        settled_at INTEGER
+      );
+      CREATE INDEX idx_budget_day ON budget_ledger (day);
+      CREATE INDEX idx_budget_month ON budget_ledger (month);
+      CREATE INDEX idx_budget_reserved ON budget_ledger (status, created_at) WHERE status = 'reserved';
+    `,
+  },
+];

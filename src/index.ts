@@ -1,0 +1,50 @@
+export { loadConfig, defaultDataDir, ConfigError } from './config.ts';
+export type { Config, LogLevel } from './config.ts';
+
+export type {
+  AdminCommand,
+  AudioInfo,
+  ChatType,
+  DetectedLang,
+  InboundCall,
+  InboundMessage,
+  Intent,
+  Lang,
+  MessageKind,
+  PersonRef,
+  QuotedRef,
+  StoredMessage,
+  TargetRef,
+  TranscriptStatus,
+} from './domain/types.ts';
+export { detectLang, hasHan, countHan, otherLang, estimateTokens, fold, truncate } from './domain/text.ts';
+export { normalizeJid, isGroupJid, isLidJid, isPhoneJid, normalizePhone, phoneFromJid, phoneJid, jidUser, refIds } from './domain/identity.ts';
+export { evaluateGroupAccess, isAuthorizer } from './domain/authorization.ts';
+export type { GroupAccess, ResolvedPerson } from './domain/authorization.ts';
+export { classifyInteraction, resolveResponseLang } from './domain/interaction.ts';
+export type { BotIdentity, ClassifyOptions, Interaction, LangProfile, ResponseLangInput } from './domain/interaction.ts';
+export { checkRate } from './domain/abuse.ts';
+export type { RateDecision, RateLimits, RateState } from './domain/abuse.ts';
+
+export { openDatabase, migrate, transaction } from './memory/database.ts';
+export type { Db } from './memory/database.ts';
+export { Store } from './memory/store.ts';
+export type { ChatRow, ChatStatus, NewMessage, RequestRow, RequestStatus, ResolvedIdentity } from './memory/store.ts';
+export { toIndexText, extractTerms, buildFtsQuery } from './memory/search.ts';
+export { retrieveContext } from './memory/retrieval.ts';
+export type { RetrievalConfig, RetrievalInput, RetrievedContext } from './memory/retrieval.ts';
+
+export { costMicros, priceFor, microsToUsd, usdToMicros, UnknownModelPriceError } from './budget/pricing.ts';
+export type { ModelPrice, PriceTable, TokenUsage } from './budget/pricing.ts';
+export { BudgetLedger, budgetPeriod } from './budget/ledger.ts';
+export type { BudgetConfig, BudgetDenyReason, BudgetSnapshot, ReserveInput, ReserveResult, SettleResult } from './budget/ledger.ts';
+
+export { LlmError, systemClock } from './app/ports.ts';
+export type { Clock, ExpandQueryInput, ExpandQueryOutput, LlmPort, Logger, RespondInput, RespondOutput, TranscribeInput, TranscribeOutput, WhatsAppPort } from './app/ports.ts';
+export { AuthService } from './app/auth-service.ts';
+export { Transcriber } from './app/transcriber.ts';
+export { SinoBridgeEngine } from './app/engine.ts';
+export type { MessageOutcome, RecoveryReport } from './app/engine.ts';
+
+export { createLogger } from './ops/logger.ts';
+export type { LoggerOptions } from './ops/logger.ts';
