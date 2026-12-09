@@ -1,0 +1,445 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+import { SinoBridgeEngine } from '../src/app/engine.ts';
+import { LlmError } from '../src/app/ports.ts';
+import { BudgetLedger } from '../src/budget/ledger.ts';
+import type { InboundMessage } from '../src/domain/types.ts';
+import { openDatabase } from '../src/memory/database.ts';
+import { Store } from '../src/memory/store.ts';
+import { FakeClock, FakeLlm, FakeLogSink, FakeWhatsApp, makeTestConfig } from './fakes.ts';
+
+function setup(envOverrides: Record<string, string | undefined> = {}) {
+  const db = openDatabase(':memory:');
+  const store = new Store(db);
+  const clock = new FakeClock('2026-12-09T15:00:00Z');
+  const wa = new FakeWhatsApp();
+  const llm = new FakeLlm();
+  const config = makeTestConfig(envOverrides);
+  const sink = new FakeLogSink({ logMessageContent: config.logMessageContent, clock });
+  const budget = new BudgetLedger(store, config.budget, config.llm.pricing);
+  const engine = new SinoBridgeEngine({ store, wa, llm, budget, config, clock, log: sink.logger });
+
+  const groupId = '1203630100@g.us';
+  wa.groups.set(groupId, [
+    { jid: '5511900000000@s.whatsapp.net', phone: '5511900000000' }, // bot
+    { jid: '5511999991111@s.whatsapp.net', phone: '5511999991111' }, // authorizer + admin
+    { jid: '8613800138000@s.whatsapp.net', phone: '8613800138000' }, // friend (non-authorizer)
+  ]);
+
+  return { db, store, clock, wa, llm, config, sink, budget, engine, groupId };
+}
+
+function groupMsg(groupId: string, overrides: Partial<InboundMessage>): InboundMessage {
+  return {
+    chatId: groupId,
+    chatType: 'group',
+    chatName: 'Amigos BR-CN',
+    messageId: `m_${Math.random().toString(36).slice(2, 8)}`,
+    sender: { jid: '8613800138000@s.whatsapp.net', phone: '8613800138000' },
+    senderName: 'Wei',
+    timestamp: Date.parse('2026-12-09T15:00:00Z'),
+    kind: 'text',
+    mentions: [],
+    isForwarded: false,
+    fromMe: false,
+    ...overrides,
+  };
+}
+
+describe('SinoBridgeEngine (offline end-to-end)', () => {
+  it('silently stores group messages without leaking content to logs, and explains on lone mention', async () => {
+    const { engine, wa, llm, sink, groupId } = setup();
+
+    const r1 = await engine.onMessage(groupMsg(groupId, { messageId: 'g1', text: '这个事儿差不多就行，别太较真' }));
+    assert.equal(r1.status, 'stored_silent');
+    assert.equal(wa.sent.length, 0);
+    assert.equal(llm.respondCalls.length, 0);
+
+    // Lone mention by non-authorizer friend (allowed because an authorizer is in the group!).
+    const r2 = await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'g2',
+        sender: { jid: '5511999991111@s.whatsapp.net' },
+        senderName: 'Daniel',
+        text: '@SinoBridge',
+        mentions: ['999000111@lid'],
+      }),
+    );
+    assert.equal(r2.status, 'replied');
+    if (r2.status === 'replied') {
+      assert.equal(r2.responseLang, 'pt');
+      assert.ok(r2.sources.length >= 1);
+    }
+    assert.equal(llm.respondCalls.length, 1);
+    assert.equal(llm.respondCalls[0]?.intent, 'explain');
+    assert.equal(llm.respondCalls[0]?.target?.waId, 'g1');
+
+    // Privacy check: message contents must NOT appear in logs when LOG_MESSAGE_CONTENT=false.
+    const allLogs = sink.lines.join('\n');
+    assert.equal(allLogs.includes('差不多'), false);
+    assert.equal(allLogs.includes('Resposta simulada'), false);
+  });
+
+  it('transcribes passive audio once, deduplicates concurrent demand, reuses at 0 tokens, and skips inactive groups', async () => {
+    const { engine, wa, llm, store, groupId } = setup();
+    wa.audios.set('audio_ref_1', { bytes: new Uint8Array([1, 2, 3]), mimeType: 'audio/ogg' });
+
+    let releaseTranscribe!: () => void;
+    const started = new Promise<void>((res) => {
+      llm.onTranscribe = async () => {
+        res();
+        await new Promise<void>((r) => {
+          releaseTranscribe = r;
+        });
+        return { text: '明天上午十点在公司楼下见', lang: 'zh', usage: { inputTokens: 500, audioInputTokens: 400, outputTokens: 50 } };
+      };
+    });
+
+    // Passive audio arrives (no mention -> stored_silent).
+    const rAudio = await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'a1',
+        kind: 'audio',
+        audio: { seconds: 15, mimeType: 'audio/ogg', mediaRef: 'audio_ref_1' },
+      }),
+    );
+    assert.equal(rAudio.status, 'stored_silent');
+
+    // Start passive drain; while it is in flight, user asks for /transcrever quoting that audio!
+    const drainPromise = engine.drainTranscriptions();
+    await started;
+
+    const reqPromise = engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'q_tr',
+        sender: { jid: '5511999991111@s.whatsapp.net' },
+        text: '/transcrever',
+        quoted: { messageId: 'a1' },
+      }),
+    );
+
+    releaseTranscribe();
+    const [drained, trReply] = await Promise.all([drainPromise, reqPromise]);
+
+    assert.equal(drained, 1);
+    assert.equal(llm.transcribeCalls.length, 1, 'audio must be transcribed exactly once even under concurrent demand');
+    assert.equal(llm.respondCalls.length, 0, 'pure /transcrever reuses stored transcript with 0 extra LLM calls');
+    assert.equal(trReply.status, 'replied');
+    if (trReply.status === 'replied') assert.equal(trReply.costMicros, 0);
+    assert.equal(wa.sent.at(-1)?.text, '明天上午十点在公司楼下见');
+    assert.equal(store.getMessageByWaId(groupId, 'a1')?.mediaRef, null, 'mediaRef must be cleared after transcription');
+
+    // Later cross-language question finds the transcribed audio in memory without re-transcribing.
+    llm.onExpand = async () => ({ terms: ['公司', '明天'], usage: { inputTokens: 80, outputTokens: 20 } });
+    const askReply = await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'ask_audio',
+        sender: { jid: '5511999991111@s.whatsapp.net' },
+        text: '@SinoBridge onde combinamos de nos encontrar amanhã?',
+        mentions: ['5511900000000@s.whatsapp.net'],
+      }),
+    );
+    assert.equal(askReply.status, 'replied');
+    assert.equal(llm.transcribeCalls.length, 1);
+    assert.ok(llm.respondCalls.at(-1)?.context.some((m) => m.waId === 'a1'));
+
+    // If last authorizer leaves while another audio is pending, drainTranscriptions must NOT process it!
+    wa.audios.set('audio_ref_2', { bytes: new Uint8Array([4, 5]), mimeType: 'audio/ogg' });
+    await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'a2',
+        kind: 'audio',
+        audio: { seconds: 10, mimeType: 'audio/ogg', mediaRef: 'audio_ref_2' },
+      }),
+    );
+    wa.groups.set(groupId, [{ jid: '8613800138000@s.whatsapp.net' }]);
+    await engine.onParticipantsChanged(groupId);
+    assert.equal(await engine.drainTranscriptions(), 0);
+    assert.equal(llm.transcribeCalls.length, 1);
+  });
+
+  it('continues conversation on reply to bot with prior sources and handles unavailable quoted targets', async () => {
+    const { engine, llm, groupId } = setup();
+
+    await engine.onMessage(groupMsg(groupId, { messageId: 'src1', text: '货下周三发，运费800美元' }));
+    const first = await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'm_ask1',
+        sender: { jid: '5511999991111@s.whatsapp.net' },
+        text: '@SinoBridge',
+        quoted: { messageId: 'src1' },
+      }),
+    );
+    assert.equal(first.status, 'replied');
+    const botWaId = first.status === 'replied' ? first.responseWaId : '';
+
+    // Reply directly to bot's message without mentioning it -> continue.
+    const second = await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'm_cont',
+        sender: { jid: '5511999991111@s.whatsapp.net' },
+        text: 'esse frete é aéreo ou marítimo?',
+        quoted: { messageId: botWaId, sender: { jid: '999000111@lid' } },
+      }),
+    );
+    assert.equal(second.status, 'replied');
+    assert.equal(llm.respondCalls.at(-1)?.intent, 'continue');
+    assert.ok(llm.respondCalls.at(-1)?.context.some((m) => m.waId === 'src1'));
+
+    // Quoting a message from before the bot joined sets targetUnavailable + quotedFallbackText.
+    await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'm_old_quote',
+        sender: { jid: '5511999991111@s.whatsapp.net' },
+        text: '@SinoBridge',
+        quoted: { messageId: 'before_bot_joined', text: 'trecho antigo' },
+      }),
+    );
+    assert.equal(llm.respondCalls.at(-1)?.targetUnavailable, true);
+    assert.equal(llm.respondCalls.at(-1)?.quotedFallbackText, 'trecho antigo');
+  });
+
+  it('handles authorized DM forwards/audios in pt-BR and ignores unauthorized DMs completely', async () => {
+    const { engine, wa, llm, store } = setup();
+    wa.audios.set('dm_audio_1', { bytes: new Uint8Array([9, 8, 7]), mimeType: 'audio/ogg' });
+    llm.onTranscribe = async () => ({ text: '你那边方便的话下午给我回个电话', lang: 'zh', usage: { inputTokens: 300, audioInputTokens: 250, outputTokens: 30 } });
+
+    // Unauthorized DM -> ignored, NOT stored.
+    const unauth = await engine.onMessage({
+      chatId: '5511777770000@s.whatsapp.net',
+      chatType: 'direct',
+      messageId: 'dm_bad',
+      sender: { jid: '5511777770000@s.whatsapp.net', phone: '5511777770000' },
+      timestamp: Date.parse('2026-12-09T15:00:00Z'),
+      kind: 'text',
+      text: 'oi',
+      mentions: [],
+      isForwarded: false,
+      fromMe: false,
+    });
+    assert.equal(unauth.status, 'ignored');
+    assert.equal(store.getMessageByWaId('5511777770000@s.whatsapp.net', 'dm_bad'), null);
+    assert.equal(wa.sent.length, 0);
+
+    // Authorized DM forwarded audio -> transcribed & explained in pt-BR.
+    const dmAudio = await engine.onMessage({
+      chatId: '5511999991111@s.whatsapp.net',
+      chatType: 'direct',
+      messageId: 'dm_ok_1',
+      sender: { jid: '5511999991111@s.whatsapp.net', phone: '5511999991111' },
+      timestamp: Date.parse('2026-12-09T15:01:00Z'),
+      kind: 'audio',
+      audio: { seconds: 10, mimeType: 'audio/ogg', mediaRef: 'dm_audio_1' },
+      mentions: [],
+      isForwarded: true,
+      fromMe: false,
+    });
+    assert.equal(dmAudio.status, 'replied');
+    if (dmAudio.status === 'replied') assert.equal(dmAudio.responseLang, 'pt');
+    assert.equal(llm.respondCalls.at(-1)?.intent, 'explain');
+    assert.equal(llm.respondCalls.at(-1)?.target?.transcript, '你那边方便的话下午给我回个电话');
+  });
+
+  it('rejects 1:1, group and video calls when possible and ignores failures safely', async () => {
+    const { engine, wa } = setup();
+    assert.equal(await engine.onCall({ callId: 'c1', from: { jid: '5511777770000@s.whatsapp.net' }, chatId: '5511777770000@s.whatsapp.net', isGroup: false, isVideo: false }), true);
+    assert.equal(await engine.onCall({ callId: 'c2', from: { jid: '5511777770000@s.whatsapp.net' }, chatId: '1203630100@g.us', isGroup: true, isVideo: true }), true);
+    assert.equal(wa.rejectedCalls.length, 2);
+
+    wa.rejectCallResult = 'throw';
+    assert.equal(await engine.onCall({ callId: 'c3', from: { jid: '5511777770000@s.whatsapp.net' }, chatId: '1203630100@g.us', isGroup: true, isVideo: true }), false);
+  });
+
+  it('enforces abuse limits, retries within budget, monthly alerts, admin pause/resume and crash recovery', async () => {
+    const { engine, wa, llm, store, budget, clock, groupId } = setup({
+      USER_COOLDOWN_MS: '5000',
+      BUDGET_DAILY_LIMIT_USD: '2',
+      BUDGET_MONTHLY_ALERT_USD: '0.01',
+      BUDGET_MONTHLY_LIMIT_USD: '0.02',
+      GEMINI_MAX_ATTEMPTS: '2',
+    });
+
+    // First attempt throws retryable non-billed 429 -> releases budget and retries -> succeeds!
+    let attempts = 0;
+    llm.onRespond = async () => {
+      attempts++;
+      if (attempts === 1) throw new LlmError('rate_limited', { retryable: true, possiblyBilled: false });
+      return { text: 'Explicação pronta', usage: { inputTokens: 1_000, outputTokens: 1_500 } }; // cost = $0.0015 + $0.01125 = $0.01275 (> $0.01 alert!)
+    };
+
+    const r1 = await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'retry_1',
+        sender: { jid: '5511999992222@s.whatsapp.net' },
+        text: '@SinoBridge explica isso',
+      }),
+    );
+    assert.equal(r1.status, 'replied');
+    assert.equal(attempts, 2);
+    // Monthly alert sent once to admin DM (5511999991111).
+    assert.ok(wa.sent.some((m) => m.chatId === '5511999991111@s.whatsapp.net' && m.text.includes('Alerta de orçamento')));
+
+    // Immediate second message from same user hits cooldown (0 LLM calls).
+    const rCool = await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'cool_1',
+        sender: { jid: '5511999992222@s.whatsapp.net' },
+        text: '@SinoBridge outra coisa',
+      }),
+    );
+    assert.equal(rCool.status, 'denied');
+    if (rCool.status === 'denied') assert.equal(rCool.reason, 'user_cooldown');
+
+    // Advance past cooldown -> remaining monthly budget ($0.00725) is below worst-case reservation -> denied by monthly_limit!
+    clock.advance(6000);
+    const rCap = await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'cap_1',
+        sender: { jid: '5511999992222@s.whatsapp.net' },
+        timestamp: clock.now(),
+        text: '@SinoBridge terceira coisa',
+      }),
+    );
+    assert.equal(rCap.status, 'denied');
+    if (rCap.status === 'denied') assert.equal(rCap.reason, 'monthly_limit');
+    const noticeCountBefore = wa.sent.filter((m) => m.chatId === groupId && m.text.includes('limite mensal')).length;
+    assert.equal(noticeCountBefore, 1);
+
+    // Repeating doesn't spam budget notice.
+    clock.advance(6000);
+    await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'cap_2',
+        sender: { jid: '5511999992222@s.whatsapp.net' },
+        timestamp: clock.now(),
+        text: '@SinoBridge quarta coisa',
+      }),
+    );
+    const noticeCountAfter = wa.sent.filter((m) => m.chatId === groupId && m.text.includes('limite mensal')).length;
+    assert.equal(noticeCountAfter, 1);
+
+    // Admin DM commands: /status, /pausar, /retomar.
+    const adminDm = (id: string, text: string): InboundMessage => ({
+      chatId: '5511999991111@s.whatsapp.net',
+      chatType: 'direct',
+      messageId: id,
+      sender: { jid: '5511999991111@s.whatsapp.net', phone: '5511999991111' },
+      timestamp: clock.now(),
+      kind: 'text',
+      text,
+      mentions: [],
+      isForwarded: false,
+      fromMe: false,
+    });
+    assert.equal((await engine.onMessage(adminDm('adm1', '/status'))).status, 'admin_handled');
+    assert.ok(wa.sent.at(-1)?.text.includes('ATIVO'));
+    assert.equal((await engine.onMessage(adminDm('adm2', '/pausar'))).status, 'admin_handled');
+    assert.equal(engine.isPaused(), true);
+    assert.equal((await engine.onMessage(adminDm('adm3', '/retomar'))).status, 'admin_handled');
+    assert.equal(engine.isPaused(), false);
+
+    // Crash recovery: stale processing transcript & stale reservation & stale pending request.
+    const stuckAudio = store.insertMessage(
+      {
+        chatId: groupId, waId: 'stuck_a', senderId: 'u1', senderName: 'Wei', timestamp: clock.now(), kind: 'audio',
+        text: null, lang: 'und', quotedWaId: null, quotedText: null, isBot: false, isForwarded: false,
+        audioSeconds: 10, mediaRef: 'ref_stuck', transcriptStatus: 'pending',
+      },
+      clock.now(),
+    );
+    store.claimTranscript(stuckAudio.id, clock.now(), 3);
+    store.insertRequest(
+      { chatId: groupId, triggerMessageId: stuckAudio.id, requesterId: 'u1', intent: 'ask', instruction: 'hi', targetKind: 'none' },
+      clock.now(),
+    );
+    budget.reserve({ task: 'expand', model: 'fast-model', passive: false, estimate: { inputTokens: 100, outputTokens: 10 }, now: clock.now() });
+
+    clock.advance(20 * 60_000);
+    const rec = engine.recover();
+    assert.equal(rec.staleTranscriptsRequeued, 1);
+    assert.equal(rec.staleReservationsSettled, 1);
+    assert.equal(rec.staleRequestsExpired, 1);
+    assert.equal(store.getMessage(stuckAudio.id)?.transcriptStatus, 'pending');
+  });
+
+  it('skips oversized audio without downloading, blocks storage in unauthorized groups, and persists across disk DB reopen', async () => {
+    const { engine, wa, llm, store, groupId } = setup({ AUDIO_MAX_SECONDS: '60' });
+
+    // Oversized audio is marked skipped with null mediaRef and never downloaded.
+    const bigAudio = await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'big_a',
+        kind: 'audio',
+        audio: { seconds: 90, mimeType: 'audio/ogg', mediaRef: 'ref_big' },
+      }),
+    );
+    assert.equal(bigAudio.status, 'stored_silent');
+    assert.equal(store.getMessageByWaId(groupId, 'big_a')?.transcriptStatus, 'skipped');
+    assert.equal(store.getMessageByWaId(groupId, 'big_a')?.mediaRef, null);
+    assert.equal(await engine.drainTranscriptions(), 0);
+    assert.equal(wa.downloadCalls, 0);
+
+    const askBig = await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'ask_big',
+        sender: { jid: '5511999991111@s.whatsapp.net' },
+        text: '/transcrever',
+        quoted: { messageId: 'big_a' },
+      }),
+    );
+    assert.equal(askBig.status, 'replied');
+    assert.equal(llm.transcribeCalls.length, 0);
+    assert.equal(llm.respondCalls.length, 0);
+    assert.ok(wa.sent.at(-1)?.text.includes('duração máxima'));
+
+    // Unauthorized group message must NOT be stored at all.
+    const badGroup = '1203639999@g.us';
+    wa.groups.set(badGroup, [{ jid: '5511777770000@s.whatsapp.net' }]);
+    const badRes = await engine.onMessage(groupMsg(badGroup, { messageId: 'bad_m1', text: 'segredo' }));
+    assert.equal(badRes.status, 'ignored');
+    assert.equal(store.getMessageByWaId(badGroup, 'bad_m1'), null);
+
+    // Ambiguous timeout error (possiblyBilled: true) is settled conservatively and prevents runaway retries.
+    llm.onRespond = async () => {
+      throw new LlmError('timeout', { retryable: true, possiblyBilled: true });
+    };
+    const rTimeout = await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'timeout_1',
+        sender: { jid: '5511999991111@s.whatsapp.net' },
+        text: '@SinoBridge explica o contexto',
+      }),
+    );
+    assert.equal(rTimeout.status, 'failed');
+    const failedReq = rTimeout.status === 'failed' ? store.getRequest(rTimeout.requestId) : null;
+    assert.ok(failedReq && failedReq.costMicros > 0, 'ambiguous timeouts must conservatively account for reserved spend');
+
+    // Disk-backed SQLite persistence across close & reopen (WAL mode).
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sinobridge-test-'));
+    const dbFile = path.join(tmpDir, 'sinobridge.db');
+    try {
+      const db1 = openDatabase(dbFile);
+      const s1 = new Store(db1);
+      s1.ensureChat('g_disk@g.us', 'group', 'Disk Test', 1000);
+      s1.insertMessage(
+        {
+          chatId: 'g_disk@g.us', waId: 'd1', senderId: 'u1', senderName: 'Ana', timestamp: 1000, kind: 'text',
+          text: '发票已经开好了', lang: 'zh', quotedWaId: null, quotedText: null, isBot: false, isForwarded: false,
+          audioSeconds: null, mediaRef: null, transcriptStatus: 'none',
+        },
+        1000,
+      );
+      db1.close();
+
+      const db2 = openDatabase(dbFile);
+      const s2 = new Store(db2);
+      assert.equal(s2.getMessageByWaId('g_disk@g.us', 'd1')?.text, '发票已经开好了');
+      db2.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

@@ -1,0 +1,156 @@
+import { loadConfig, type Config } from '../src/config.ts';
+import { createLogger } from '../src/ops/logger.ts';
+import type {
+  Clock,
+  ExpandQueryInput,
+  ExpandQueryOutput,
+  LlmPort,
+  Logger,
+  RespondInput,
+  RespondOutput,
+  TranscribeInput,
+  TranscribeOutput,
+  WhatsAppPort,
+} from '../src/app/ports.ts';
+import type { BotIdentity } from '../src/domain/interaction.ts';
+import type { PersonRef } from '../src/domain/types.ts';
+
+export class FakeClock implements Clock {
+  private current: number;
+  constructor(initialIso = '2026-12-09T15:00:00Z') {
+    this.current = Date.parse(initialIso);
+  }
+  now(): number {
+    return this.current;
+  }
+  advance(ms: number): void {
+    this.current += ms;
+  }
+  set(isoOrMs: string | number): void {
+    this.current = typeof isoOrMs === 'string' ? Date.parse(isoOrMs) : isoOrMs;
+  }
+}
+
+export class FakeLogSink {
+  readonly lines: string[] = [];
+  readonly logger: Logger;
+  constructor(opts: { logMessageContent?: boolean; clock?: Clock } = {}) {
+    this.logger = createLogger({
+      level: 'debug',
+      logMessageContent: opts.logMessageContent ?? false,
+      clock: opts.clock,
+      write: (line) => this.lines.push(line),
+    });
+  }
+  entries(): Array<Record<string, unknown>> {
+    return this.lines.map((l) => JSON.parse(l) as Record<string, unknown>);
+  }
+}
+
+export class FakeWhatsApp implements WhatsAppPort {
+  bot: BotIdentity = {
+    ids: new Set(['5511900000000@s.whatsapp.net', '999000111@lid']),
+    name: 'SinoBridge',
+  };
+  readonly groups = new Map<string, PersonRef[] | null>();
+  readonly metadataErrorChats = new Set<string>();
+  readonly audios = new Map<string, { bytes: Uint8Array; mimeType: string }>();
+  readonly leftGroups: string[] = [];
+  readonly sent: Array<{ chatId: string; text: string; replyToWaId?: string; waId: string }> = [];
+  readonly rejectedCalls: Array<{ callId: string; fromJid: string }> = [];
+  rejectCallResult: boolean | 'throw' = true;
+  downloadCalls = 0;
+  private seq = 1;
+
+  getBotIdentity(): BotIdentity {
+    return this.bot;
+  }
+
+  async getGroupParticipants(chatId: string): Promise<PersonRef[] | null> {
+    if (this.metadataErrorChats.has(chatId)) throw new Error('metadata_fetch_failed');
+    return this.groups.has(chatId) ? (this.groups.get(chatId) ?? null) : null;
+  }
+
+  async leaveGroup(chatId: string): Promise<void> {
+    this.leftGroups.push(chatId);
+  }
+
+  async downloadAudio(mediaRef: string): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
+    this.downloadCalls++;
+    return this.audios.get(mediaRef) ?? null;
+  }
+
+  async sendMessage(chatId: string, text: string, opts?: { replyToWaId?: string }): Promise<{ waId: string }> {
+    const waId = `bot_msg_${this.seq++}`;
+    this.sent.push({ chatId, text, replyToWaId: opts?.replyToWaId, waId });
+    return { waId };
+  }
+
+  async rejectCall(callId: string, fromJid: string): Promise<boolean> {
+    if (this.rejectCallResult === 'throw') throw new Error('reject_unsupported');
+    if (this.rejectCallResult) this.rejectedCalls.push({ callId, fromJid });
+    return this.rejectCallResult;
+  }
+}
+
+export class FakeLlm implements LlmPort {
+  readonly transcribeCalls: TranscribeInput[] = [];
+  readonly expandCalls: ExpandQueryInput[] = [];
+  readonly respondCalls: RespondInput[] = [];
+
+  onTranscribe: (input: TranscribeInput) => Promise<TranscribeOutput> = async () => ({
+    text: 'Transcrição simulada',
+    lang: 'pt',
+    usage: { inputTokens: 400, audioInputTokens: 320, outputTokens: 40 },
+  });
+
+  onExpand: (input: ExpandQueryInput) => Promise<ExpandQueryOutput> = async () => ({
+    terms: [],
+    usage: { inputTokens: 100, outputTokens: 20 },
+  });
+
+  onRespond: (input: RespondInput) => Promise<RespondOutput> = async (input) => ({
+    text: input.responseLang === 'zh' ? `模拟回复(${input.intent})` : `Resposta simulada (${input.intent})`,
+    usage: { inputTokens: 500, outputTokens: 80 },
+  });
+
+  async transcribe(input: TranscribeInput): Promise<TranscribeOutput> {
+    this.transcribeCalls.push(input);
+    return this.onTranscribe(input);
+  }
+
+  async expandQuery(input: ExpandQueryInput): Promise<ExpandQueryOutput> {
+    this.expandCalls.push(input);
+    return this.onExpand(input);
+  }
+
+  async respond(input: RespondInput): Promise<RespondOutput> {
+    this.respondCalls.push(input);
+    return this.onRespond(input);
+  }
+}
+
+export const DEFAULT_TEST_PRICING = JSON.stringify({
+  'fast-model': { input: 0.3, audioInput: 0.5, output: 1.5 },
+  'smart-model': { input: 1.5, output: 7.5 },
+});
+
+export function makeTestConfig(envOverrides: Record<string, string | undefined> = {}): Config {
+  return loadConfig(
+    {
+      NODE_ENV: 'test',
+      AUTHORIZED_NUMBERS: '5511999991111,5511999992222',
+      ADMIN_NUMBERS: '5511999991111',
+      GEMINI_MODEL_FAST: 'fast-model',
+      GEMINI_MODEL_SMART: 'smart-model',
+      GEMINI_PRICING_JSON: DEFAULT_TEST_PRICING,
+      BUDGET_DAILY_LIMIT_USD: '2',
+      BUDGET_MONTHLY_ALERT_USD: '15',
+      BUDGET_MONTHLY_LIMIT_USD: '20',
+      USER_COOLDOWN_MS: '0',
+      ...envOverrides,
+    },
+    'linux',
+    '/tmp',
+  );
+}

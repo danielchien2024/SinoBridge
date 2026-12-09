@@ -1,0 +1,158 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { classifyInteraction, resolveResponseLang, type BotIdentity } from '../src/domain/interaction.ts';
+import type { InboundMessage } from '../src/domain/types.ts';
+
+const bot: BotIdentity = {
+  ids: new Set(['5511900000000@s.whatsapp.net', '999000111@lid']),
+  name: 'SinoBridge',
+};
+
+function msg(overrides: Partial<InboundMessage> = {}): InboundMessage {
+  return {
+    chatId: '1203630001@g.us',
+    chatType: 'group',
+    messageId: 'm1',
+    sender: { jid: '5511888880000@s.whatsapp.net' },
+    timestamp: 1_700_000_000_000,
+    kind: 'text',
+    text: '',
+    mentions: [],
+    isForwarded: false,
+    fromMe: false,
+    ...overrides,
+  };
+}
+
+describe('domain/interaction', () => {
+  it('stays 100% silent on non-trigger group messages', () => {
+    const chatter = [
+      'Bom dia pessoal!',
+      '今天下午三点开会',
+      'Alguém viu o SinoBridge hoje?',
+      'Isso custa R$ 100!',
+      'Pergunta: qual o prazo?',
+      'https://example.com/t/123',
+      'Muito bom!!',
+    ];
+    for (const text of chatter) {
+      const r = classifyInteraction(msg({ text }), { bot, chatType: 'group', senderIsAdmin: false, dmLang: 'pt' });
+      assert.equal(r.type, 'none', `unexpected trigger for "${text}"`);
+    }
+    // Forwarded message containing a slash command in group must not trigger.
+    const fwd = classifyInteraction(msg({ text: '/t oi', isForwarded: true }), {
+      bot, chatType: 'group', senderIsAdmin: false, dmLang: 'pt',
+    });
+    assert.equal(fwd.type, 'none');
+  });
+
+  it('interprets lone mention as contextual explanation of quoted or previous message', () => {
+    const quoted = classifyInteraction(
+      msg({ text: '@SinoBridge', mentions: ['999000111@lid'], quoted: { messageId: 'q1', text: '差不多' } }),
+      { bot, chatType: 'group', senderIsAdmin: false, dmLang: 'pt' },
+    );
+    assert.deepEqual(quoted, { type: 'request', intent: 'explain', instruction: '', target: { kind: 'quoted', waId: 'q1' } });
+
+    const prev = classifyInteraction(msg({ text: '@5511900000000', mentions: ['5511900000000@s.whatsapp.net'] }), {
+      bot, chatType: 'group', senderIsAdmin: false, dmLang: 'pt',
+    });
+    assert.deepEqual(prev, { type: 'request', intent: 'explain', instruction: '', target: { kind: 'previous' } });
+  });
+
+  it('respects explicit commands, keywords and continuation replies in groups', () => {
+    const tr = classifyInteraction(msg({ text: '/翻译', quoted: { messageId: 'q2' } }), {
+      bot, chatType: 'group', senderIsAdmin: false, dmLang: 'pt',
+    });
+    assert.deepEqual(tr, { type: 'request', intent: 'translate', instruction: '', target: { kind: 'quoted', waId: 'q2' } });
+
+    const inlineTr = classifyInteraction(msg({ text: '/t 明天开会' }), {
+      bot, chatType: 'group', senderIsAdmin: false, dmLang: 'pt',
+    });
+    assert.deepEqual(inlineTr, { type: 'request', intent: 'translate', instruction: '明天开会', target: { kind: 'self' } });
+
+    const langDirectiveTr = classifyInteraction(msg({ text: '/t em chines' }), {
+      bot, chatType: 'group', senderIsAdmin: false, dmLang: 'pt',
+    });
+    assert.deepEqual(langDirectiveTr, { type: 'request', intent: 'translate', instruction: 'em chines', target: { kind: 'previous' } });
+
+    const transcribe = classifyInteraction(msg({ text: '@SinoBridge transcreve isso', quoted: { messageId: 'a1' } }), {
+      bot, chatType: 'group', senderIsAdmin: false, dmLang: 'pt',
+    });
+    assert.deepEqual(transcribe, {
+      type: 'request',
+      intent: 'transcribe',
+      instruction: 'transcreve isso',
+      target: { kind: 'quoted', waId: 'a1' },
+    });
+
+    const explainKw = classifyInteraction(msg({ text: '@SinoBridge 什么意思' }), {
+      bot, chatType: 'group', senderIsAdmin: false, dmLang: 'pt',
+    });
+    assert.deepEqual(explainKw, {
+      type: 'request',
+      intent: 'explain',
+      instruction: '什么意思',
+      target: { kind: 'previous' },
+    });
+
+    const cont = classifyInteraction(
+      msg({ text: 'e qual foi o valor?', quoted: { messageId: 'b1', sender: { jid: '999000111@lid' } } }),
+      { bot, chatType: 'group', senderIsAdmin: false, dmLang: 'pt' },
+    );
+    assert.deepEqual(cont, {
+      type: 'request',
+      intent: 'continue',
+      instruction: 'e qual foi o valor?',
+      target: { kind: 'quoted', waId: 'b1' },
+    });
+  });
+
+  it('handles DM forwards, audios, foreign texts and admin commands safely', () => {
+    const dmOpts = { bot, chatType: 'direct' as const, senderIsAdmin: true, dmLang: 'pt' as const };
+
+    // Forwarded text starting with /pausar must be treated as content to explain, NOT an admin command!
+    const fwdCmd = classifyInteraction(msg({ chatType: 'direct', text: '/pausar teste', isForwarded: true }), dmOpts);
+    assert.deepEqual(fwdCmd, { type: 'request', intent: 'explain', instruction: '', target: { kind: 'self' } });
+
+    const dmAudio = classifyInteraction(
+      msg({ chatType: 'direct', kind: 'audio', text: '', audio: { seconds: 12, mimeType: 'audio/ogg', mediaRef: 'r1' } }),
+      dmOpts,
+    );
+    assert.deepEqual(dmAudio, { type: 'request', intent: 'explain', instruction: '', target: { kind: 'self' } });
+
+    const dmChinese = classifyInteraction(msg({ chatType: 'direct', text: '这批货什么时候发？' }), dmOpts);
+    assert.deepEqual(dmChinese, { type: 'request', intent: 'explain', instruction: '', target: { kind: 'self' } });
+
+    const adminPause = classifyInteraction(msg({ chatType: 'direct', text: '/pausar' }), dmOpts);
+    assert.deepEqual(adminPause, { type: 'admin', command: 'pause' });
+
+    const nonAdminPause = classifyInteraction(msg({ chatType: 'direct', text: '/pausar' }), {
+      ...dmOpts,
+      senderIsAdmin: false,
+    });
+    assert.equal(nonAdminPause.type, 'request');
+  });
+
+  it('resolves response language following instruction > DM default > user profile > opposite of target', () => {
+    assert.equal(
+      resolveResponseLang({ instruction: 'o que é 发票?', chatType: 'group', dmLang: 'pt', requesterProfile: { pt: 0, zh: 10 }, targetLang: 'zh' }),
+      'pt',
+    );
+    assert.equal(
+      resolveResponseLang({ instruction: '', chatType: 'direct', dmLang: 'pt', requesterProfile: { pt: 0, zh: 10 }, targetLang: 'pt' }),
+      'pt',
+    );
+    assert.equal(
+      resolveResponseLang({ instruction: '', chatType: 'group', dmLang: 'pt', requesterProfile: { pt: 1, zh: 9 }, targetLang: 'zh' }),
+      'zh',
+    );
+    assert.equal(
+      resolveResponseLang({ instruction: '', chatType: 'group', dmLang: 'pt', requesterProfile: null, targetLang: 'zh' }),
+      'pt',
+    );
+    assert.equal(
+      resolveResponseLang({ instruction: '', chatType: 'group', dmLang: 'pt', requesterProfile: null, targetLang: 'pt' }),
+      'zh',
+    );
+  });
+});
