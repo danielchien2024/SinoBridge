@@ -8,7 +8,6 @@ export interface BudgetConfig {
   monthlyLimitUsd: number;
   passiveDailyShare: number;
   timeZone: string;
-  reservationTtlMs: number;
 }
 
 export type BudgetDenyReason = 'monthly_limit' | 'daily_limit' | 'passive_daily_limit';
@@ -261,17 +260,17 @@ export class BudgetLedger {
   }
 
   /**
-   * Crash recovery: settles reservations older than reservationTtlMs at their reserved amount
-   * so an abrupt crash during an in-flight API call never undercounts spend.
+   * Startup recovery (single-instance): conservatively settles every orphaned
+   * 'reserved' entry at its reserved ceiling so a crash or fast restart never
+   * undercounts spend or leaves reservations stuck.
    */
   reconcileStale(now: number): number {
-    const cutoff = now - this.cfg.reservationTtlMs;
     const r = this.db
       .prepare(
         `UPDATE budget_ledger SET status = 'settled', actual_micros = reserved_micros, settled_at = ?
-         WHERE status = 'reserved' AND created_at < ?`,
+         WHERE status = 'reserved'`,
       )
-      .run(now, cutoff);
+      .run(now);
     return Number(r.changes);
   }
 }

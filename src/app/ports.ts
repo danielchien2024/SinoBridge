@@ -18,6 +18,8 @@ export interface Logger {
 /** Transport port: completely decouples the core from Baileys / Whatsmeow / WAHA. */
 export interface WhatsAppPort {
   getBotIdentity(): BotIdentity;
+  /** Returns false while the transport is disconnected/stopped; omitted implementations default to connected. */
+  isConnected?(): boolean;
   /** Returns current group participants, or null when metadata is temporarily unavailable. */
   getGroupParticipants(chatId: string): Promise<PersonRef[] | null>;
   leaveGroup(chatId: string): Promise<void>;

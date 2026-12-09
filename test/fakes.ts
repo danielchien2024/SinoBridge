@@ -60,11 +60,17 @@ export class FakeWhatsApp implements WhatsAppPort {
   readonly sent: Array<{ chatId: string; text: string; replyToWaId?: string; waId: string }> = [];
   readonly rejectedCalls: Array<{ callId: string; fromJid: string }> = [];
   rejectCallResult: boolean | 'throw' = true;
+  connected = true;
+  sendError: Error | null = null;
   downloadCalls = 0;
   private seq = 1;
 
   getBotIdentity(): BotIdentity {
     return this.bot;
+  }
+
+  isConnected(): boolean {
+    return this.connected;
   }
 
   async getGroupParticipants(chatId: string): Promise<PersonRef[] | null> {
@@ -83,6 +89,7 @@ export class FakeWhatsApp implements WhatsAppPort {
   }
 
   async sendMessage(chatId: string, text: string, opts?: { replyToWaId?: string }): Promise<{ waId: string }> {
+    if (this.sendError) throw this.sendError;
     const waId = `bot_msg_${this.seq++}`;
     this.sent.push({ chatId, text, replyToWaId: opts?.replyToWaId, waId });
     return { waId };

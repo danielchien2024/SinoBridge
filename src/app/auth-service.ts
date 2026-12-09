@@ -42,6 +42,7 @@ export class AuthService {
   private readonly log: Logger;
   private readonly inFlightEval = new Map<string, Promise<ChatStatus>>();
   private readonly recentlyRemoved = new Map<string, Map<string, number>>();
+  private evalGeneration = 0;
 
   constructor(deps: { store: Store; wa: WhatsAppPort; config: Config; clock: Clock; log: Logger }) {
     this.store = deps.store;
@@ -66,24 +67,46 @@ export class AuthService {
     return { authorized, admin, identity };
   }
 
+  /** Returns false only when the transport explicitly reports being disconnected. */
+  isConnected(): boolean {
+    return this.wa.isConnected ? this.wa.isConnected() : true;
+  }
+
+  /**
+   * Single source of truth for whether a chat may currently process requests,
+   * invoke Gemini, or receive replies/notices.
+   */
+  async isChatAuthorized(chatId: string): Promise<boolean> {
+    if (!this.isConnected()) return false;
+    const chat = this.store.getChat(chatId);
+    if (!chat) return false;
+    if (chat.type === 'direct') return chat.status === 'active';
+    return this.isGroupActive(chatId);
+  }
+
   /** Checks whether a group is still authorized, awaiting any in-flight evaluation first. */
   async isGroupActive(chatId: string): Promise<boolean> {
+    if (!this.isConnected()) return false;
     const inflight = this.inFlightEval.get(chatId);
     if (inflight) await inflight;
+    if (!this.isConnected()) return false;
     const chat = this.store.getChat(chatId);
     return chat?.status === 'active' && chat.evaluatedAt !== null;
   }
 
   /**
    * Fast path for inbound group messages:
+   * - Fails closed while disconnected without corrupting persisted chat status.
    * - Awaits any in-flight evaluation for this group first (never serves stale status).
    * - Reuses fresh cached `active` / `pending_leave` / `unauthorized` status within TTL
    *   (avoids redundant metadata fetches and stale reactivation after removal).
    * - Otherwise evaluates group membership before allowing storage or processing.
    */
   async checkGroupForMessage(chatId: string, chatName?: string): Promise<ChatStatus> {
+    if (!this.isConnected()) return 'suspended';
     const inflight = this.inFlightEval.get(chatId);
     if (inflight) await inflight;
+    if (!this.isConnected()) return 'suspended';
     const existing = this.store.getChat(chatId);
     const fresh = existing?.evaluatedAt !== null && existing?.evaluatedAt !== undefined && this.clock.now() - existing.evaluatedAt < STATUS_RECHECK_TTL_MS;
     if (fresh && (existing.status === 'active' || existing.status === 'pending_leave' || existing.status === 'unauthorized')) {
@@ -129,6 +152,7 @@ export class AuthService {
     if (change && !Array.isArray(change) && 'action' in change) {
       if (change.action === 'remove') {
         this.recordRemoved(chatId, change.participants, now);
+        this.store.invalidateActiveGroups(chatId);
       } else if (change.action === 'add') {
         this.clearRemoved(chatId, change.participants);
       }
@@ -140,6 +164,15 @@ export class AuthService {
   }
 
   /**
+   * Invalidates cached active group authorizations synchronously upon transport disconnect
+   * (or startup) so no in-flight work or queued transcription runs on stale presence.
+   */
+  onDisconnect(): void {
+    this.evalGeneration++;
+    this.store.invalidateActiveGroups();
+  }
+
+  /**
    * Invalidates all cached active authorizations synchronously before re-evaluating every
    * tracked group, so inbound messages arriving mid-reconnect cannot run on stale status.
    */
@@ -147,6 +180,7 @@ export class AuthService {
     this.store.invalidateActiveGroups();
     const groups = this.store.listChats(['active', 'suspended', 'pending_leave', 'unknown'], 'group');
     for (const g of groups) {
+      if (!this.isConnected()) return;
       await this.evaluateGroup(g.id, undefined, undefined, { trigger: 'reconnect' });
     }
   }
@@ -187,17 +221,24 @@ export class AuthService {
     opts: { ignoreRecentlyRemoved?: boolean; trigger?: string },
   ): Promise<ChatStatus> {
     const now = this.clock.now();
+    const gen = this.evalGeneration;
     const prev = this.store.ensureChat(chatId, 'group', chatName ?? null, now);
 
     let rawParticipants: readonly PersonRef[] | null;
     if (provided !== undefined) {
       rawParticipants = provided;
+    } else if (!this.isConnected()) {
+      return 'suspended';
     } else {
       try {
         rawParticipants = await this.wa.getGroupParticipants(chatId);
       } catch (err) {
         this.log.warn('auth.metadata_error', { chatId, error: err instanceof Error ? err.message : String(err) });
         rawParticipants = null;
+      }
+      // A disconnect happened while fetching metadata: never cache stale presence as active.
+      if (this.evalGeneration !== gen || !this.isConnected()) {
+        return 'suspended';
       }
     }
 

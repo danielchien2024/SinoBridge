@@ -185,4 +185,51 @@ describe('identity & presence-based authorization', () => {
     await auth.onReconnect();
     assert.equal(store.getChat(groupId)?.status, 'pending_leave');
   });
+
+  it('invalidates active groups on disconnect and prevents stale in-flight metadata from resurrecting active status', async () => {
+    const db = openDatabase(':memory:');
+    const store = new Store(db);
+    const clock = new FakeClock();
+    const wa = new FakeWhatsApp();
+    const log = new FakeLogSink({ clock }).logger;
+    const auth = new AuthService({ store, wa, config: makeTestConfig(), clock, log });
+
+    const groupId = '1203630007@g.us';
+    const members = [
+      { jid: '999000111@lid' },
+      { jid: '5511999991111@s.whatsapp.net', phone: '5511999991111' },
+      { jid: '8613800138000@s.whatsapp.net', phone: '8613800138000' },
+    ];
+    wa.groups.set(groupId, members);
+    assert.equal(await auth.checkGroupForMessage(groupId, 'Grupo Rede'), 'active');
+    assert.equal(await auth.isChatAuthorized(groupId), true);
+
+    // Disconnect invalidates active group freshness immediately and blocks authorization.
+    wa.connected = false;
+    auth.onDisconnect();
+    assert.equal(store.getChat(groupId)?.evaluatedAt, null);
+    assert.equal(await auth.isChatAuthorized(groupId), false);
+    assert.equal(await auth.checkGroupForMessage(groupId), 'suspended');
+
+    // In-flight getGroupParticipants resolving AFTER a disconnect must NOT cache active status.
+    wa.connected = true;
+    let releaseMeta!: () => void;
+    const origGet = wa.getGroupParticipants.bind(wa);
+    wa.getGroupParticipants = async (id: string) => {
+      await new Promise<void>((r) => {
+        releaseMeta = r;
+      });
+      return origGet(id);
+    };
+
+    const evalPromise = auth.evaluateGroup(groupId);
+    await new Promise((r) => setTimeout(r, 10));
+    wa.connected = false;
+    auth.onDisconnect();
+    releaseMeta();
+
+    assert.equal(await evalPromise, 'suspended');
+    assert.equal(store.getChat(groupId)?.evaluatedAt, null);
+    assert.equal(await auth.isGroupActive(groupId), false);
+  });
 });

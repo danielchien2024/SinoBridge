@@ -200,9 +200,13 @@ export class Store {
     );
   }
 
-  /** Clears cached evaluation freshness on active groups (forces re-verification on reconnect). */
-  invalidateActiveGroups(): void {
-    this.run("UPDATE chats SET evaluated_at = NULL WHERE type = 'group' AND status = 'active'");
+  /** Clears cached evaluation freshness on active groups (all groups, or a specific group). */
+  invalidateActiveGroups(chatId?: string): void {
+    if (chatId) {
+      this.run("UPDATE chats SET evaluated_at = NULL WHERE id = ? AND type = 'group' AND status = 'active'", chatId);
+    } else {
+      this.run("UPDATE chats SET evaluated_at = NULL WHERE type = 'group' AND status = 'active'");
+    }
   }
 
   listChats(statuses: readonly ChatStatus[], type: ChatType = 'group'): ChatRow[] {
@@ -342,22 +346,24 @@ export class Store {
     );
   }
 
-  /** Claims the oldest ready pending transcription from an active chat, respecting retry backoff. */
-  claimNextTranscript(now: number, maxAttempts: number): StoredMessage | null {
+  /** Claims the oldest ready pending transcription from a freshly active chat, respecting retry backoff and cursor. */
+  claimNextTranscript(now: number, maxAttempts: number, afterId = 0): StoredMessage | null {
     const r = this.get(
       `UPDATE messages SET transcript_status = 'processing', transcript_claimed_at = ?
        WHERE id = (
          SELECT m.id FROM messages m
          JOIN chats c ON c.id = m.chat_id
          WHERE c.status = 'active'
+           AND (c.type = 'direct' OR c.evaluated_at IS NOT NULL)
            AND m.transcript_status = 'pending'
            AND m.transcript_attempts < ?
            AND m.media_ref IS NOT NULL
            AND (m.transcript_next_retry_at IS NULL OR m.transcript_next_retry_at <= ?)
+           AND m.id > ?
          ORDER BY m.id LIMIT 1
        )
        RETURNING *`,
-      now, maxAttempts, now,
+      now, maxAttempts, now, afterId,
     );
     return r ? toMessage(r) : null;
   }
@@ -427,11 +433,15 @@ export class Store {
     this.run('UPDATE messages SET transcript_status = ? WHERE id = ?', status, id);
   }
 
-  /** Crash recovery: re-queues transcriptions stuck in 'processing'. */
-  recoverStaleTranscripts(olderThan: number): number {
+  /** Startup recovery (single-instance): immediately recovers all interrupted 'processing' transcriptions. */
+  recoverStaleTranscripts(targetStatus: TranscriptStatus = 'pending'): number {
     return this.run(
-      "UPDATE messages SET transcript_status = 'pending', transcript_claimed_at = NULL, transcript_next_retry_at = NULL WHERE transcript_status = 'processing' AND transcript_claimed_at < ?",
-      olderThan,
+      `UPDATE messages
+       SET transcript_status = CASE WHEN media_ref IS NULL THEN 'failed' ELSE ? END,
+           transcript_claimed_at = NULL,
+           transcript_next_retry_at = NULL
+       WHERE transcript_status = 'processing'`,
+      targetStatus,
     ).changes;
   }
 
@@ -466,6 +476,14 @@ export class Store {
 
   pendingRequests(): RequestRow[] {
     return this.all("SELECT * FROM requests WHERE status = 'pending' ORDER BY id").map(toRequest);
+  }
+
+  /** Startup recovery (single-instance): immediately expires all interrupted pending requests. */
+  expirePendingRequests(now: number, reason: string): number {
+    return this.run(
+      "UPDATE requests SET status = 'expired', status_reason = ?, updated_at = ? WHERE status = 'pending'",
+      reason, now,
+    ).changes;
   }
 
   finishRequest(

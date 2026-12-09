@@ -43,6 +43,7 @@ export interface BaileysEngineHooks {
   onMessage(msg: InboundMessage): Promise<unknown>;
   onCall(call: InboundCall): Promise<unknown>;
   onParticipantsChanged(chatId: string, change?: ParticipantChange | readonly PersonRef[] | null): Promise<unknown>;
+  onDisconnect?(): void;
   onReconnect(): Promise<unknown>;
   registerIdentities(refs: readonly PersonRef[]): void;
   processPendingLeaves(): Promise<unknown>;
@@ -122,10 +123,13 @@ export class BaileysAdapter implements WhatsAppPort {
 
   private starting = false;
   private stopped = false;
+  private acceptingEvents = true;
   private pairingRequested = false;
   private reconnectAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private maintenanceTimer: ReturnType<typeof setInterval> | null = null;
+  private pairingTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly inFlightTasks = new Set<Promise<unknown>>();
   private draining = false;
   private connectionOpenedAt = 0;
   private shadowSeq = 1;
@@ -187,12 +191,16 @@ export class BaileysAdapter implements WhatsAppPort {
     return this.phase;
   }
 
+  isConnected(): boolean {
+    return this.phase === 'open';
+  }
+
   getBotIdentity(): BotIdentity {
     return { ids: this.botIds, name: this.config.botName };
   }
 
   async getGroupParticipants(chatId: string): Promise<PersonRef[] | null> {
-    if (!this.sock) return null;
+    if (!this.sock || this.phase !== 'open') return null;
     try {
       const meta = await this.sock.groupMetadata(chatId);
       if (meta.subject) this.groupNames.set(normalizeJid(chatId), meta.subject);
@@ -205,13 +213,13 @@ export class BaileysAdapter implements WhatsAppPort {
   }
 
   async leaveGroup(chatId: string): Promise<void> {
-    if (!this.sock) throw new Error('WhatsApp socket is not connected');
+    if (!this.sock || this.phase !== 'open') throw new Error('WhatsApp socket is not connected');
     await this.sock.groupLeave(chatId);
     this.groupNames.delete(normalizeJid(chatId));
   }
 
   async downloadAudio(mediaRef: string): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
-    if (!this.sock) throw new Error('WhatsApp socket is not connected');
+    if (!this.sock || this.phase !== 'open') throw new Error('WhatsApp socket is not connected');
     const raw = deserializeAudioMediaRef(mediaRef) ?? this.mediaCache.get(mediaRef);
     if (!raw) return null;
     const buf = await this.mediaDownloader(raw, this.sock);
@@ -232,14 +240,14 @@ export class BaileysAdapter implements WhatsAppPort {
       });
       return { waId, suppressed: true };
     }
-    if (!this.sock) throw new Error('WhatsApp socket is not connected');
+    if (!this.sock || this.phase !== 'open') throw new Error('WhatsApp socket is not connected');
     const quoted = opts?.replyToWaId ? (this.mediaCache.get(`${normalizeJid(chatId)}:${opts.replyToWaId}`) ?? undefined) : undefined;
     const sent = await this.sock.sendMessage(chatId, { text }, quoted ? { quoted } : undefined);
     return { waId: sent?.key?.id ?? `sent_${this.clock.now()}` };
   }
 
   async rejectCall(callId: string, fromJid: string): Promise<boolean> {
-    if (!this.sock) return false;
+    if (!this.sock || this.phase !== 'open') return false;
     try {
       await this.sock.rejectCall(callId, fromJid);
       return true;
@@ -251,6 +259,7 @@ export class BaileysAdapter implements WhatsAppPort {
 
   async start(): Promise<void> {
     this.stopped = false;
+    this.acceptingEvents = true;
     if (!this.auth) {
       this.auth = createSqliteAuthState(this.config.wa.sessionDbPath);
     }
@@ -258,9 +267,12 @@ export class BaileysAdapter implements WhatsAppPort {
     await this.openSocket();
   }
 
-  async stop(): Promise<void> {
-    this.stopped = true;
-    this.phase = 'stopped';
+  /**
+   * Stops accepting new inbound messages, calls, drains, and reconnects while keeping
+   * the socket open so in-flight replies can still be sent during graceful shutdown.
+   */
+  stopReceiving(): void {
+    this.acceptingEvents = false;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -269,6 +281,23 @@ export class BaileysAdapter implements WhatsAppPort {
       clearInterval(this.maintenanceTimer);
       this.maintenanceTimer = null;
     }
+    if (this.pairingTimer) {
+      clearTimeout(this.pairingTimer);
+      this.pairingTimer = null;
+    }
+  }
+
+  /** Waits for already-dispatched event handlers to settle (used during graceful shutdown). */
+  async waitForInFlight(): Promise<void> {
+    while (this.inFlightTasks.size > 0) {
+      await Promise.allSettled([...this.inFlightTasks]);
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    this.stopReceiving();
+    this.phase = 'stopped';
     this.cleanupSocket();
     this.mediaCache.clear();
     if (this.ownsAuth && this.auth) {
@@ -289,13 +318,14 @@ export class BaileysAdapter implements WhatsAppPort {
   }
 
   private async openSocket(): Promise<void> {
-    if (this.stopped || this.starting || !this.auth) return;
+    if (this.stopped || !this.acceptingEvents || this.starting || !this.auth) return;
     this.starting = true;
     this.phase = 'connecting';
 
     try {
       this.cleanupSocket();
       const version = await this.fetchVersion();
+      if (this.stopped || !this.acceptingEvents || !this.auth) return;
       const baileysLogger = pino({ level: 'silent' });
       const cacheableKeys = makeCacheableSignalKeyStore(this.auth.state.keys, baileysLogger);
 
@@ -320,19 +350,23 @@ export class BaileysAdapter implements WhatsAppPort {
       // Pairing-code flow for headless setup (when WA_PAIRING_NUMBER is configured and unregistered).
       if (this.config.wa.pairingNumber && !this.auth.state.creds.registered && !this.pairingRequested) {
         this.pairingRequested = true;
-        setTimeout(() => {
-          if (this.stopped || this.sock !== sock || this.phase === 'open') return;
-          void sock
-            .requestPairingCode(this.config.wa.pairingNumber!)
-            .then((code) => {
-              this.log.info('wa.pairing_code_ready', { length: code.length });
-              this.onPairingCode(code);
-            })
-            .catch((err) => {
-              this.pairingRequested = false;
-              this.log.warn('wa.pairing_code_failed', { error: err instanceof Error ? err.message : String(err) });
-            });
+        this.pairingTimer = setTimeout(() => {
+          this.pairingTimer = null;
+          if (this.stopped || !this.acceptingEvents || this.sock !== sock || this.phase === 'open') return;
+          this.trackTask(
+            sock
+              .requestPairingCode(this.config.wa.pairingNumber!)
+              .then((code) => {
+                this.log.info('wa.pairing_code_ready', { length: code.length });
+                this.onPairingCode(code);
+              })
+              .catch((err) => {
+                this.pairingRequested = false;
+                this.log.warn('wa.pairing_code_failed', { error: err instanceof Error ? err.message : String(err) });
+              }),
+          );
         }, 2500);
+        this.pairingTimer.unref?.();
       }
     } catch (err) {
       this.log.error('wa.open_socket_failed', { error: err instanceof Error ? err.message : String(err) });
@@ -345,13 +379,21 @@ export class BaileysAdapter implements WhatsAppPort {
   private attachEvents(sock: BaileysSocketLike): void {
     sock.ev.on('creds.update', () => {
       this.updateBotIdentity(sock);
-      void this.auth?.saveCreds().catch((err) => {
-        this.log.error('wa.save_creds_failed', { error: err instanceof Error ? err.message : String(err) });
-      });
+      if (this.auth) {
+        this.trackTask(
+          this.auth.saveCreds().catch((err) => {
+            this.log.error('wa.save_creds_failed', { error: err instanceof Error ? err.message : String(err) });
+          }),
+        );
+      }
     });
 
     sock.ev.on('connection.update', (update) => {
-      void this.handleConnectionUpdate(sock, update);
+      this.trackTask(
+        this.handleConnectionUpdate(sock, update).catch((err) => {
+          this.log.error('wa.connection_update_failed', { error: err instanceof Error ? err.message : String(err) });
+        }),
+      );
     });
 
     sock.ev.on('lid-mapping.update', (mapping) => {
@@ -403,26 +445,38 @@ export class BaileysAdapter implements WhatsAppPort {
       this.log.info('wa.group_participants_changed', { chatId, action: ev.action, count: changedRefs.length });
       // Admin role changes (promote/demote) do not change membership and must not trigger redundant metadata races.
       if (ev.action === 'promote' || ev.action === 'demote') return;
-      void this.hooks
-        ?.onParticipantsChanged(chatId, { action: ev.action, participants: changedRefs })
-        .catch((err) => {
-          this.log.error('wa.participants_eval_failed', { chatId, error: err instanceof Error ? err.message : String(err) });
-        });
+      if (this.hooks) {
+        this.trackTask(
+          this.hooks
+            .onParticipantsChanged(chatId, { action: ev.action, participants: changedRefs })
+            .catch((err) => {
+              this.log.error('wa.participants_eval_failed', { chatId, error: err instanceof Error ? err.message : String(err) });
+            }),
+        );
+      }
     });
 
     sock.ev.on('call', (events) => {
+      if (this.stopped || !this.acceptingEvents || !this.hooks) return;
       for (const ev of events) {
         const call = normalizeCall(ev);
         if (!call) continue;
-        void this.hooks?.onCall(call).catch((err) => {
-          this.log.warn('wa.call_handler_error', { callId: call.callId, error: err instanceof Error ? err.message : String(err) });
-        });
+        this.trackTask(
+          this.hooks.onCall(call).catch((err) => {
+            this.log.warn('wa.call_handler_error', { callId: call.callId, error: err instanceof Error ? err.message : String(err) });
+          }),
+        );
       }
     });
 
     sock.ev.on('messages.upsert', ({ messages, type }) => {
+      if (this.stopped || !this.acceptingEvents) return;
       if (type !== 'notify' && type !== 'append') return;
-      void this.handleMessagesUpsert(messages, type);
+      this.trackTask(
+        this.handleMessagesUpsert(messages, type).catch((err) => {
+          this.log.error('wa.messages_upsert_failed', { error: err instanceof Error ? err.message : String(err) });
+        }),
+      );
     });
   }
 
@@ -453,7 +507,9 @@ export class BaileysAdapter implements WhatsAppPort {
       } catch (err) {
         this.log.error('wa.on_reconnect_failed', { error: err instanceof Error ? err.message : String(err) });
       }
-      this.triggerDrain();
+      if (this.sock === sock && this.phase === 'open' && !this.stopped && this.acceptingEvents) {
+        this.triggerDrain();
+      }
     }
 
     if (connection === 'close') {
@@ -461,10 +517,15 @@ export class BaileysAdapter implements WhatsAppPort {
       const reasonMsg = lastDisconnect?.error instanceof Error ? lastDisconnect.error.message : '';
       this.log.warn('wa.disconnected', { statusCode: statusCode ?? null, reason: reasonMsg });
 
-      if (this.stopped) return;
+      if (this.stopped || !this.acceptingEvents) {
+        this.phase = 'stopped';
+        this.hooks?.onDisconnect?.();
+        return;
+      }
 
       if (statusCode === DisconnectReason.loggedOut || statusCode === DisconnectReason.forbidden) {
         this.phase = 'logged_out';
+        this.hooks?.onDisconnect?.();
         this.log.error('wa.session_invalid', {
           statusCode,
           hint: 'Session logged out or forbidden. Run with --reset-session to re-pair the dedicated WhatsApp account.',
@@ -472,14 +533,14 @@ export class BaileysAdapter implements WhatsAppPort {
         return;
       }
 
+      this.phase = 'reconnecting';
+      this.hooks?.onDisconnect?.();
       if (statusCode === DisconnectReason.restartRequired) {
-        this.phase = 'reconnecting';
         this.reconnectAttempts = 0;
         this.scheduleReconnect(1000);
         return;
       }
 
-      this.phase = 'reconnecting';
       this.scheduleReconnect();
     }
   }
@@ -504,6 +565,7 @@ export class BaileysAdapter implements WhatsAppPort {
     this.pruneRecentWaIds(now);
 
     for (const raw of messages) {
+      if (this.stopped || !this.acceptingEvents) break;
       try {
         if (!raw.key?.remoteJid || !raw.key?.id) continue;
         const chatId = normalizeJid(raw.key.remoteJid);
@@ -530,6 +592,8 @@ export class BaileysAdapter implements WhatsAppPort {
           }
         }
 
+        if (this.stopped || !this.acceptingEvents) break;
+
         // Also treat messages sent before the socket opened as offline catch-up (store only, never reply).
         const normalized: InboundMessage =
           !msg.offline && this.connectionOpenedAt > 0 && msg.timestamp < this.connectionOpenedAt - 5000
@@ -548,11 +612,11 @@ export class BaileysAdapter implements WhatsAppPort {
       }
     }
 
-    if (sawAudio) this.triggerDrain();
+    if (sawAudio && this.acceptingEvents) this.triggerDrain();
   }
 
   private scheduleReconnect(fixedDelayMs?: number): void {
-    if (this.stopped || this.reconnectTimer) return;
+    if (this.stopped || !this.acceptingEvents || this.reconnectTimer) return;
     this.reconnectAttempts++;
     const base = fixedDelayMs ?? Math.min(1000 * Math.pow(2, this.reconnectAttempts - 1), this.config.wa.reconnectMaxDelayMs);
     const delay = fixedDelayMs !== undefined ? fixedDelayMs : base + Math.floor(Math.random() * 500);
@@ -566,18 +630,22 @@ export class BaileysAdapter implements WhatsAppPort {
   private startMaintenanceLoop(): void {
     if (this.maintenanceTimer) return;
     this.maintenanceTimer = setInterval(() => {
-      if (this.stopped || this.phase !== 'open') return;
-      void this.hooks?.processPendingLeaves().catch((err) => {
-        this.log.error('wa.pending_leaves_failed', { error: err instanceof Error ? err.message : String(err) });
-      });
+      if (this.stopped || !this.acceptingEvents || this.phase !== 'open') return;
+      if (this.hooks) {
+        this.trackTask(
+          this.hooks.processPendingLeaves().catch((err) => {
+            this.log.error('wa.pending_leaves_failed', { error: err instanceof Error ? err.message : String(err) });
+          }),
+        );
+      }
       this.triggerDrain();
     }, this.config.wa.maintenanceIntervalMs);
   }
 
   private triggerDrain(): void {
-    if (this.stopped || this.draining || !this.hooks) return;
+    if (this.stopped || !this.acceptingEvents || this.phase !== 'open' || this.draining || !this.hooks) return;
     this.draining = true;
-    void this.hooks
+    const p = this.hooks
       .drainTranscriptions()
       .catch((err) => {
         this.log.error('wa.drain_transcriptions_failed', { error: err instanceof Error ? err.message : String(err) });
@@ -585,6 +653,15 @@ export class BaileysAdapter implements WhatsAppPort {
       .finally(() => {
         this.draining = false;
       });
+    this.trackTask(p);
+  }
+
+  private trackTask(p: Promise<unknown>): void {
+    this.inFlightTasks.add(p);
+    const done = () => {
+      this.inFlightTasks.delete(p);
+    };
+    p.then(done, done);
   }
 
   private async enrichFromLidMapping(refs: PersonRef[]): Promise<PersonRef[]> {

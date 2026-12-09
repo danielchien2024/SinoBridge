@@ -5,6 +5,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { SinoBridgeEngine } from '../src/app/engine.ts';
 import { LlmError } from '../src/app/ports.ts';
+import { Transcriber } from '../src/app/transcriber.ts';
 import { BudgetLedger } from '../src/budget/ledger.ts';
 import type { InboundMessage } from '../src/domain/types.ts';
 import { openDatabase } from '../src/memory/database.ts';
@@ -784,5 +785,332 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal(await engine.drainTranscriptions(), 0);
     assert.equal(store.getMessageByWaId(groupId, 'a_lost')?.transcriptStatus, 'failed');
     assert.equal(store.getMessageByWaId(groupId, 'a_lost')?.mediaRef, null);
+  });
+
+  it('prevents transcription queue loops on invalidated groups, budget config errors, and inactive chats while processing other active chats', async () => {
+    // 1. Invalidated active group (evaluated_at = NULL) is never claimed; another active group is processed cleanly.
+    const { engine, wa, llm, store, groupId } = setup();
+    const otherGroup = '1203630200@g.us';
+    wa.groups.set(otherGroup, [
+      { jid: '5511900000000@s.whatsapp.net', phone: '5511900000000' },
+      { jid: '5511999991111@s.whatsapp.net', phone: '5511999991111' },
+    ]);
+    wa.audios.set('inv_ref_1', { bytes: new Uint8Array([1, 2]), mimeType: 'audio/ogg' });
+    wa.audios.set('ok_ref_2', { bytes: new Uint8Array([3, 4]), mimeType: 'audio/ogg' });
+
+    await engine.onMessage(groupMsg(groupId, { messageId: 'inv_a1', kind: 'audio', audio: { seconds: 8, mimeType: 'audio/ogg', mediaRef: 'inv_ref_1' } }));
+    await engine.onMessage(groupMsg(otherGroup, { messageId: 'ok_a2', kind: 'audio', audio: { seconds: 8, mimeType: 'audio/ogg', mediaRef: 'ok_ref_2' } }));
+
+    // Invalidate only groupId (simulating mid-reconnect or remove before re-eval).
+    store.invalidateActiveGroups(groupId);
+    assert.equal(await engine.drainTranscriptions(), 1);
+    assert.equal(llm.transcribeCalls.length, 1);
+    assert.equal(store.getMessageByWaId(groupId, 'inv_a1')?.transcriptStatus, 'pending');
+    assert.equal(store.getMessageByWaId(otherGroup, 'ok_a2')?.transcriptStatus, 'done');
+
+    // Draining again with only the invalidated group pending must NOT claim or loop.
+    const downloadsBefore = wa.downloadCalls;
+    assert.equal(await engine.drainTranscriptions(), 0);
+    assert.equal(wa.downloadCalls, downloadsBefore);
+
+    // 2. Custom inactive chat predicate (even while SQL still says active + evaluated) must never loop and still processes other active chats.
+    const other2 = setup();
+    const gA = other2.groupId;
+    const gB = '1203630201@g.us';
+    other2.wa.groups.set(gB, [
+      { jid: '5511900000000@s.whatsapp.net', phone: '5511900000000' },
+      { jid: '5511999991111@s.whatsapp.net', phone: '5511999991111' },
+    ]);
+    other2.wa.audios.set('pred_a', { bytes: new Uint8Array([9, 10]), mimeType: 'audio/ogg' });
+    other2.wa.audios.set('pred_b', { bytes: new Uint8Array([11, 12]), mimeType: 'audio/ogg' });
+    await other2.engine.onMessage(groupMsg(gA, { messageId: 'pred_m1', kind: 'audio', audio: { seconds: 8, mimeType: 'audio/ogg', mediaRef: 'pred_a' } }));
+    await other2.engine.onMessage(groupMsg(gB, { messageId: 'pred_m2', kind: 'audio', audio: { seconds: 8, mimeType: 'audio/ogg', mediaRef: 'pred_b' } }));
+    let checksForA = 0;
+    const customTr = new Transcriber({
+      store: other2.store,
+      wa: other2.wa,
+      llm: other2.llm,
+      budget: other2.budget,
+      config: other2.config,
+      clock: other2.clock,
+      log: other2.sink.logger,
+      isPaused: () => false,
+      isChatActive: async (chatId) => {
+        if (chatId === gA) {
+          checksForA++;
+          return false;
+        }
+        return true;
+      },
+      onMonthlyAlert: async () => {},
+    });
+    assert.equal(await customTr.drainQueue(), 1);
+    assert.equal(checksForA, 1, 'cursor must skip unprogressable chat after single check without looping');
+    assert.equal(other2.store.getMessageByWaId(gA, 'pred_m1')?.transcriptStatus, 'pending');
+    assert.equal(other2.store.getMessageByWaId(gB, 'pred_m2')?.transcriptStatus, 'done');
+
+    // 3. Unpriced transcribe model (budget_config_error) must stop drainQueue immediately without looping.
+    const bad = setup({ GEMINI_MODEL_TRANSCRIBE: 'unpriced-model' });
+    bad.wa.audios.set('bad_ref_1', { bytes: new Uint8Array([5, 6]), mimeType: 'audio/ogg' });
+    bad.wa.audios.set('bad_ref_2', { bytes: new Uint8Array([7, 8]), mimeType: 'audio/ogg' });
+    await bad.engine.onMessage(groupMsg(bad.groupId, { messageId: 'bad_a1', kind: 'audio', audio: { seconds: 8, mimeType: 'audio/ogg', mediaRef: 'bad_ref_1' } }));
+    await bad.engine.onMessage(groupMsg(bad.groupId, { messageId: 'bad_a2', kind: 'audio', audio: { seconds: 8, mimeType: 'audio/ogg', mediaRef: 'bad_ref_2' } }));
+
+    assert.equal(await bad.engine.drainTranscriptions(), 0);
+    const configErrors = bad.sink.entries().filter((e) => e['event'] === 'transcribe.budget_config_error');
+    assert.equal(configErrors.length, 1, 'drainQueue must abort on first budget_config_error instead of looping');
+    assert.equal(bad.store.getMessageByWaId(bad.groupId, 'bad_a1')?.transcriptStatus, 'pending');
+  });
+
+  it('enforces centralized authorization across expandQuery, respond retries, budget/error notices, disconnects, and send failures', async () => {
+    // 1. Revocation before expandQuery stops before calling expandQuery or respond.
+    const s1 = setup({ HISTORY_WINDOW_MESSAGES: '1', GEMINI_MAX_ATTEMPTS: '2' });
+    for (let i = 0; i < 4; i++) {
+      await s1.engine.onMessage(groupMsg(s1.groupId, { messageId: `h_${i}`, text: `Histórico ${i}`, timestamp: s1.clock.now() + i * 1000 }));
+    }
+    // Revoke authorization inside expandQuery before respond runs -> respond must NOT be called.
+    s1.llm.onExpand = async () => {
+      s1.wa.groups.set(s1.groupId, [{ jid: '5511900000000@s.whatsapp.net' }, { jid: '8613800138000@s.whatsapp.net' }]);
+      await s1.engine.onParticipantsChanged(s1.groupId, {
+        action: 'remove',
+        participants: [{ jid: '5511999991111@s.whatsapp.net', phone: '5511999991111' }],
+      });
+      return { terms: ['Histórico'], usage: { inputTokens: 50, outputTokens: 10 } };
+    };
+    const rExp = await s1.engine.onMessage(
+      groupMsg(s1.groupId, { messageId: 'ask_exp', text: '@SinoBridge o que falaram?', mentions: ['999000111@lid'], timestamp: s1.clock.now() + 5000 }),
+    );
+    assert.equal(rExp.status, 'denied');
+    assert.equal(s1.llm.expandCalls.length, 1);
+    assert.equal(s1.llm.respondCalls.length, 0, 'respond must not run after revocation during expandQuery');
+    assert.equal(s1.wa.sent.length, 0);
+
+    // 2. Revocation during respond attempt 1 (truncation retry AND retryable error retry) must block attempt 2 & errorReply.
+    const s2 = setup({ GEMINI_MAX_ATTEMPTS: '2' });
+    s2.llm.onRespond = async () => {
+      s2.wa.groups.set(s2.groupId, [{ jid: '5511900000000@s.whatsapp.net' }, { jid: '8613800138000@s.whatsapp.net' }]);
+      await s2.engine.onParticipantsChanged(s2.groupId, {
+        action: 'remove',
+        participants: [{ jid: '5511999991111@s.whatsapp.net', phone: '5511999991111' }],
+      });
+      return { text: 'Cortado...', truncated: true, usage: { inputTokens: 100, outputTokens: 1024 } };
+    };
+    const rTrunc = await s2.engine.onMessage(groupMsg(s2.groupId, { messageId: 'ask_trunc', text: '@SinoBridge resume', mentions: ['999000111@lid'] }));
+    assert.equal(rTrunc.status, 'denied');
+    assert.equal(s2.llm.respondCalls.length, 1, 'truncation retry must not run after revocation');
+    assert.equal(s2.wa.sent.length, 0);
+
+    // Re-authorize and test retryable LLM error + disconnect during attempt 1 -> no attempt 2 and no errorReply.
+    s2.wa.groups.set(s2.groupId, [
+      { jid: '5511900000000@s.whatsapp.net' },
+      { jid: '5511999991111@s.whatsapp.net', phone: '5511999991111' },
+      { jid: '8613800138000@s.whatsapp.net' },
+    ]);
+    await s2.engine.onParticipantsChanged(s2.groupId, {
+      action: 'add',
+      participants: [{ jid: '5511999991111@s.whatsapp.net', phone: '5511999991111' }],
+    });
+    s2.llm.onRespond = async () => {
+      s2.wa.connected = false;
+      s2.engine.onDisconnect();
+      throw new LlmError('transient 503', { retryable: true, possiblyBilled: false });
+    };
+    const rErr = await s2.engine.onMessage(groupMsg(s2.groupId, { messageId: 'ask_err', text: '@SinoBridge tenta', mentions: ['999000111@lid'] }));
+    assert.equal(rErr.status, 'denied');
+    if (rErr.status === 'denied') assert.equal(rErr.reason, 'disconnected');
+    assert.equal(s2.llm.respondCalls.length, 2, 'only attempt 1 of second request should run (no retry while disconnected)');
+    assert.equal(s2.wa.sent.length, 0, 'errorReply must not be sent while disconnected');
+
+    // 3. Budget notice must not burn its kv flag if sending fails or authorization/connection is lost.
+    const s3 = setup({ BUDGET_DAILY_LIMIT_USD: '0.0001', BUDGET_MONTHLY_ALERT_USD: '15', BUDGET_MONTHLY_LIMIT_USD: '20' });
+    // Exhaust daily budget first via direct reservation.
+    const rCap = s3.budget.reserve({ task: 'respond', model: 'smart-model', passive: false, estimate: { inputTokens: 100_000, outputTokens: 0 }, now: s3.clock.now() });
+    assert.equal(rCap.ok, true);
+    if (rCap.ok) s3.budget.settle(rCap.id, 'smart-model', { inputTokens: 100_000, outputTokens: 0 }, s3.clock.now());
+    // First attempt fails to send notice (e.g. socket hiccup) -> 0 notices sent and kv flag NOT burned.
+    s3.wa.sendError = new Error('transient_send_error');
+    const rNoticeFail = await s3.engine.onMessage(
+      groupMsg(s3.groupId, { messageId: 'cap_q0', text: '@SinoBridge explica', mentions: ['999000111@lid'] }),
+    );
+    assert.equal(rNoticeFail.status, 'denied');
+    assert.equal(s3.wa.sent.length, 0);
+    // Once transport recovers, the budget notice IS delivered once (and not repeated afterward).
+    s3.wa.sendError = null;
+    const rNotice = await s3.engine.onMessage(
+      groupMsg(s3.groupId, { messageId: 'cap_q1', text: '@SinoBridge explica de novo', mentions: ['999000111@lid'] }),
+    );
+    assert.equal(rNotice.status, 'denied');
+    assert.equal(s3.wa.sent.length, 1);
+    const rNoticeDup = await s3.engine.onMessage(
+      groupMsg(s3.groupId, { messageId: 'cap_q2', text: '@SinoBridge terceira vez', mentions: ['999000111@lid'] }),
+    );
+    assert.equal(rNoticeDup.status, 'denied');
+    assert.equal(s3.wa.sent.length, 1);
+
+    // 4. Transport sendMessage error after LLM succeeds must NOT trigger an LLM retry or double-count cost.
+    const s4 = setup({ GEMINI_MAX_ATTEMPTS: '2' });
+    s4.wa.sendError = new Error('socket closed mid-send');
+    const rSendFail = await s4.engine.onMessage(
+      groupMsg(s4.groupId, { messageId: 'send_fail_1', text: '@SinoBridge explica', mentions: ['999000111@lid'] }),
+    );
+    assert.equal(rSendFail.status, 'failed');
+    if (rSendFail.status === 'failed') {
+      assert.equal(rSendFail.reason, 'send_failed');
+      const row = s4.store.getRequest(rSendFail.requestId)!;
+      assert.equal(row.status, 'failed');
+      assert.equal(row.statusReason, 'send_failed');
+      assert.ok(row.costMicros > 0);
+    }
+    assert.equal(s4.llm.respondCalls.length, 1, 'send failure must never trigger an LLM retry');
+  });
+
+  it('recovers interrupted reservations, transcripts, pending requests, and invalidates groups immediately on fast restart', async () => {
+    const { engine, store, budget, clock, groupId } = setup();
+    // Activate group first.
+    await engine.onMessage(groupMsg(groupId, { messageId: 'init_1', text: 'oi' }));
+    assert.notEqual(store.getChat(groupId)?.evaluatedAt, null);
+
+    // Create 1 processing audio WITH media_ref, 1 processing audio WITHOUT media_ref, 1 pending request, 1 reserved budget entry.
+    const aWithRef = store.insertMessage(
+      {
+        chatId: groupId, waId: 'fast_a1', senderId: 'u1', senderName: 'Wei', timestamp: clock.now(), kind: 'audio',
+        text: null, lang: 'und', quotedWaId: null, quotedText: null, isBot: false, isForwarded: false,
+        audioSeconds: 10, mediaRef: 'ref_fast', transcriptStatus: 'pending',
+      },
+      clock.now(),
+    );
+    store.claimTranscript(aWithRef.id, clock.now(), 3);
+
+    const aNoRef = store.insertMessage(
+      {
+        chatId: groupId, waId: 'fast_a2', senderId: 'u1', senderName: 'Wei', timestamp: clock.now(), kind: 'audio',
+        text: null, lang: 'und', quotedWaId: null, quotedText: null, isBot: false, isForwarded: false,
+        audioSeconds: 10, mediaRef: null, transcriptStatus: 'processing',
+      },
+      clock.now(),
+    );
+
+    const req = store.insertRequest(
+      { chatId: groupId, triggerMessageId: aWithRef.id, requesterId: 'u1', intent: 'ask', instruction: 'hi', targetKind: 'none' },
+      clock.now(),
+    );
+    budget.reserve({ task: 'respond', model: 'smart-model', passive: false, estimate: { inputTokens: 1000, outputTokens: 100 }, now: clock.now() });
+
+    // Restart just 1 second later (well below any 10-minute TTL): EVERYTHING orphaned must recover immediately!
+    clock.advance(1_000);
+    const rec = engine.recover();
+    assert.equal(rec.staleReservationsSettled, 1);
+    assert.equal(rec.staleTranscriptsRequeued, 2);
+    assert.equal(rec.staleRequestsExpired, 1);
+    assert.equal(store.getMessage(aWithRef.id)?.transcriptStatus, 'pending');
+    assert.equal(store.getMessage(aNoRef.id)?.transcriptStatus, 'failed');
+    assert.equal(store.getRequest(req.id)?.status, 'expired');
+    assert.equal(store.getRequest(req.id)?.statusReason, 'interrupted_on_restart');
+    assert.equal(budget.snapshot(clock.now()).activeReservations, 0);
+    assert.equal(store.getChat(groupId)?.evaluatedAt, null, 'active group must require fresh verification after restart');
+  });
+
+  it('handles beginShutdown, pending batch flushes, and in-flight work cleanly without unhandled rejections', async () => {
+    const { engine, wa, llm, store, clock, groupId } = setup({ FORWARD_BATCH_WINDOW_MS: '50' });
+    const dm = '5511999991111@s.whatsapp.net';
+
+    // Queue a forwarded DM batch AND an in-flight transcription, then trigger shutdown.
+    wa.audios.set('shut_aud_1', { bytes: new Uint8Array([1, 2]), mimeType: 'audio/ogg' });
+    wa.audios.set('shut_aud_2', { bytes: new Uint8Array([3, 4]), mimeType: 'audio/ogg' });
+    await engine.onMessage(groupMsg(groupId, { messageId: 'sh_a1', kind: 'audio', audio: { seconds: 8, mimeType: 'audio/ogg', mediaRef: 'shut_aud_1' } }));
+    await engine.onMessage(groupMsg(groupId, { messageId: 'sh_a2', kind: 'audio', audio: { seconds: 8, mimeType: 'audio/ogg', mediaRef: 'shut_aud_2' } }));
+
+    let releaseFirstAudio!: () => void;
+    const firstAudioStarted = new Promise<void>((res) => {
+      llm.onTranscribe = async () => {
+        res();
+        await new Promise<void>((r) => {
+          releaseFirstAudio = r;
+        });
+        return { text: 'Áudio 1 concluído antes do encerramento', lang: 'pt', usage: { inputTokens: 200, audioInputTokens: 150, outputTokens: 20 } };
+      };
+    });
+
+    const drainPromise = engine.drainTranscriptions();
+    await firstAudioStarted;
+
+    // Buffer a forwarded DM message before shutdown starts.
+    const batched = await engine.onMessage({
+      chatId: dm,
+      chatType: 'direct',
+      messageId: 'sh_dm_1',
+      sender: { jid: dm, phone: '5511999991111' },
+      timestamp: clock.now(),
+      kind: 'text',
+      text: '这个明天确认',
+      mentions: [],
+      isForwarded: true,
+      fromMe: false,
+    });
+    assert.equal(batched.status, 'batched');
+
+    // Begin shutdown: new messages are rejected immediately; drain stops after current audio; buffered batch still flushes!
+    engine.beginShutdown();
+    const rejectedNew = await engine.onMessage(groupMsg(groupId, { messageId: 'sh_new', text: '@SinoBridge oi', mentions: ['999000111@lid'] }));
+    assert.equal(rejectedNew.status, 'ignored');
+    if (rejectedNew.status === 'ignored') assert.equal(rejectedNew.reason, 'shutting_down');
+
+    const flushPromise = engine.flushBatches();
+    releaseFirstAudio();
+    const [drainedCount, flushedOutcomes] = await Promise.all([drainPromise, flushPromise]);
+
+    assert.equal(drainedCount, 1, 'drainQueue must finish in-flight audio 1 and NOT claim audio 2 after beginShutdown');
+    assert.equal(store.getMessageByWaId(groupId, 'sh_a1')?.transcriptStatus, 'done');
+    assert.equal(store.getMessageByWaId(groupId, 'sh_a2')?.transcriptStatus, 'pending');
+    assert.equal(flushedOutcomes.length, 1);
+    assert.equal(flushedOutcomes[0]?.status, 'replied');
+    assert.ok(wa.sent.some((m) => m.chatId === dm));
+
+    // Also verify a failing batch flush triggered ahead of a non-forwarded DM never leaks unhandled rejections.
+    const sFail = setup({ FORWARD_BATCH_WINDOW_MS: '50' });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      let firstCall = true;
+      sFail.llm.onRespond = async (input) => {
+        if (firstCall) {
+          firstCall = false;
+          throw new Error('boom_during_batch_flush');
+        }
+        return { text: `ok:${input.instruction}`, usage: { inputTokens: 100, outputTokens: 20 } };
+      };
+      const bRes = await sFail.engine.onMessage({
+        chatId: dm,
+        chatType: 'direct',
+        messageId: 'uf_1',
+        sender: { jid: dm, phone: '5511999991111' },
+        timestamp: sFail.clock.now(),
+        kind: 'text',
+        text: '测试消息',
+        mentions: [],
+        isForwarded: true,
+        fromMe: false,
+      });
+      assert.equal(bRes.status, 'batched');
+      const indep = await sFail.engine.onMessage({
+        chatId: dm,
+        chatType: 'direct',
+        messageId: 'uf_2',
+        sender: { jid: dm, phone: '5511999991111' },
+        timestamp: sFail.clock.now(),
+        kind: 'text',
+        text: '/t Tudo bem?',
+        mentions: [],
+        isForwarded: false,
+        fromMe: false,
+      });
+      assert.equal(indep.status, 'replied');
+      await sFail.engine.flushBatches();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(unhandled.length, 0, 'failed batch flush must never emit unhandledRejection');
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 });

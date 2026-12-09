@@ -58,7 +58,6 @@ export interface Config {
     monthlyLimitUsd: number;
     passiveDailyShare: number;
     timeZone: string;
-    reservationTtlMs: number;
   };
   wa: {
     sessionDbPath: string;
@@ -185,7 +184,6 @@ export function loadConfig(env: Env = process.env, platform: NodeJS.Platform = p
     monthlyLimitUsd: num('BUDGET_MONTHLY_LIMIT_USD', 20),
     passiveDailyShare: num('BUDGET_PASSIVE_DAILY_SHARE', 0.5, { max: 1 }),
     timeZone: tz('BUDGET_TIMEZONE', 'America/Los_Angeles'),
-    reservationTtlMs: num('BUDGET_RESERVATION_TTL_MS', 10 * 60_000, { min: 1000, int: true }),
   };
   if (budget.monthlyAlertUsd > budget.monthlyLimitUsd) problems.push('BUDGET_MONTHLY_ALERT_USD must not exceed BUDGET_MONTHLY_LIMIT_USD');
 

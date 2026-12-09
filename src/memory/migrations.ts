@@ -133,4 +133,32 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       ALTER TABLE messages ADD COLUMN transcript_next_retry_at INTEGER;
     `,
   },
+  {
+    version: 4,
+    sql: `
+      -- One-time cleanup of historical simulated shadow-mode replies stored prior to shadow isolation.
+      -- Preserves all real messages, requests, and budget_ledger history while keeping FK integrity.
+      UPDATE requests
+      SET response_message_id = NULL
+      WHERE response_message_id IN (
+        SELECT id FROM messages WHERE is_bot = 1 AND wa_id LIKE 'shadow\\_%' ESCAPE '\\'
+      );
+
+      UPDATE requests
+      SET target_message_id = NULL
+      WHERE target_message_id IN (
+        SELECT id FROM messages WHERE is_bot = 1 AND wa_id LIKE 'shadow\\_%' ESCAPE '\\'
+      );
+
+      DELETE FROM message_fts
+      WHERE rowid IN (
+        SELECT id FROM messages WHERE is_bot = 1 AND wa_id LIKE 'shadow\\_%' ESCAPE '\\'
+      );
+
+      DELETE FROM messages
+      WHERE is_bot = 1
+        AND wa_id LIKE 'shadow\\_%' ESCAPE '\\'
+        AND id NOT IN (SELECT trigger_message_id FROM requests);
+    `,
+  },
 ];

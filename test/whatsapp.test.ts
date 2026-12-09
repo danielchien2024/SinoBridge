@@ -294,6 +294,7 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
       onMessage: (m) => engine.onMessage(m),
       onCall: (c) => engine.onCall(c),
       onParticipantsChanged: (id, p) => engine.onParticipantsChanged(id, p),
+      onDisconnect: () => engine.onDisconnect(),
       onReconnect: () => engine.onReconnect(),
       registerIdentities: (refs) => engine.auth.registerIdentities(refs),
       processPendingLeaves: () => engine.processPendingLeaves(),
@@ -469,6 +470,7 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
         onMessage: (m) => engine.onMessage(m),
         onCall: (c) => engine.onCall(c),
         onParticipantsChanged: (id, change) => engine.onParticipantsChanged(id, change),
+        onDisconnect: () => engine.onDisconnect(),
         onReconnect: () => engine.onReconnect(),
         registerIdentities: (refs) => engine.auth.registerIdentities(refs),
         processPendingLeaves: () => engine.processPendingLeaves(),
@@ -567,6 +569,164 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
     assert.equal(llm.respondCalls.length, respondBefore);
 
     await s2.wa.stop();
+    authHandle.close();
+    db.close();
+  });
+
+  it('invalidates authorization on disconnect and stops new inbound traffic during graceful shutdown while letting in-flight replies send', async () => {
+    const clock = new FakeClock('2026-12-09T17:00:00Z');
+    const db = openDatabase(':memory:');
+    const store = new Store(db);
+    const config = makeTestConfig({ WA_SHADOW_MODE: 'false', AUDIO_TRANSCRIPTION: 'eager' });
+    const sink = new FakeLogSink({ clock });
+    const budget = new BudgetLedger(store, config.budget, config.llm.pricing);
+    const llm = new FakeLlm();
+    const authHandle = createSqliteAuthState(':memory:');
+    const groupId = '1203630888@g.us';
+
+    const sockets: FakeBaileysSocket[] = [];
+    const wa = new BaileysAdapter({
+      config,
+      store,
+      log: sink.logger,
+      clock,
+      authHandle,
+      fetchVersion: async () => [2, 3000, 1],
+      socketFactory: () => {
+        const s = new FakeBaileysSocket();
+        s.groups.set(groupId, {
+          id: groupId,
+          subject: 'Grupo Shutdown',
+          owner: undefined,
+          participants: [
+            { id: '999000111@lid' },
+            { id: '5511999991111@s.whatsapp.net' },
+            { id: '8613800138000@s.whatsapp.net' },
+          ],
+        });
+        sockets.push(s);
+        return s;
+      },
+    });
+
+    const engine = new SinoBridgeEngine({ store, wa, llm, budget, config, clock, log: sink.logger });
+    wa.bindHooks({
+      onMessage: (m) => engine.onMessage(m),
+      onCall: (c) => engine.onCall(c),
+      onParticipantsChanged: (id, change) => engine.onParticipantsChanged(id, change),
+      onDisconnect: () => engine.onDisconnect(),
+      onReconnect: () => engine.onReconnect(),
+      registerIdentities: (refs) => engine.auth.registerIdentities(refs),
+      processPendingLeaves: () => engine.processPendingLeaves(),
+      drainTranscriptions: () => engine.drainTranscriptions(),
+    });
+
+    await wa.start();
+    const sock = sockets[0]!;
+    sock.emit('connection.update', { connection: 'open' });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(wa.isConnected(), true);
+
+    // 1. In-flight request aborted immediately if socket disconnects mid-LLM!
+    let releaseLlm!: () => void;
+    let llmStarted = new Promise<void>((res) => {
+      llm.onRespond = async () => {
+        res();
+        await new Promise<void>((r) => {
+          releaseLlm = r;
+        });
+        return { text: 'Não enviar após desconexão', usage: { inputTokens: 100, outputTokens: 20 } };
+      };
+    });
+
+    const tsSec = Math.floor(clock.now() / 1000) + 1;
+    sock.emit('messages.upsert', {
+      type: 'notify',
+      messages: [
+        {
+          key: { remoteJid: groupId, id: 'disc_1', fromMe: false, participant: '8613800138000@s.whatsapp.net' },
+          pushName: 'Wei',
+          messageTimestamp: tsSec,
+          message: { extendedTextMessage: { text: '@SinoBridge oi', contextInfo: { mentionedJid: ['999000111@lid'] } } },
+        } as WAMessage,
+      ],
+    });
+    await llmStarted;
+    assert.equal(store.getChat(groupId)?.status, 'active');
+
+    sock.emit('connection.update', {
+      connection: 'close',
+      lastDisconnect: { error: { output: { statusCode: DisconnectReason.connectionLost } } as never, date: new Date() },
+    });
+    assert.equal(wa.isConnected(), false);
+    assert.equal(store.getChat(groupId)?.evaluatedAt, null, 'disconnect must invalidate active groups');
+    releaseLlm();
+    await wa.waitForInFlight();
+    assert.equal(sock.sent.length, 0, 'must not send reply after disconnect');
+
+    // Reconnect re-validates group.
+    sock.emit('connection.update', { connection: 'open' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(wa.isConnected(), true);
+    assert.notEqual(store.getChat(groupId)?.evaluatedAt, null);
+
+    // 2. Graceful shutdown: stopReceiving blocks new messages/calls while letting in-flight reply send over open socket!
+    llmStarted = new Promise<void>((res) => {
+      llm.onRespond = async () => {
+        res();
+        await new Promise<void>((r) => {
+          releaseLlm = r;
+        });
+        return { text: 'Resposta concluída no dreno', usage: { inputTokens: 100, outputTokens: 20 } };
+      };
+    });
+
+    sock.emit('messages.upsert', {
+      type: 'notify',
+      messages: [
+        {
+          key: { remoteJid: groupId, id: 'shut_ok_1', fromMe: false, participant: '8613800138000@s.whatsapp.net' },
+          pushName: 'Wei',
+          messageTimestamp: tsSec + 5,
+          message: { extendedTextMessage: { text: '@SinoBridge antes do shutdown', contextInfo: { mentionedJid: ['999000111@lid'] } } },
+        } as WAMessage,
+      ],
+    });
+    await llmStarted;
+
+    // Begin graceful shutdown sequence (exact same order as main.ts).
+    wa.stopReceiving();
+    engine.beginShutdown();
+
+    // New message and call arriving AFTER stopReceiving must be ignored completely!
+    sock.emit('messages.upsert', {
+      type: 'notify',
+      messages: [
+        {
+          key: { remoteJid: groupId, id: 'shut_ignored_2', fromMe: false, participant: '8613800138000@s.whatsapp.net' },
+          pushName: 'Wei',
+          messageTimestamp: tsSec + 6,
+          message: { extendedTextMessage: { text: '@SinoBridge durante shutdown', contextInfo: { mentionedJid: ['999000111@lid'] } } },
+        } as WAMessage,
+      ],
+    });
+    sock.emit('call', [
+      { id: 'c_shut', chatId: groupId, from: '8613800138000@s.whatsapp.net', isGroup: true, isVideo: false, status: 'offer', offline: false, date: new Date() },
+    ]);
+
+    // Release in-flight Gemini call -> reply MUST succeed over still-open socket!
+    releaseLlm();
+    await wa.waitForInFlight();
+    await engine.flushBatches();
+    await wa.waitForInFlight();
+    await wa.stop();
+
+    assert.equal(sock.sent.length, 1);
+    assert.equal(sock.sent[0]?.text, 'Resposta concluída no dreno');
+    assert.equal(store.getMessageByWaId(groupId, 'shut_ignored_2'), null, 'messages arriving after stopReceiving must not be ingested');
+    assert.equal(sock.rejectedCalls.length, 0, 'calls arriving after stopReceiving must not be handled');
+    assert.equal(wa.getPhase(), 'stopped');
+
     authHandle.close();
     db.close();
   });

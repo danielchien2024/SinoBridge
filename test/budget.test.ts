@@ -21,7 +21,7 @@ describe('budget ledger', () => {
     const store = new Store(openDatabase(':memory:'));
     const ledger = new BudgetLedger(
       store,
-      { dailyLimitUsd: 2, monthlyAlertUsd: 15, monthlyLimitUsd: 20, passiveDailyShare: 0.5, timeZone: 'UTC', reservationTtlMs: 60_000 },
+      { dailyLimitUsd: 2, monthlyAlertUsd: 15, monthlyLimitUsd: 20, passiveDailyShare: 0.5, timeZone: 'UTC' },
       PRICING,
     );
     assert.throws(
@@ -35,7 +35,7 @@ describe('budget ledger', () => {
     const clock = new FakeClock('2026-12-09T12:00:00Z');
     const ledger = new BudgetLedger(
       store,
-      { dailyLimitUsd: 2, monthlyAlertUsd: 15, monthlyLimitUsd: 20, passiveDailyShare: 0.5, timeZone: 'UTC', reservationTtlMs: 60_000 },
+      { dailyLimitUsd: 2, monthlyAlertUsd: 15, monthlyLimitUsd: 20, passiveDailyShare: 0.5, timeZone: 'UTC' },
       PRICING,
     );
 
@@ -70,7 +70,7 @@ describe('budget ledger', () => {
     const store = new Store(openDatabase(':memory:'));
     const ledger = new BudgetLedger(
       store,
-      { dailyLimitUsd: 2, monthlyAlertUsd: 15, monthlyLimitUsd: 20, passiveDailyShare: 0.5, timeZone: 'UTC', reservationTtlMs: 60_000 },
+      { dailyLimitUsd: 2, monthlyAlertUsd: 15, monthlyLimitUsd: 20, passiveDailyShare: 0.5, timeZone: 'UTC' },
       PRICING,
     );
 
@@ -127,7 +127,7 @@ describe('budget ledger', () => {
     const clock = new FakeClock('2026-12-09T12:00:00Z');
     const ledger = new BudgetLedger(
       store,
-      { dailyLimitUsd: 2, monthlyAlertUsd: 15, monthlyLimitUsd: 20, passiveDailyShare: 0.5, timeZone: 'UTC', reservationTtlMs: 60_000 },
+      { dailyLimitUsd: 2, monthlyAlertUsd: 15, monthlyLimitUsd: 20, passiveDailyShare: 0.5, timeZone: 'UTC' },
       PRICING,
     );
 
@@ -135,7 +135,8 @@ describe('budget ledger', () => {
     assert.equal(r.ok, true);
     assert.equal(ledger.snapshot(clock.now()).activeReservations, 1);
 
-    clock.advance(61_000);
+    // Single-instance startup recovery settles orphaned reservations immediately (even 1s after crash).
+    clock.advance(1_000);
     assert.equal(ledger.reconcileStale(clock.now()), 1);
     const snap = ledger.snapshot(clock.now());
     assert.equal(snap.activeReservations, 0);

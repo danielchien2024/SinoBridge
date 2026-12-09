@@ -78,6 +78,7 @@ async function main(): Promise<void> {
     onMessage: (m) => engine.onMessage(m),
     onCall: (c) => engine.onCall(c),
     onParticipantsChanged: (id, change) => engine.onParticipantsChanged(id, change),
+    onDisconnect: () => engine.onDisconnect(),
     onReconnect: () => engine.onReconnect(),
     registerIdentities: (refs) => engine.auth.registerIdentities(refs),
     processPendingLeaves: () => engine.processPendingLeaves(),
@@ -98,22 +99,60 @@ async function main(): Promise<void> {
     sessionDbPath: config.wa.sessionDbPath,
   });
 
-  await wa.start();
-
+  const SHUTDOWN_TIMEOUT_MS = 10_000;
   let shuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
     log.info('shutdown.start', { signal });
-    await engine.flushBatches();
-    await wa.stop();
-    authHandle.close();
-    db.close();
-    process.exit(0);
+    wa.stopReceiving();
+    engine.beginShutdown();
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const drain = async (): Promise<'done'> => {
+        await wa.waitForInFlight();
+        await engine.flushBatches();
+        await wa.waitForInFlight();
+        return 'done';
+      };
+      const timeout = new Promise<'timeout'>((resolve) => {
+        timer = setTimeout(() => resolve('timeout'), SHUTDOWN_TIMEOUT_MS);
+        timer.unref?.();
+      });
+      const result = await Promise.race([
+        drain().catch((err) => {
+          log.error('shutdown.drain_failed', { error: err instanceof Error ? err.message : String(err) });
+          return 'done' as const;
+        }),
+        timeout,
+      ]);
+      if (result === 'timeout') {
+        log.warn('shutdown.timeout', { timeoutMs: SHUTDOWN_TIMEOUT_MS });
+      }
+    } finally {
+      if (timer) clearTimeout(timer);
+      await wa.stop().catch((err) => {
+        log.error('shutdown.wa_stop_failed', { error: err instanceof Error ? err.message : String(err) });
+      });
+      try {
+        authHandle.close();
+      } catch {
+        // Ignore if already closed.
+      }
+      try {
+        db.close();
+      } catch {
+        // Ignore if already closed.
+      }
+      process.exit(0);
+    }
   };
 
   process.on('SIGINT', () => void shutdown('SIGINT'));
   process.on('SIGTERM', () => void shutdown('SIGTERM'));
+
+  await wa.start();
 }
 
 main().catch((err) => {

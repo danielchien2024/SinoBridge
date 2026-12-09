@@ -9,8 +9,9 @@ import { LlmError, type Clock, type LlmPort, type Logger, type WhatsAppPort } fr
 
 export interface TranscribeAttemptResult {
   message: StoredMessage | null;
-  status: 'done' | 'deferred_budget' | 'failed' | 'unavailable';
+  status: 'done' | 'deferred_budget' | 'unauthorized' | 'failed' | 'unavailable';
   budgetReason?: BudgetDenyReason;
+  stopQueue?: boolean;
 }
 
 const RETRY_BACKOFF_MS = [30_000, 90_000, 180_000] as const;
@@ -69,7 +70,10 @@ export class Transcriber {
    */
   async ensureTranscribed(messageId: number): Promise<TranscribeAttemptResult> {
     const existing = this.inFlight.get(messageId);
-    if (existing) return existing;
+    if (existing) {
+      const res = await existing;
+      if (res.budgetReason !== 'passive_daily_limit') return res;
+    }
 
     const msg = this.store.getMessage(messageId);
     if (!msg) return { message: null, status: 'unavailable' };
@@ -93,20 +97,23 @@ export class Transcriber {
 
   /**
    * Drains pending passive audio transcriptions with bounded concurrency.
-   * Stops immediately when paused or when the passive/daily/monthly budget cap is reached.
+   * Advances a monotonic cursor so unprogressable items can never be re-selected in a loop,
+   * and stops immediately when paused, budget-capped, or misconfigured.
    */
   async drainQueue(): Promise<number> {
     if (this.isPaused() || this.config.audio.mode !== 'eager') return 0;
     let processed = 0;
     let stop = false;
+    let cursorId = 0;
 
     const worker = async (): Promise<void> => {
       while (!stop && !this.isPaused()) {
-        const claimed = this.store.claimNextTranscript(this.clock.now(), this.config.audio.maxAttempts);
+        const claimed = this.store.claimNextTranscript(this.clock.now(), this.config.audio.maxAttempts, cursorId);
         if (!claimed) return;
+        if (claimed.id > cursorId) cursorId = claimed.id;
         const result = await this.track(claimed, true);
         if (result.status === 'done') processed++;
-        if (result.status === 'deferred_budget') {
+        if (result.status === 'deferred_budget' || result.stopQueue) {
           stop = true;
           return;
         }
@@ -114,8 +121,15 @@ export class Transcriber {
     };
 
     const workers = Array.from({ length: this.config.audio.concurrency }, () => worker());
-    await Promise.all(workers);
+    await Promise.allSettled(workers);
     return processed;
+  }
+
+  /** Waits for any currently running transcriptions to settle (used on graceful shutdown). */
+  async waitForInFlight(): Promise<void> {
+    while (this.inFlight.size > 0) {
+      await Promise.allSettled([...this.inFlight.values()]);
+    }
   }
 
   private track(msg: StoredMessage, passive: boolean): Promise<TranscribeAttemptResult> {
@@ -130,7 +144,7 @@ export class Transcriber {
     const fallbackStatus = this.config.audio.mode === 'eager' ? 'pending' : 'none';
     if (!(await this.isChatActive(msg.chatId))) {
       this.store.releaseTranscript(msg.id, fallbackStatus);
-      return { message: this.store.getMessage(msg.id), status: 'unavailable' };
+      return { message: this.store.getMessage(msg.id), status: 'unauthorized' };
     }
 
     const now = this.clock.now();
@@ -164,7 +178,7 @@ export class Transcriber {
         messageId: msg.id,
         error: err instanceof Error ? err.message : String(err),
       });
-      return { message: this.store.getMessage(msg.id), status: 'failed' };
+      return { message: this.store.getMessage(msg.id), status: 'failed', stopQueue: true };
     }
 
     if (!reservation.ok) {
@@ -192,6 +206,13 @@ export class Transcriber {
       });
     }
 
+    // Abort before accounting download errors or calling Gemini if authorization/connection was lost.
+    if (!(await this.isChatActive(msg.chatId))) {
+      this.budget.release(reservation.id, this.clock.now());
+      this.store.releaseTranscript(msg.id, fallbackStatus);
+      return { message: this.store.getMessage(msg.id), status: 'unauthorized' };
+    }
+
     if (!payload) {
       // Never called the LLM -> release reservation in full.
       // A null return (unrecoverable missing metadata) is terminal; a thrown error retries with backoff.
@@ -200,13 +221,6 @@ export class Transcriber {
       const attempt = msg.transcriptAttempts + 1;
       const nextRetryAt = terminal ? null : this.clock.now() + retryDelayMs(attempt);
       this.store.failTranscript(msg.id, this.config.audio.maxAttempts, terminal, nextRetryAt);
-      return { message: this.store.getMessage(msg.id), status: 'unavailable' };
-    }
-
-    // Abort before calling Gemini if group authorization was revoked during download.
-    if (!(await this.isChatActive(msg.chatId))) {
-      this.budget.release(reservation.id, this.clock.now());
-      this.store.releaseTranscript(msg.id, fallbackStatus);
       return { message: this.store.getMessage(msg.id), status: 'unavailable' };
     }
 

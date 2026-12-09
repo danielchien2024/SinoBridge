@@ -488,7 +488,6 @@ async function main(): Promise<void> {
       monthlyLimitUsd: maxUsd,
       passiveDailyShare: 1,
       timeZone: cfg.budget.timeZone,
-      reservationTtlMs: cfg.budget.reservationTtlMs,
     },
     pricing,
   );
