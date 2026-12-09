@@ -158,6 +158,15 @@ describe('Phase 2 Gemini adapter & prompts (offline)', () => {
     assert.ok(prompt.includes('<TARGET_MESSAGE>'));
     assert.ok(prompt.includes('辛苦了'));
 
+    const batchPrompt = buildRespondUserPrompt({
+      ...cases[0]!.input,
+      targets: [cases[0]!.input.target!, { ...cases[0]!.input.target!, id: 99, text: '明天上午十点确认' }],
+      model: 'gemini-4-hydrogen',
+      maxOutputTokens: 512,
+    });
+    assert.ok(batchPrompt.includes('<TARGET_MESSAGES>'));
+    assert.ok(batchPrompt.includes('明天上午十点确认'));
+
     const table = resolvePricingTable({ 'custom-model': { inputPerMTok: 0.5, outputPerMTok: 1.0 } });
     assert.ok(table['gemini-4-hydrogen']);
     assert.ok(table['custom-model']);

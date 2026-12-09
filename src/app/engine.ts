@@ -1,7 +1,6 @@
 import type { BudgetDenyReason, BudgetLedger, BudgetSnapshot } from '../budget/ledger.ts';
 import { effectiveMaxOutputTokens } from '../budget/pricing.ts';
 import type { Config } from '../config.ts';
-import { checkRate } from '../domain/abuse.ts';
 import { phoneJid } from '../domain/identity.ts';
 import { classifyInteraction, resolveResponseLang } from '../domain/interaction.ts';
 import { detectLang, estimateTokens, truncate } from '../domain/text.ts';
@@ -9,7 +8,7 @@ import type { AdminCommand, InboundCall, InboundMessage, Intent, Lang, PersonRef
 import { retrieveContext } from '../memory/retrieval.ts';
 import type { Store } from '../memory/store.ts';
 import { audioUnavailableReply, budgetExceededReply, errorReply, monthlyAlertMessage, statusReply, truncatedNotice } from '../ops/replies.ts';
-import { AuthService } from './auth-service.ts';
+import { AuthService, type ParticipantChange } from './auth-service.ts';
 import { LlmError, type Clock, type LlmPort, type Logger, type WhatsAppPort } from './ports.ts';
 import { Transcriber } from './transcriber.ts';
 
@@ -17,6 +16,7 @@ export type MessageOutcome =
   | { status: 'ignored'; reason: string }
   | { status: 'duplicate'; messageId: number }
   | { status: 'stored_silent'; messageId: number }
+  | { status: 'batched'; messageId: number }
   | { status: 'admin_handled'; command: AdminCommand }
   | { status: 'denied'; requestId: number; reason: string }
   | { status: 'replied'; requestId: number; responseWaId: string; responseLang: Lang; sources: number[]; costMicros: number }
@@ -29,11 +29,22 @@ export interface RecoveryReport {
 }
 
 const PAUSED_KV_KEY = 'bot_paused';
+const MAX_BATCH_MESSAGES = 10;
+const MAX_BATCH_WAIT_MS = 12_000;
+
+interface PendingForwardBatch {
+  chatId: string;
+  senderId: string;
+  messageIds: number[];
+  lastMsg: InboundMessage;
+  firstAt: number;
+  timer: ReturnType<typeof setTimeout> | null;
+}
 
 /**
  * Core application engine (completely offline-testable via WhatsAppPort & LlmPort).
  * Coordinates authorization, ingestion, silent tracking, passive & on-demand audio
- * transcription, context retrieval, preventive budgeting, abuse limits, and replies.
+ * transcription, DM forward batching, context retrieval, preventive budgeting, and replies.
  */
 export class SinoBridgeEngine {
   readonly auth: AuthService;
@@ -45,6 +56,8 @@ export class SinoBridgeEngine {
   private readonly config: Config;
   private readonly clock: Clock;
   private readonly log: Logger;
+  private readonly pendingBatches = new Map<string, PendingForwardBatch>();
+  private readonly inFlightFlushes = new Set<Promise<MessageOutcome | null>>();
 
   constructor(deps: {
     store: Store;
@@ -107,8 +120,8 @@ export class SinoBridgeEngine {
     }
   }
 
-  async onParticipantsChanged(chatId: string, participants?: readonly PersonRef[] | null): Promise<void> {
-    await this.auth.onParticipantsChanged(chatId, participants);
+  async onParticipantsChanged(chatId: string, change?: ParticipantChange | readonly PersonRef[] | null): Promise<void> {
+    await this.auth.onParticipantsChanged(chatId, change);
   }
 
   async onReconnect(): Promise<void> {
@@ -121,6 +134,21 @@ export class SinoBridgeEngine {
 
   async drainTranscriptions(): Promise<number> {
     return this.transcriber.drainQueue();
+  }
+
+  /** Flushes all pending DM forward batches and waits for any in-flight flushes (used on shutdown/tests). */
+  async flushBatches(): Promise<MessageOutcome[]> {
+    const chatIds = [...this.pendingBatches.keys()];
+    const outcomes: MessageOutcome[] = [];
+    for (const chatId of chatIds) {
+      const res = await this.flushChatBatch(chatId);
+      if (res) outcomes.push(res);
+    }
+    if (this.inFlightFlushes.size > 0) {
+      const settled = await Promise.all([...this.inFlightFlushes]);
+      for (const r of settled) if (r && !outcomes.includes(r)) outcomes.push(r);
+    }
+    return outcomes;
   }
 
   /** Main entry point for every normalized inbound message. */
@@ -214,6 +242,33 @@ export class SinoBridgeEngine {
     }
 
     const instruction = truncate(interaction.instruction, this.config.limits.maxInstructionChars);
+
+    // Simple temporal batching for multi-message forwarded bursts in authorized DMs.
+    const batchWindowMs = this.config.limits.forwardBatchWindowMs;
+    if (msg.chatType === 'direct' && batchWindowMs > 0) {
+      const existingBatch = this.pendingBatches.get(msg.chatId);
+      if (msg.isForwarded) {
+        return this.enqueueForwardBatch(msg, senderId, inserted.id, now, batchWindowMs);
+      }
+      if (existingBatch) {
+        if (!msg.quoted) {
+          if (interaction.intent === 'explain' && interaction.target.kind === 'self' && instruction === '') {
+            return this.enqueueForwardBatch(msg, senderId, inserted.id, now, batchWindowMs);
+          }
+          const flushed = await this.flushChatBatch(msg.chatId, {
+            triggerId: inserted.id,
+            msg,
+            intent: interaction.intent,
+            instruction,
+          });
+          if (flushed) return flushed;
+        } else {
+          // Quoted message (e.g. reply to an earlier bot response): flush pending forwards first, then handle independently.
+          await this.flushChatBatch(msg.chatId);
+        }
+      }
+    }
+
     const req = this.store.insertRequest(
       {
         chatId: msg.chatId,
@@ -235,6 +290,99 @@ export class SinoBridgeEngine {
       intent: interaction.intent,
       instruction,
       targetRef: interaction.target,
+    });
+  }
+
+  private async enqueueForwardBatch(
+    msg: InboundMessage,
+    senderId: string,
+    messageId: number,
+    now: number,
+    windowMs: number,
+  ): Promise<MessageOutcome> {
+    let batch = this.pendingBatches.get(msg.chatId);
+    if (!batch) {
+      batch = { chatId: msg.chatId, senderId, messageIds: [], lastMsg: msg, firstAt: now, timer: null };
+      this.pendingBatches.set(msg.chatId, batch);
+    }
+    batch.messageIds.push(messageId);
+    batch.lastMsg = msg;
+
+    if (batch.messageIds.length >= MAX_BATCH_MESSAGES || now - batch.firstAt >= MAX_BATCH_WAIT_MS) {
+      const flushed = await this.flushChatBatch(msg.chatId);
+      return flushed ?? { status: 'batched', messageId };
+    }
+
+    if (batch.timer) clearTimeout(batch.timer);
+    batch.timer = setTimeout(() => {
+      void this.flushChatBatch(msg.chatId).catch((err) => {
+        this.log.error('batch.flush_failed', { chatId: msg.chatId, error: err instanceof Error ? err.message : String(err) });
+      });
+    }, windowMs);
+    batch.timer.unref?.();
+    return { status: 'batched', messageId };
+  }
+
+  private flushChatBatch(
+    chatId: string,
+    override?: { triggerId: number; msg: InboundMessage; intent: Intent; instruction: string },
+  ): Promise<MessageOutcome | null> {
+    const batch = this.pendingBatches.get(chatId);
+    if (!batch) return Promise.resolve(null);
+    this.pendingBatches.delete(chatId);
+    if (batch.timer) {
+      clearTimeout(batch.timer);
+      batch.timer = null;
+    }
+
+    const p = this.runForwardBatch(batch, override).finally(() => {
+      this.inFlightFlushes.delete(p);
+    });
+    this.inFlightFlushes.add(p);
+    return p;
+  }
+
+  private async runForwardBatch(
+    batch: PendingForwardBatch,
+    override?: { triggerId: number; msg: InboundMessage; intent: Intent; instruction: string },
+  ): Promise<MessageOutcome> {
+    if (this.isPaused()) return { status: 'ignored', reason: 'bot_paused' };
+    const now = this.clock.now();
+    const triggerId = override ? override.triggerId : batch.messageIds[batch.messageIds.length - 1]!;
+    const triggerMsg = override ? override.msg : batch.lastMsg;
+    const intent = override ? override.intent : 'explain';
+    const instruction = override ? override.instruction : '';
+    const targetKind = batch.messageIds.length > 1 ? 'batch' : 'self';
+
+    const req = this.store.insertRequest(
+      {
+        chatId: batch.chatId,
+        triggerMessageId: triggerId,
+        requesterId: batch.senderId,
+        intent,
+        instruction,
+        targetKind,
+      },
+      now,
+    );
+    if (!req.inserted) return { status: 'duplicate', messageId: triggerId };
+
+    this.log.debug('batch.flushed', {
+      chatId: batch.chatId,
+      requestId: req.id,
+      count: batch.messageIds.length,
+      hasInstruction: instruction !== '',
+    });
+
+    return this.executeRequest({
+      requestId: req.id,
+      triggerId,
+      msg: triggerMsg,
+      senderId: batch.senderId,
+      intent,
+      instruction,
+      targetRef: { kind: 'self' },
+      batchTargetIds: batch.messageIds,
     });
   }
 
@@ -275,17 +423,10 @@ export class SinoBridgeEngine {
     intent: Intent;
     instruction: string;
     targetRef: TargetRef;
+    batchTargetIds?: readonly number[];
   }): Promise<MessageOutcome> {
     const now = this.clock.now();
-    const { requestId, triggerId, msg, senderId, intent, instruction, targetRef } = input;
-
-    // 1. Deterministic abuse control (zero LLM calls).
-    const rate = checkRate({ now, ...this.store.rateState(senderId, msg.chatId, now, requestId) }, this.config.limits);
-    if (!rate.ok) {
-      this.store.finishRequest(requestId, { status: 'denied', reason: rate.reason }, now);
-      this.log.warn('request.rate_limited', { requestId, chatId: msg.chatId, reason: rate.reason });
-      return { status: 'denied', requestId, reason: rate.reason };
-    }
+    const { requestId, triggerId, msg, senderId, intent, instruction, targetRef, batchTargetIds } = input;
 
     const triggerMessage = this.store.getMessage(triggerId);
     if (!triggerMessage) {
@@ -293,13 +434,23 @@ export class SinoBridgeEngine {
       return { status: 'failed', requestId, reason: 'trigger_missing' };
     }
 
-    // 2. Resolve target message & prior continuation sources.
-    let target = this.resolveTarget(msg.chatId, triggerMessage, senderId, targetRef);
-    const targetImplicit = targetRef.kind === 'previous';
-    const targetUnavailable = (targetRef.kind === 'quoted' || targetRef.kind === 'previous') && target === null;
+    // 1. Resolve target message(s) & prior continuation sources.
+    const isBatch = Boolean(batchTargetIds && batchTargetIds.length > 0);
+    let targets: StoredMessage[] = isBatch
+      ? batchTargetIds!
+          .map((id) => this.store.getMessage(id))
+          .filter((m): m is StoredMessage => m !== null && m.chatId === msg.chatId)
+      : [];
+    if (!isBatch) {
+      const single = this.resolveTarget(msg.chatId, triggerMessage, senderId, targetRef);
+      if (single) targets = [single];
+    }
+
+    const targetImplicit = !isBatch && targetRef.kind === 'previous';
+    const targetUnavailable = !isBatch && (targetRef.kind === 'quoted' || targetRef.kind === 'previous') && targets.length === 0;
     const ambiguousTarget =
       targetImplicit &&
-      target !== null &&
+      targets.length === 1 &&
       this.store.recentOtherSenders(msg.chatId, triggerMessage.id, senderId, triggerMessage.timestamp - 120_000).length >= 2;
     let requestAdmitted = false;
     let priorSourceIds: number[] = [];
@@ -319,67 +470,68 @@ export class SinoBridgeEngine {
       }
     }
 
-    // 3. Ensure target audio is transcribed once (reusing existing transcript when present).
-    if (target && target.kind === 'audio' && target.transcriptStatus !== 'done') {
-      if (target.transcriptStatus === 'skipped') {
-        const explicitlyTargeted = targetRef.kind !== 'previous' || intent === 'transcribe' || instruction === '';
-        if (explicitlyTargeted) {
-          const lang = resolveResponseLang({
-            instruction,
-            chatType: msg.chatType,
-            dmLang: this.config.dmLang,
-            requesterProfile: this.store.getProfile(senderId),
-            targetLang: null,
-          });
-          const skipReason = this.config.audio.mode === 'off' ? 'disabled' : 'too_long';
-          const reply = audioUnavailableReply(lang, skipReason);
-          const sent = await this.sendAndStoreReply(msg.chatId, reply, msg.messageId);
-          this.store.finishRequest(
-            requestId,
-            { status: 'done', reason: `audio_${skipReason}`, targetMessageId: target.id, responseLang: lang, responseMessageId: sent.id, sources: [target.id] },
-            this.clock.now(),
-          );
-          return { status: 'replied', requestId, responseWaId: sent.waId, responseLang: lang, sources: [target.id], costMicros: 0 };
+    // 2. Ensure target audio(s) are transcribed once (reusing existing transcripts & SHA-256 cache).
+    let skippedAudioCount = 0;
+    let failedAudioCount = 0;
+    for (let i = 0; i < targets.length; i++) {
+      const item = targets[i]!;
+      if (item.kind !== 'audio' || item.transcriptStatus === 'done') continue;
+
+      if (item.transcriptStatus === 'skipped') {
+        skippedAudioCount++;
+        if (!isBatch && targets.length === 1) {
+          const explicitlyTargeted = targetRef.kind !== 'previous' || intent === 'transcribe' || instruction === '';
+          if (explicitlyTargeted) {
+            const lang = resolveResponseLang({
+              instruction,
+              chatType: msg.chatType,
+              dmLang: this.config.dmLang,
+              requesterProfile: this.store.getProfile(senderId),
+              targetLang: null,
+            });
+            const skipReason = this.config.audio.mode === 'off' ? 'disabled' : 'too_long';
+            const reply = audioUnavailableReply(lang, skipReason);
+            const sent = await this.sendAndStoreReply(msg.chatId, reply, msg.messageId);
+            this.store.finishRequest(
+              requestId,
+              { status: 'done', reason: `audio_${skipReason}`, targetMessageId: item.id, responseLang: lang, responseMessageId: sent.id, sources: [item.id] },
+              this.clock.now(),
+            );
+            return { status: 'replied', requestId, responseWaId: sent.waId, responseLang: lang, sources: [item.id], costMicros: 0 };
+          }
+          // Implicitly resolved previous message was a skipped audio, while user wrote an explicit instruction:
+          // proceed to answer the instruction without hijacking it.
+          targets = [];
+          break;
         }
-        // Implicitly resolved previous message was a skipped audio, while user wrote an explicit instruction:
-        // proceed to answer the instruction without hijacking it.
-        target = null;
-      } else {
-        const tr = await this.transcriber.ensureTranscribed(target.id);
-        target = tr.message ?? target;
-        if (tr.status === 'done') requestAdmitted = true;
-        if (tr.status === 'deferred_budget' && tr.budgetReason) {
-          const lang = resolveResponseLang({
-            instruction,
-            chatType: msg.chatType,
-            dmLang: this.config.dmLang,
-            requesterProfile: this.store.getProfile(senderId),
-            targetLang: null,
-          });
-          await this.maybeSendBudgetNotice(msg.chatId, lang, tr.budgetReason, msg.messageId);
-          this.store.finishRequest(requestId, { status: 'denied', reason: tr.budgetReason, targetMessageId: target.id, responseLang: lang }, this.clock.now());
-          return { status: 'denied', requestId, reason: tr.budgetReason };
-        }
-        if (tr.status !== 'done' && intent === 'transcribe') {
-          const lang = resolveResponseLang({
-            instruction,
-            chatType: msg.chatType,
-            dmLang: this.config.dmLang,
-            requesterProfile: this.store.getProfile(senderId),
-            targetLang: null,
-          });
-          const sent = await this.sendAndStoreReply(msg.chatId, audioUnavailableReply(lang, 'unavailable'), msg.messageId);
-          this.store.finishRequest(
-            requestId,
-            { status: 'failed', reason: 'audio_transcribe_failed', targetMessageId: target.id, responseLang: lang, responseMessageId: sent.id },
-            this.clock.now(),
-          );
-          return { status: 'failed', requestId, reason: 'audio_transcribe_failed' };
-        }
+        continue;
+      }
+
+      const tr = await this.transcriber.ensureTranscribed(item.id);
+      const updated = tr.message ?? item;
+      targets[i] = updated;
+      if (tr.status === 'done') requestAdmitted = true;
+      if (tr.status === 'deferred_budget' && tr.budgetReason) {
+        const lang = resolveResponseLang({
+          instruction,
+          chatType: msg.chatType,
+          dmLang: this.config.dmLang,
+          requesterProfile: this.store.getProfile(senderId),
+          targetLang: null,
+        });
+        await this.maybeSendBudgetNotice(msg.chatId, lang, tr.budgetReason, msg.messageId);
+        this.store.finishRequest(requestId, { status: 'denied', reason: tr.budgetReason, targetMessageId: updated.id, responseLang: lang }, this.clock.now());
+        return { status: 'denied', requestId, reason: tr.budgetReason };
+      }
+      if (tr.status !== 'done') {
+        failedAudioCount++;
       }
     }
 
-    const targetLang = target ? (target.transcriptLang ?? target.lang) : detectLang(triggerMessage.quotedText);
+    const primaryTarget = targets[0] ?? null;
+    const extraTargets = targets.slice(1);
+    const detectedTargetLang = targets.map((t) => t.transcriptLang ?? t.lang).find((l) => l === 'pt' || l === 'zh') ?? null;
+    const targetLang = primaryTarget ? (detectedTargetLang ?? primaryTarget.lang) : detectLang(triggerMessage.quotedText);
     const responseLang = resolveResponseLang({
       instruction,
       chatType: msg.chatType,
@@ -388,32 +540,62 @@ export class SinoBridgeEngine {
       targetLang,
     });
 
-    // 4. Direct zero-token reuse when the user asked purely for a verbatim transcript.
-    if (intent === 'transcribe' && target?.kind === 'audio' && target.transcript && instruction === '') {
-      const sent = await this.sendAndStoreReply(msg.chatId, target.transcript, msg.messageId);
+    // If a batch consisted exclusively of skipped audios (and no explicit text instruction), inform user at 0 cost.
+    if (isBatch && targets.length > 0 && skippedAudioCount === targets.length && instruction === '') {
+      const skipReason = this.config.audio.mode === 'off' ? 'disabled' : 'too_long';
+      const sent = await this.sendAndStoreReply(msg.chatId, audioUnavailableReply(responseLang, skipReason), msg.messageId);
+      const ids = targets.map((t) => t.id);
+      this.store.finishRequest(
+        requestId,
+        { status: 'done', reason: `audio_${skipReason}`, targetMessageId: primaryTarget?.id ?? null, responseLang, responseMessageId: sent.id, sources: ids },
+        this.clock.now(),
+      );
+      return { status: 'replied', requestId, responseWaId: sent.waId, responseLang, sources: ids, costMicros: 0 };
+    }
+
+    // If all audio targets failed (on /transcrever or pure-audio forward batch with no text), avoid a pointless LLM reply.
+    const allAudiosFailed =
+      targets.length > 0 &&
+      failedAudioCount > 0 &&
+      (intent === 'transcribe' || (instruction === '' && targets.every((t) => t.kind === 'audio' && !t.transcript)));
+    if (allAudiosFailed) {
+      const sent = await this.sendAndStoreReply(msg.chatId, audioUnavailableReply(responseLang, 'unavailable'), msg.messageId);
+      this.store.finishRequest(
+        requestId,
+        { status: 'failed', reason: 'audio_transcribe_failed', targetMessageId: primaryTarget?.id ?? null, responseLang, responseMessageId: sent.id },
+        this.clock.now(),
+      );
+      return { status: 'failed', requestId, reason: 'audio_transcribe_failed' };
+    }
+
+    // 3. Direct zero-token reuse when the user asked purely for verbatim transcript(s).
+    if (intent === 'transcribe' && instruction === '' && targets.length > 0 && targets.every((t) => t.kind === 'audio' && Boolean(t.transcript))) {
+      const combined = targets.map((t) => t.transcript!).join('\n\n');
+      const ids = targets.map((t) => t.id);
+      const sent = await this.sendAndStoreReply(msg.chatId, combined, msg.messageId);
       this.store.finishRequest(
         requestId,
         {
           status: 'done',
           reason: 'transcript_reused',
-          targetMessageId: target.id,
+          targetMessageId: primaryTarget?.id ?? null,
           responseLang,
           responseMessageId: sent.id,
-          sources: [target.id],
+          sources: ids,
           costMicros: 0,
         },
         this.clock.now(),
       );
-      return { status: 'replied', requestId, responseWaId: sent.waId, responseLang, sources: [target.id], costMicros: 0 };
+      return { status: 'replied', requestId, responseWaId: sent.waId, responseLang, sources: ids, costMicros: 0 };
     }
 
-    // 5. Optional cross-language query expansion (only when chat history exceeds the recent window).
+    // 4. Optional cross-language query expansion (only when chat history exceeds the recent window).
     let expandedTerms: string[] = [];
     let totalCostMicros = 0;
-    const exceedsRecentWindow = this.store.countMessages(msg.chatId) > this.config.retrieval.recentMessages + 1;
+    const exceedsRecentWindow = this.store.countMessages(msg.chatId) > this.config.retrieval.recentMessages + targets.length;
     const needsExpansion =
       exceedsRecentWindow && (intent === 'ask' || intent === 'explain' || intent === 'continue') && this.config.llm.models.expand !== '';
-    const expandSeed = [instruction, target?.text ?? target?.transcript ?? ''].filter(Boolean).join(' ').trim();
+    const expandSeed = [instruction, ...targets.map((t) => t.text ?? t.transcript ?? '')].filter(Boolean).join(' ').trim();
     if (needsExpansion && expandSeed) {
       const exp = await this.tryExpandQuery(expandSeed, responseLang, requestId, requestAdmitted);
       expandedTerms = exp.terms;
@@ -421,18 +603,19 @@ export class SinoBridgeEngine {
       if (exp.admitted) requestAdmitted = true;
     }
 
-    // 6. Selective context retrieval (isolated to chatId, capped by token budget, traceable).
+    // 5. Selective context retrieval (isolated to chatId, capped by token budget, traceable).
     const ctx = retrieveContext(this.store, this.config.retrieval, {
       chatId: msg.chatId,
       triggerMessage,
       intent,
       instruction,
-      target,
+      target: primaryTarget,
+      extraTargets,
       priorSourceIds,
       expandedTerms,
     });
 
-    // 7. Call LLM with coherent preventive budget reservation, bounded retries, and truncation handling.
+    // 6. Call LLM with coherent preventive budget reservation, bounded retries, and truncation handling.
     // Once a direct request has started (admitted), continuation steps & retries complete without mid-flight cutoff.
     const model = this.config.llm.models.respond;
     const estimatedInput =
@@ -454,7 +637,7 @@ export class SinoBridgeEngine {
         });
       } catch (err) {
         const reason = err instanceof Error ? err.message : 'pricing_error';
-        this.store.finishRequest(requestId, { status: 'failed', reason, targetMessageId: target?.id ?? null, responseLang }, this.clock.now());
+        this.store.finishRequest(requestId, { status: 'failed', reason, targetMessageId: primaryTarget?.id ?? null, responseLang }, this.clock.now());
         return { status: 'failed', requestId, reason };
       }
 
@@ -462,7 +645,7 @@ export class SinoBridgeEngine {
         await this.maybeSendBudgetNotice(msg.chatId, responseLang, reservation.reason, msg.messageId);
         this.store.finishRequest(
           requestId,
-          { status: 'denied', reason: reservation.reason, targetMessageId: target?.id ?? null, responseLang, costMicros: totalCostMicros },
+          { status: 'denied', reason: reservation.reason, targetMessageId: primaryTarget?.id ?? null, responseLang, costMicros: totalCostMicros },
           this.clock.now(),
         );
         return { status: 'denied', requestId, reason: reservation.reason };
@@ -478,8 +661,9 @@ export class SinoBridgeEngine {
           instruction,
           responseLang,
           requesterName: msg.senderName ?? null,
-          target,
-          quotedFallbackText: target === null ? triggerMessage.quotedText : null,
+          target: primaryTarget,
+          ...(targets.length > 1 ? { targets } : {}),
+          quotedFallbackText: primaryTarget === null ? triggerMessage.quotedText : null,
           targetUnavailable,
           targetImplicit,
           ambiguousTarget,
@@ -508,7 +692,7 @@ export class SinoBridgeEngine {
           {
             status: 'done',
             reason: out.truncated ? 'truncated' : null,
-            targetMessageId: target?.id ?? null,
+            targetMessageId: primaryTarget?.id ?? null,
             responseLang,
             responseMessageId: sent.id,
             sources: ctx.sourceIds,
@@ -522,6 +706,7 @@ export class SinoBridgeEngine {
           chatId: msg.chatId,
           intent,
           responseLang,
+          targetCount: targets.length,
           sourceCount: ctx.sourceIds.length,
           truncated: out.truncated === true,
           costMicros: totalCostMicros,
@@ -556,7 +741,7 @@ export class SinoBridgeEngine {
             {
               status: 'failed',
               reason: err instanceof Error ? err.message : 'llm_error',
-              targetMessageId: target?.id ?? null,
+              targetMessageId: primaryTarget?.id ?? null,
               responseLang,
               sources: ctx.sourceIds,
               model,

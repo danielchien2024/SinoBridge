@@ -253,21 +253,38 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal(await engine.onCall({ callId: 'c3', from: { jid: '5511777770000@s.whatsapp.net' }, chatId: '1203630100@g.us', isGroup: true, isVideo: true }), false);
   });
 
-  it('enforces abuse limits, retries within budget, monthly alerts, admin pause/resume and crash recovery', async () => {
+  it('allows rapid legitimate requests without rate drops, enforces budget limits, monthly alerts, admin commands and crash recovery', async () => {
     const { engine, wa, llm, store, budget, clock, groupId } = setup({
-      USER_COOLDOWN_MS: '5000',
       BUDGET_DAILY_LIMIT_USD: '2',
       BUDGET_MONTHLY_ALERT_USD: '0.01',
-      BUDGET_MONTHLY_LIMIT_USD: '0.02',
+      BUDGET_MONTHLY_LIMIT_USD: '0.025',
       GEMINI_MAX_ATTEMPTS: '2',
     });
 
-    // First attempt throws retryable non-billed 429 -> releases budget and retries -> succeeds!
+    // Rapid consecutive requests from the same user succeed with zero cooldown drops.
+    const rapid1 = await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'rapid_1',
+        sender: { jid: '5511999992222@s.whatsapp.net' },
+        text: '@SinoBridge primeira pergunta',
+      }),
+    );
+    const rapid2 = await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'rapid_2',
+        sender: { jid: '5511999992222@s.whatsapp.net' },
+        text: '@SinoBridge segunda pergunta imediata',
+      }),
+    );
+    assert.equal(rapid1.status, 'replied');
+    assert.equal(rapid2.status, 'replied');
+
+    // First attempt throws retryable non-billed 429 -> releases budget and retries -> succeeds and crosses alert & monthly cap!
     let attempts = 0;
     llm.onRespond = async () => {
       attempts++;
       if (attempts === 1) throw new LlmError('rate_limited', { retryable: true, possiblyBilled: false });
-      return { text: 'Explicação pronta', usage: { inputTokens: 2_000, outputTokens: 2_400 } }; // cost = $0.003 + $0.018 = $0.021 (> $0.01 alert & >= $0.02 cap!)
+      return { text: 'Explicação pronta', usage: { inputTokens: 2_000, outputTokens: 3_000 } }; // cost = $0.003 + $0.0225 = $0.0255 (> $0.01 alert & >= $0.025 cap!)
     };
 
     const r1 = await engine.onMessage(
@@ -282,19 +299,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     // Monthly alert sent once to admin DM (5511999991111).
     assert.ok(wa.sent.some((m) => m.chatId === '5511999991111@s.whatsapp.net' && m.text.includes('Alerta de orçamento')));
 
-    // Immediate second message from same user hits cooldown (0 LLM calls).
-    const rCool = await engine.onMessage(
-      groupMsg(groupId, {
-        messageId: 'cool_1',
-        sender: { jid: '5511999992222@s.whatsapp.net' },
-        text: '@SinoBridge outra coisa',
-      }),
-    );
-    assert.equal(rCool.status, 'denied');
-    if (rCool.status === 'denied') assert.equal(rCool.reason, 'user_cooldown');
-
-    // Advance past cooldown -> monthly cap ($0.02) has been reached ($0.021 >= $0.02) -> new task denied by monthly_limit!
-    clock.advance(6000);
+    // Monthly cap ($0.025) has been reached -> new task denied by monthly_limit!
     const rCap = await engine.onMessage(
       groupMsg(groupId, {
         messageId: 'cap_1',
@@ -569,5 +574,127 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal(r2.status, 'replied');
     assert.ok(wa.sent.at(-1)?.text.includes('limite de tamanho'));
     if (r2.status === 'replied') assert.equal(store.getRequest(r2.requestId)?.statusReason, 'truncated');
+  });
+
+  it('batches simultaneous DM forwarded texts and audios into one cohesive call, supports follow-up instructions, and preserves chat isolation & group silence', async () => {
+    const { engine, wa, llm, store, clock, groupId } = setup({ FORWARD_BATCH_WINDOW_MS: '40' });
+    const dm1 = '5511999991111@s.whatsapp.net';
+    const dm2 = '5511999992222@s.whatsapp.net';
+
+    wa.audios.set('dm_aud_1', { bytes: new Uint8Array([11, 12]), mimeType: 'audio/ogg' });
+    wa.audios.set('dm_aud_2', { bytes: new Uint8Array([13, 14]), mimeType: 'audio/ogg' });
+    let trSeq = 0;
+    llm.onTranscribe = async () => {
+      trSeq++;
+      return {
+        text: trSeq === 1 ? '运费涨了200美元' : '周五前要确认提单',
+        lang: 'zh',
+        usage: { inputTokens: 300, audioInputTokens: 250, outputTokens: 30 },
+      };
+    };
+
+    const dmMsg = (chatId: string, phone: string, id: string, overrides: Partial<InboundMessage>): InboundMessage => ({
+      chatId,
+      chatType: 'direct',
+      messageId: id,
+      sender: { jid: chatId, phone },
+      senderName: 'Daniel',
+      timestamp: clock.now(),
+      kind: 'text',
+      mentions: [],
+      isForwarded: true,
+      fromMe: false,
+      ...overrides,
+    });
+
+    // 1. User forwards 2 texts + 2 audios simultaneously in dm1; another user forwards 1 text in dm2; group gets non-trigger text.
+    assert.equal((await engine.onMessage(dmMsg(dm1, '5511999991111', 'b1', { text: '这个柜子海关抽检了' }))).status, 'batched');
+    assert.equal((await engine.onMessage(dmMsg(dm1, '5511999991111', 'b2', { kind: 'audio', audio: { seconds: 9, mimeType: 'audio/ogg', mediaRef: 'dm_aud_1' } }))).status, 'batched');
+    assert.equal((await engine.onMessage(dmMsg(dm1, '5511999991111', 'b3', { text: '需要补充发票和装箱单' }))).status, 'batched');
+    assert.equal((await engine.onMessage(dmMsg(dm1, '5511999991111', 'b4', { kind: 'audio', audio: { seconds: 7, mimeType: 'audio/ogg', mediaRef: 'dm_aud_2' } }))).status, 'batched');
+    assert.equal((await engine.onMessage(dmMsg(dm2, '5511999992222', 'other_dm', { text: '单独的私聊消息' }))).status, 'batched');
+    assert.equal((await engine.onMessage(groupMsg(groupId, { messageId: 'g_silent', text: '群里普通消息', isForwarded: true }))).status, 'stored_silent');
+
+    // Admin command runs immediately even while a forward batch is open.
+    assert.equal((await engine.onMessage(dmMsg(dm1, '5511999991111', 'adm_now', { isForwarded: false, text: '/status' }))).status, 'admin_handled');
+    assert.equal(llm.respondCalls.length, 0);
+
+    // Wait for debounce window to flush dm1 and dm2 independently.
+    await new Promise((r) => setTimeout(r, 90));
+    await engine.flushBatches();
+
+    assert.equal(llm.transcribeCalls.length, 2, 'each audio in batch must be transcribed exactly once');
+    assert.equal(llm.respondCalls.length, 2, '1 batched call for dm1 + 1 isolated call for dm2');
+
+    const dm1Call = llm.respondCalls.find((c) => c.chatId === dm1)!;
+    const dm2Call = llm.respondCalls.find((c) => c.chatId === dm2)!;
+    assert.equal(dm1Call.targets?.length, 4);
+    assert.equal(dm1Call.responseLang, 'pt');
+    assert.equal(dm1Call.context.every((m) => m.chatId === dm1), true);
+    assert.equal(dm2Call.targets, undefined);
+    assert.equal(dm2Call.target?.waId, 'other_dm');
+    assert.equal(dm2Call.context.every((m) => m.chatId === dm2), true);
+    // Forwarded Chinese bursts must never bump zh on sender's language profile.
+    assert.equal(store.getProfile(dm1)?.zh ?? 0, 0);
+    // Group remained 100% silent.
+    assert.equal(wa.sent.some((s) => s.chatId === groupId), false);
+
+    // 2. Forwarding 2 messages followed immediately by an explicit instruction attaches the instruction and flushes immediately.
+    assert.equal((await engine.onMessage(dmMsg(dm1, '5511999991111', 'f1', { text: '合同价格改为12万人民币' }))).status, 'batched');
+    assert.equal((await engine.onMessage(dmMsg(dm1, '5511999991111', 'f2', { text: '付款条件30%定金' }))).status, 'batched');
+    const immediateFlush = await engine.onMessage(
+      dmMsg(dm1, '5511999991111', 'f_inst', { isForwarded: false, text: 'traduz literalmente em português' }),
+    );
+    assert.equal(immediateFlush.status, 'replied');
+    const lastCall = llm.respondCalls.at(-1)!;
+    assert.equal(lastCall.intent, 'translate');
+    assert.equal(lastCall.instruction, 'traduz literalmente em português');
+    assert.equal(lastCall.targets?.length, 2);
+  });
+
+  it('recovers pending audio transcriptions after transient Gemini HTTP 503 with backoff and terminates permanent cache misses', async () => {
+    const { engine, wa, llm, store, clock, sink, groupId } = setup({ AUDIO_MAX_ATTEMPTS: '3' });
+    wa.audios.set('ref_503_1', { bytes: new Uint8Array([20, 21]), mimeType: 'audio/ogg' });
+    wa.audios.set('ref_503_2', { bytes: new Uint8Array([22, 23]), mimeType: 'audio/ogg' });
+
+    await engine.onMessage(groupMsg(groupId, { messageId: 'a20', kind: 'audio', audio: { seconds: 10, mimeType: 'audio/ogg', mediaRef: 'ref_503_1' } }));
+    await engine.onMessage(groupMsg(groupId, { messageId: 'a21', kind: 'audio', audio: { seconds: 12, mimeType: 'audio/ogg', mediaRef: 'ref_503_2' } }));
+
+    // Simulate transient Gemini HTTP 503 outage on both audios.
+    let outage = true;
+    llm.onTranscribe = async () => {
+      if (outage) throw new LlmError('Gemini server error (503): Service Unavailable', { retryable: true, possiblyBilled: true });
+      return { text: 'Áudio recuperado após 503', lang: 'pt', usage: { inputTokens: 300, audioInputTokens: 250, outputTokens: 25 } };
+    };
+
+    assert.equal(await engine.drainTranscriptions(), 0);
+    // Exactly 1 attempt each (no tight busy-loop exhausting all 3 attempts during the same 503!).
+    assert.equal(llm.transcribeCalls.length, 2);
+    assert.equal(store.getMessageByWaId(groupId, 'a20')?.transcriptStatus, 'pending');
+    assert.equal(store.getMessageByWaId(groupId, 'a21')?.transcriptStatus, 'pending');
+    assert.equal(store.getMessageByWaId(groupId, 'a20')?.transcriptAttempts, 1);
+    assert.equal(store.getMessageByWaId(groupId, 'a21')?.transcriptAttempts, 1);
+    assert.deepEqual(wa.releasedMedia, [], 'media cache must NOT be released while retry is pending');
+
+    // Draining again before 30s backoff expires does nothing (0 extra calls).
+    clock.advance(10_000);
+    assert.equal(await engine.drainTranscriptions(), 0);
+    assert.equal(llm.transcribeCalls.length, 2);
+
+    // Advance past 30s backoff and end outage -> both audios recover automatically!
+    clock.advance(25_000);
+    outage = false;
+    assert.equal(await engine.drainTranscriptions(), 2);
+    assert.equal(store.getMessageByWaId(groupId, 'a20')?.transcriptStatus, 'done');
+    assert.equal(store.getMessageByWaId(groupId, 'a21')?.transcriptStatus, 'done');
+    assert.equal(store.getMessageByWaId(groupId, 'a20')?.transcript, 'Áudio recuperado após 503');
+    assert.deepEqual(wa.releasedMedia.sort(), ['ref_503_1', 'ref_503_2']);
+    assert.ok(sink.entries().some((e) => e['event'] === 'transcribe.done' && e['recovered'] === true));
+
+    // Permanent cache miss (e.g. pending audio after restart with missing mediaCache) terminates cleanly instead of staying pending forever.
+    await engine.onMessage(groupMsg(groupId, { messageId: 'a_lost', kind: 'audio', audio: { seconds: 8, mimeType: 'audio/ogg', mediaRef: 'missing_after_restart' } }));
+    assert.equal(await engine.drainTranscriptions(), 0);
+    assert.equal(store.getMessageByWaId(groupId, 'a_lost')?.transcriptStatus, 'failed');
+    assert.equal(store.getMessageByWaId(groupId, 'a_lost')?.mediaRef, null);
   });
 });

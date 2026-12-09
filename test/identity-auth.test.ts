@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { AuthService } from '../src/app/auth-service.ts';
-import { evaluateGroupAccess } from '../src/domain/authorization.ts';
-import { normalizeJid, normalizePhone, phoneFromJid, refIds } from '../src/domain/identity.ts';
+import { evaluateGroupAccess, isAuthorizer } from '../src/domain/authorization.ts';
+import { brazilianMobileAlternate, normalizeJid, normalizePhone, phoneFromJid, refIds } from '../src/domain/identity.ts';
 import { openDatabase } from '../src/memory/database.ts';
 import { Store } from '../src/memory/store.ts';
 import { FakeClock, FakeLogSink, FakeWhatsApp, makeTestConfig } from './fakes.ts';
@@ -138,5 +138,66 @@ describe('identity & presence-based authorization', () => {
     const groupId = '1203630005@g.us';
     wa.groups.set(groupId, [{ jid: '999000111@lid' }]);
     assert.equal(await auth.evaluateGroup(groupId), 'pending_leave');
+  });
+
+  it('matches Brazilian 12/13-digit mobile numbers safely without creating unsafe landline or foreign equivalences', () => {
+    // Pre-2016 mobile range [6-9] after leading 9: safe 1-to-1 ANATEL equivalence.
+    assert.equal(brazilianMobileAlternate('5541999991111'), '554199991111');
+    assert.equal(brazilianMobileAlternate('554199991111'), '5541999991111');
+    assert.equal(brazilianMobileAlternate('5511961234567'), '551161234567');
+    assert.equal(brazilianMobileAlternate('551161234567'), '5511961234567');
+
+    // Landlines [2-5], post-2016 9[0-5] mobiles, invalid DDDs, and non-BR numbers: NEVER equivalenced.
+    assert.equal(brazilianMobileAlternate('551133334444'), null);
+    assert.equal(brazilianMobileAlternate('5511933334444'), null);
+    assert.equal(brazilianMobileAlternate('5511951234567'), null);
+    assert.equal(brazilianMobileAlternate('5500999991111'), null);
+    assert.equal(brazilianMobileAlternate('5510999991111'), null);
+    assert.equal(brazilianMobileAlternate('8613800138000'), null);
+    assert.equal(brazilianMobileAlternate('14155551234'), null);
+
+    // Authorization matches 13-digit config against 12-digit WhatsApp JID (and vice versa), never colliding with landlines.
+    const auths13 = new Set(['5541988881111', '5511933334444']);
+    assert.equal(isAuthorizer({ jid: '554188881111@s.whatsapp.net', phone: '554188881111' }, auths13), true);
+    assert.equal(isAuthorizer({ jid: '551133334444@s.whatsapp.net', phone: '551133334444' }, auths13), false);
+
+    const auths12 = new Set(['554188881111']);
+    assert.equal(isAuthorizer({ jid: '5541988881111@s.whatsapp.net', phone: '5541988881111' }, auths12), true);
+  });
+
+  it('revokes authorization immediately even when groupMetadata briefly echoes the departed authorizer, and re-verifies active TTL', async () => {
+    const db = openDatabase(':memory:');
+    const store = new Store(db);
+    const clock = new FakeClock();
+    const wa = new FakeWhatsApp();
+    const log = new FakeLogSink({ clock }).logger;
+    const config = makeTestConfig({ LEAVE_CONFIRM_DELAY_MS: '600000' });
+    const auth = new AuthService({ store, wa, config, clock, log });
+
+    const groupId = '1203630006@g.us';
+    const authorizerRef = { jid: 'auth_lid@lid', lid: 'auth_lid@lid', phone: '5511999991111' };
+    const friendRef = { jid: '8613800138000@s.whatsapp.net', phone: '8613800138000' };
+    wa.groups.set(groupId, [{ jid: '999000111@lid' }, authorizerRef, friendRef]);
+    assert.equal(await auth.checkGroupForMessage(groupId, 'Grupo Teste'), 'active');
+
+    // Authorizer leaves, BUT WhatsApp groupMetadata is still stale and echoes the authorizer!
+    const statusAfterLeave = await auth.onParticipantsChanged(groupId, {
+      action: 'remove',
+      participants: [{ jid: 'auth_lid@lid', lid: 'auth_lid@lid' }],
+    });
+    assert.equal(statusAfterLeave, 'pending_leave', 'revocation must be immediate even with stale groupMetadata');
+    assert.equal(store.getChat(groupId)?.status, 'pending_leave');
+
+    // Re-adding the authorizer immediately clears the removal filter and reactivates the group.
+    const statusAfterRejoin = await auth.onParticipantsChanged(groupId, {
+      action: 'add',
+      participants: [authorizerRef],
+    });
+    assert.equal(statusAfterRejoin, 'active');
+
+    // Even if WhatsApp silently drops a remove event, active TTL (2 min) forces fresh recheck on next message.
+    wa.groups.set(groupId, [{ jid: '999000111@lid' }, friendRef]);
+    clock.advance(2 * 60_000 + 1000);
+    assert.equal(await auth.checkGroupForMessage(groupId), 'pending_leave');
   });
 });

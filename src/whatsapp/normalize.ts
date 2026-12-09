@@ -46,10 +46,14 @@ export function buildPersonRef(primaryJid: string, altJid?: string | null): Pers
 }
 
 /** Normalizes Baileys v7 GroupParticipant entries (preserving both phoneNumber and LID). */
-export function normalizeGroupParticipants(participants: readonly GroupParticipant[]): PersonRef[] {
+export function normalizeGroupParticipants(participants: readonly (GroupParticipant | string)[]): PersonRef[] {
   const out: PersonRef[] = [];
   for (const p of participants) {
-    if (!p.id) continue;
+    if (typeof p === 'string') {
+      if (p) out.push(buildPersonRef(p));
+      continue;
+    }
+    if (!p?.id) continue;
     const jid = normalizeJid(p.id);
     const lid = p.lid ? normalizeJid(p.lid) : isLidJid(jid) ? jid : null;
     const phone =

@@ -1,5 +1,6 @@
 import path from 'node:path';
 import os from 'node:os';
+import { hasAuthorizedPhone } from './domain/authorization.ts';
 import { normalizeJid, normalizePhone } from './domain/identity.ts';
 import type { Lang } from './domain/types.ts';
 import type { PriceTable } from './budget/pricing.ts';
@@ -24,11 +25,10 @@ export interface Config {
   leaveConfirmDelayMs: number;
   rejectCalls: boolean;
   limits: {
-    userCooldownMs: number;
-    userMaxPerHour: number;
-    chatMaxPerHour: number;
     maxInstructionChars: number;
     requestMaxAgeMs: number;
+    /** Debounce window (ms) for grouping consecutive forwarded DM messages into one request (0 disables). */
+    forwardBatchWindowMs: number;
   };
   audio: {
     mode: 'eager' | 'lazy' | 'off';
@@ -167,7 +167,10 @@ export function loadConfig(env: Env = process.env, platform: NodeJS.Platform = p
   const authorizers = people('AUTHORIZED_NUMBERS');
   const adminsRaw = people('ADMIN_NUMBERS');
   const admins = adminsRaw.size > 0 ? adminsRaw : new Set(authorizers);
-  for (const a of admins) if (!authorizers.has(a)) problems.push(`ADMIN_NUMBERS: ${a} must also be listed in AUTHORIZED_NUMBERS`);
+  for (const a of admins) {
+    const allowed = a.includes('@') ? authorizers.has(a) : hasAuthorizedPhone(a, authorizers);
+    if (!allowed) problems.push(`ADMIN_NUMBERS: ${a} must also be listed in AUTHORIZED_NUMBERS`);
+  }
 
   let pricing: PriceTable = {};
   const pricingRaw = env['GEMINI_PRICING_JSON']?.trim();
@@ -225,11 +228,9 @@ export function loadConfig(env: Env = process.env, platform: NodeJS.Platform = p
     leaveConfirmDelayMs: num('LEAVE_CONFIRM_DELAY_MS', 10 * 60_000, { int: true }),
     rejectCalls: bool('REJECT_CALLS', true),
     limits: {
-      userCooldownMs: num('USER_COOLDOWN_MS', 5000, { int: true }),
-      userMaxPerHour: num('USER_MAX_REQUESTS_PER_HOUR', 30, { min: 1, int: true }),
-      chatMaxPerHour: num('CHAT_MAX_REQUESTS_PER_HOUR', 120, { min: 1, int: true }),
       maxInstructionChars: num('MAX_INSTRUCTION_CHARS', 2000, { min: 10, int: true }),
       requestMaxAgeMs: num('REQUEST_MAX_AGE_MS', 10 * 60_000, { min: 1000, int: true }),
+      forwardBatchWindowMs: num('FORWARD_BATCH_WINDOW_MS', 2500, { min: 0, max: 30_000, int: true }),
     },
     audio: {
       mode: oneOf('AUDIO_TRANSCRIPTION', ['eager', 'lazy', 'off'] as const, 'eager'),

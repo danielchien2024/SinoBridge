@@ -127,4 +127,10 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
         WHERE audio_sha256 IS NOT NULL AND transcript_status = 'done';
     `,
   },
+  {
+    version: 3,
+    sql: `
+      ALTER TABLE messages ADD COLUMN transcript_next_retry_at INTEGER;
+    `,
+  },
 ];

@@ -55,6 +55,8 @@ export class FakeWhatsApp implements WhatsAppPort {
   readonly groups = new Map<string, PersonRef[] | null>();
   readonly metadataErrorChats = new Set<string>();
   readonly audios = new Map<string, { bytes: Uint8Array; mimeType: string }>();
+  readonly downloadErrorRefs = new Set<string>();
+  readonly releasedMedia: string[] = [];
   readonly leftGroups: string[] = [];
   readonly sent: Array<{ chatId: string; text: string; replyToWaId?: string; waId: string }> = [];
   readonly rejectedCalls: Array<{ callId: string; fromJid: string }> = [];
@@ -77,7 +79,13 @@ export class FakeWhatsApp implements WhatsAppPort {
 
   async downloadAudio(mediaRef: string): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
     this.downloadCalls++;
+    if (this.downloadErrorRefs.has(mediaRef)) throw new Error('download_network_error');
     return this.audios.get(mediaRef) ?? null;
+  }
+
+  releaseMedia(mediaRef: string): void {
+    this.releasedMedia.push(mediaRef);
+    this.audios.delete(mediaRef);
   }
 
   async sendMessage(chatId: string, text: string, opts?: { replyToWaId?: string }): Promise<{ waId: string }> {
@@ -147,7 +155,7 @@ export function makeTestConfig(envOverrides: Record<string, string | undefined> 
       BUDGET_DAILY_LIMIT_USD: '2',
       BUDGET_MONTHLY_ALERT_USD: '15',
       BUDGET_MONTHLY_LIMIT_USD: '20',
-      USER_COOLDOWN_MS: '0',
+      FORWARD_BATCH_WINDOW_MS: '0',
       ...envOverrides,
     },
     'linux',

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { DisconnectReason, type BaileysEventMap, type GroupMetadata, type WAMessage } from 'baileys';
 import { SinoBridgeEngine } from '../src/app/engine.ts';
+import { LlmError } from '../src/app/ports.ts';
 import { BudgetLedger } from '../src/budget/ledger.ts';
 import { openDatabase } from '../src/memory/database.ts';
 import { Store } from '../src/memory/store.ts';
@@ -25,6 +26,20 @@ import { FakeClock, FakeLlm, FakeLogSink, makeTestConfig } from './fakes.ts';
 /** Tiny fake Baileys socket emitting BaileysEventMap events synchronously in tests. */
 class FakeBaileysSocket implements BaileysSocketLike {
   user = { id: '5511900000000:1@s.whatsapp.net', lid: '999000111:1@lid', name: 'SinoBridge' };
+  readonly lidPnMap = new Map<string, string>();
+  signalRepository = {
+    lidMapping: {
+      getPNForLID: async (lid: string) => this.lidPnMap.get(lid) ?? null,
+      getPNsForLIDs: async (lids: string[]) => {
+        const out: Array<{ lid: string; pn: string }> = [];
+        for (const lid of lids) {
+          const pn = this.lidPnMap.get(lid);
+          if (pn) out.push({ lid, pn });
+        }
+        return out.length > 0 ? out : null;
+      },
+    },
+  };
   private readonly listeners = new Map<string, Array<(arg: never) => void>>();
   readonly sent: Array<{ jid: string; text: string; quoted?: WAMessage }> = [];
   readonly left: string[] = [];
@@ -386,6 +401,146 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(wa.getPhase(), 'logged_out');
     assert.equal(sockets.length, 1);
+
+    await wa.stop();
+    authHandle.close();
+    db.close();
+  });
+
+  it('handles remove+promote race with stale groupMetadata, resolves BR 12/13-digit LID authorizers, and keeps mediaCache across Gemini 503 retries', async () => {
+    const clock = new FakeClock('2026-12-09T16:00:00Z');
+    const db = openDatabase(':memory:');
+    const store = new Store(db);
+    // Configured with 13-digit BR mobile, while WhatsApp reports 12-digit legacy JID via LID mapping!
+    const config = makeTestConfig({
+      AUTHORIZED_NUMBERS: '5541988881111',
+      ADMIN_NUMBERS: '5541988881111',
+      WA_SHADOW_MODE: 'true',
+      AUDIO_TRANSCRIPTION: 'eager',
+    });
+    const sink = new FakeLogSink({ clock });
+    const budget = new BudgetLedger(store, config.budget, config.llm.pricing);
+    const llm = new FakeLlm();
+    const authHandle = createSqliteAuthState(':memory:');
+    const sockets: FakeBaileysSocket[] = [];
+    let downloadCount = 0;
+
+    const wa = new BaileysAdapter({
+      config,
+      store,
+      log: sink.logger,
+      clock,
+      authHandle,
+      fetchVersion: async () => [2, 3000, 1],
+      socketFactory: () => {
+        const s = new FakeBaileysSocket();
+        sockets.push(s);
+        return s;
+      },
+      mediaDownloader: async () => {
+        downloadCount++;
+        return Buffer.from([5, 6, 7, 8]);
+      },
+    });
+
+    const engine = new SinoBridgeEngine({ store, wa, llm, budget, config, clock, log: sink.logger });
+    wa.bindHooks({
+      onMessage: (m) => engine.onMessage(m),
+      onCall: (c) => engine.onCall(c),
+      onParticipantsChanged: (id, change) => engine.onParticipantsChanged(id, change),
+      onReconnect: () => engine.onReconnect(),
+      registerIdentities: (refs) => engine.auth.registerIdentities(refs),
+      processPendingLeaves: () => engine.processPendingLeaves(),
+      drainTranscriptions: () => engine.drainTranscriptions(),
+    });
+
+    await wa.start();
+    const sock = sockets[0]!;
+    const groupId = '1203630777@g.us';
+
+    // Baileys local lidMapping knows the Brazilian authorizer's 12-digit PN (without 9th digit).
+    sock.lidPnMap.set('br_owner@lid', '554188881111:0@s.whatsapp.net');
+    sock.groups.set(groupId, {
+      id: groupId,
+      subject: 'Comex Paraná',
+      owner: undefined,
+      participants: [
+        { id: '999000111@lid' },
+        { id: 'br_owner@lid' }, // LID-only in metadata -> resolved via signalRepository.lidMapping + BR 9th-digit match!
+        { id: '8613800138000@s.whatsapp.net' },
+      ],
+    });
+    sock.emit('connection.update', { connection: 'open' });
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Audio arrives during temporary Gemini 503 outage -> BaileysAdapter MUST keep mediaCache for retry!
+    let fail503 = true;
+    llm.onTranscribe = async () => {
+      if (fail503) {
+        throw new LlmError('Gemini server error (503): Service Unavailable', { retryable: true, possiblyBilled: true });
+      }
+      return { text: 'Áudio recuperado no BaileysAdapter', lang: 'pt', usage: { inputTokens: 300, audioInputTokens: 250, outputTokens: 20 } };
+    };
+
+    const tsSec = Math.floor(clock.now() / 1000) + 1;
+    sock.emit('messages.upsert', {
+      type: 'notify',
+      messages: [
+        {
+          key: { remoteJid: groupId, id: 'aud_503', fromMe: false, participant: '8613800138000@s.whatsapp.net' },
+          pushName: 'Wei',
+          messageTimestamp: tsSec,
+          message: { audioMessage: { seconds: 10, mimetype: 'audio/ogg; codecs=opus', ptt: true } },
+        } as WAMessage,
+      ],
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.equal(store.getChat(groupId)?.status, 'active', 'BR 12-digit LID authorizer must activate group');
+    assert.equal(downloadCount, 1);
+    assert.equal(store.getMessageByWaId(groupId, 'aud_503')?.transcriptStatus, 'pending');
+
+    // Advance past 30s retry backoff, clear 503 -> drain recovers audio from preserved mediaCache!
+    clock.advance(35_000);
+    fail503 = false;
+    assert.equal(await engine.drainTranscriptions(), 1);
+    assert.equal(downloadCount, 2);
+    assert.equal(store.getMessageByWaId(groupId, 'aud_503')?.transcript, 'Áudio recuperado no BaileysAdapter');
+
+    // Now last authorizer leaves: WhatsApp emits `remove` AND `promote` back-to-back while groupMetadata is STILL stale!
+    sock.emit('group-participants.update', {
+      id: groupId,
+      author: 'br_owner@lid',
+      participants: [{ id: 'br_owner@lid' }],
+      action: 'remove',
+    });
+    sock.emit('group-participants.update', {
+      id: groupId,
+      author: 'br_owner@lid',
+      participants: [{ id: '8613800138000@s.whatsapp.net' }],
+      action: 'promote',
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(store.getChat(groupId)?.status, 'pending_leave', 'remove+promote with stale metadata must revoke immediately');
+
+    // Any subsequent message in the group (even a direct @mention) MUST be ignored immediately and NOT stored!
+    const respondBefore = llm.respondCalls.length;
+    sock.emit('messages.upsert', {
+      type: 'notify',
+      messages: [
+        {
+          key: { remoteJid: groupId, id: 'after_leave_1', fromMe: false, participant: '8613800138000@s.whatsapp.net' },
+          pushName: 'Wei',
+          messageTimestamp: Math.floor(clock.now() / 1000) + 1,
+          message: { extendedTextMessage: { text: '@SinoBridge 你还在吗？', contextInfo: { mentionedJid: ['999000111@lid'] } } },
+        } as WAMessage,
+      ],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(store.getMessageByWaId(groupId, 'after_leave_1'), null, 'messages after revocation must NOT be stored');
+    assert.equal(llm.respondCalls.length, respondBefore, 'messages after revocation must NOT invoke LLM');
 
     await wa.stop();
     authHandle.close();

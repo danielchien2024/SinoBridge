@@ -16,10 +16,11 @@ import makeWASocket, {
 } from 'baileys';
 import pino from 'pino';
 import qrcode from 'qrcode-terminal';
+import type { ParticipantChange } from '../app/auth-service.ts';
 import type { Clock, Logger, WhatsAppPort } from '../app/ports.ts';
 import { systemClock } from '../app/ports.ts';
 import type { Config } from '../config.ts';
-import { isGroupJid, normalizeJid } from '../domain/identity.ts';
+import { isGroupJid, normalizeJid, phoneFromJid } from '../domain/identity.ts';
 import type { BotIdentity } from '../domain/interaction.ts';
 import type { InboundCall, InboundMessage, PersonRef } from '../domain/types.ts';
 import type { Store } from '../memory/store.ts';
@@ -40,7 +41,7 @@ export type ConnectionPhase = 'idle' | 'connecting' | 'qr' | 'open' | 'reconnect
 export interface BaileysEngineHooks {
   onMessage(msg: InboundMessage): Promise<unknown>;
   onCall(call: InboundCall): Promise<unknown>;
-  onParticipantsChanged(chatId: string, participants?: readonly PersonRef[] | null): Promise<unknown>;
+  onParticipantsChanged(chatId: string, change?: ParticipantChange | readonly PersonRef[] | null): Promise<unknown>;
   onReconnect(): Promise<unknown>;
   registerIdentities(refs: readonly PersonRef[]): void;
   processPendingLeaves(): Promise<unknown>;
@@ -50,6 +51,12 @@ export interface BaileysEngineHooks {
 /** Minimal socket contract needed by the adapter (enables 100% offline unit tests). */
 export interface BaileysSocketLike {
   user?: { id?: string; lid?: string; name?: string };
+  signalRepository?: {
+    lidMapping?: {
+      getPNForLID(lid: string): Promise<string | null>;
+      getPNsForLIDs(lids: string[]): Promise<Array<{ lid: string; pn: string }> | null>;
+    };
+  };
   ev: {
     on<K extends keyof BaileysEventMap>(event: K, listener: (arg: BaileysEventMap[K]) => void): void;
     removeAllListeners(): void;
@@ -188,7 +195,8 @@ export class BaileysAdapter implements WhatsAppPort {
     try {
       const meta = await this.sock.groupMetadata(chatId);
       if (meta.subject) this.groupNames.set(normalizeJid(chatId), meta.subject);
-      return normalizeGroupParticipants(meta.participants ?? []);
+      const refs = normalizeGroupParticipants(meta.participants ?? []);
+      return this.enrichFromLidMapping(refs);
     } catch (err) {
       this.log.warn('wa.group_metadata_failed', { chatId, error: err instanceof Error ? err.message : String(err) });
       return null;
@@ -202,20 +210,18 @@ export class BaileysAdapter implements WhatsAppPort {
   }
 
   async downloadAudio(mediaRef: string): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
-    if (!this.sock) return null;
+    if (!this.sock) throw new Error('WhatsApp socket is not connected');
     const raw = this.mediaCache.get(mediaRef);
     if (!raw) return null;
-    try {
-      const buf = await this.mediaDownloader(raw, this.sock);
-      this.mediaCache.delete(mediaRef);
-      const inner = normalizeMessageContent(raw.message);
-      const rawMime = inner?.audioMessage?.mimetype ?? 'audio/ogg';
-      const mimeType = rawMime.split(';')[0]?.trim() || 'audio/ogg';
-      return { bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength), mimeType };
-    } catch (err) {
-      this.log.warn('wa.download_audio_failed', { mediaRef, error: err instanceof Error ? err.message : String(err) });
-      return null;
-    }
+    const buf = await this.mediaDownloader(raw, this.sock);
+    const inner = normalizeMessageContent(raw.message);
+    const rawMime = inner?.audioMessage?.mimetype ?? 'audio/ogg';
+    const mimeType = rawMime.split(';')[0]?.trim() || 'audio/ogg';
+    return { bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength), mimeType };
+  }
+
+  releaseMedia(mediaRef: string): void {
+    this.mediaCache.delete(mediaRef);
   }
 
   async sendMessage(chatId: string, text: string, opts?: { replyToWaId?: string }): Promise<{ waId: string }> {
@@ -341,6 +347,7 @@ export class BaileysAdapter implements WhatsAppPort {
 
   private attachEvents(sock: BaileysSocketLike): void {
     sock.ev.on('creds.update', () => {
+      this.updateBotIdentity(sock);
       void this.auth?.saveCreds().catch((err) => {
         this.log.error('wa.save_creds_failed', { error: err instanceof Error ? err.message : String(err) });
       });
@@ -397,10 +404,13 @@ export class BaileysAdapter implements WhatsAppPort {
       const changedRefs = normalizeGroupParticipants(ev.participants ?? []);
       if (changedRefs.length > 0) this.hooks?.registerIdentities(changedRefs);
       this.log.info('wa.group_participants_changed', { chatId, action: ev.action, count: changedRefs.length });
-      // Trigger fresh full groupMetadata re-evaluation so presence authorization is always exact.
-      void this.hooks?.onParticipantsChanged(chatId).catch((err) => {
-        this.log.error('wa.participants_eval_failed', { chatId, error: err instanceof Error ? err.message : String(err) });
-      });
+      // Admin role changes (promote/demote) do not change membership and must not trigger redundant metadata races.
+      if (ev.action === 'promote' || ev.action === 'demote') return;
+      void this.hooks
+        ?.onParticipantsChanged(chatId, { action: ev.action, participants: changedRefs })
+        .catch((err) => {
+          this.log.error('wa.participants_eval_failed', { chatId, error: err instanceof Error ? err.message : String(err) });
+        });
     });
 
     sock.ev.on('call', (events) => {
@@ -516,6 +526,15 @@ export class BaileysAdapter implements WhatsAppPort {
         });
         if (!msg) continue;
 
+        // Enrich LID-only DM senders from Baileys' local LID mapping store before authorization checks.
+        if (msg.chatType === 'direct' && !msg.sender.phone && msg.sender.lid) {
+          const [enriched] = await this.enrichFromLidMapping([msg.sender]);
+          if (enriched?.phone) {
+            msg.sender = enriched;
+            this.hooks?.registerIdentities([enriched]);
+          }
+        }
+
         // Also treat messages sent before the socket opened as offline catch-up (store only, never reply).
         const normalized: InboundMessage =
           !msg.offline && this.connectionOpenedAt > 0 && msg.timestamp < this.connectionOpenedAt - 5000
@@ -571,6 +590,31 @@ export class BaileysAdapter implements WhatsAppPort {
       .finally(() => {
         this.draining = false;
       });
+  }
+
+  private async enrichFromLidMapping(refs: PersonRef[]): Promise<PersonRef[]> {
+    const lidMapping = this.sock?.signalRepository?.lidMapping;
+    if (!lidMapping) return refs;
+    const missing = refs.filter((r) => !r.phone && r.lid).map((r) => r.lid!);
+    if (missing.length === 0) return refs;
+    try {
+      const pairs = await lidMapping.getPNsForLIDs(missing);
+      if (!pairs || pairs.length === 0) return refs;
+      const byLid = new Map<string, string>();
+      for (const p of pairs) {
+        const lid = normalizeJid(p.lid);
+        const phone = phoneFromJid(p.pn);
+        if (phone) byLid.set(lid, phone);
+      }
+      if (byLid.size === 0) return refs;
+      return refs.map((r) => {
+        if (r.phone || !r.lid) return r;
+        const phone = byLid.get(r.lid);
+        return phone ? { ...r, phone } : r;
+      });
+    } catch {
+      return refs;
+    }
   }
 
   private pruneRecentWaIds(now: number): void {

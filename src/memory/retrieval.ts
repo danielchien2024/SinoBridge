@@ -15,6 +15,8 @@ export interface RetrievalInput {
   intent: Intent;
   instruction: string;
   target: StoredMessage | null;
+  /** Additional target messages when a forwarded burst is interpreted jointly. */
+  extraTargets?: readonly StoredMessage[];
   /** Prior source message ids when continuing a previous bot reply. */
   priorSourceIds?: readonly number[];
   /** Extra bilingual search terms (e.g., from query expansion) for cross-language recall. */
@@ -75,8 +77,11 @@ export function retrieveContext(store: Store, cfg: RetrievalConfig, input: Retri
     return true;
   };
 
-  // 1. Target message always enters first (even if large, caller still needs it).
+  // 1. Target message(s) always enter first (even if large, caller still needs them).
   if (target) tryAdd(target, true);
+  if (input.extraTargets) {
+    for (const extra of input.extraTargets) tryAdd(extra, true);
+  }
 
   // 2. Immediate neighbors around the target (for implicit references / pronoun resolution).
   const neighborRadius = intent === 'translate' || intent === 'transcribe' ? 2 : 3;
@@ -98,7 +103,13 @@ export function retrieveContext(store: Store, cfg: RetrievalConfig, input: Retri
   let ftsQuery: string | null = null;
   const wantsSearch = intent === 'ask' || intent === 'explain' || intent === 'continue';
   if (wantsSearch && cfg.maxRetrieved > 0) {
-    const querySeed = [instruction, target ? messageBody(target) : ''].filter(Boolean).join(' ');
+    const querySeed = [
+      instruction,
+      target ? messageBody(target) : '',
+      ...(input.extraTargets ?? []).map(messageBody),
+    ]
+      .filter(Boolean)
+      .join(' ');
     const terms = [...extractTerms(querySeed), ...(input.expandedTerms ?? [])];
     ftsQuery = buildFtsQuery(terms);
     if (ftsQuery) {

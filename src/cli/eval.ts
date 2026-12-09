@@ -121,7 +121,7 @@ async function runE2EValidation(opts: {
     AUTHORIZED_NUMBERS: '5511999991111',
     ADMIN_NUMBERS: '5511999991111',
     HISTORY_WINDOW_MESSAGES: '4',
-    USER_COOLDOWN_MS: '0',
+    FORWARD_BATCH_WINDOW_MS: '0',
     AUDIO_TRANSCRIPTION: 'eager',
     GEMINI_MODEL_FAST: opts.expandModel,
     GEMINI_MODEL_SMART: opts.respondModel,

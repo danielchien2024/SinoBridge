@@ -77,7 +77,7 @@ async function main(): Promise<void> {
   wa.bindHooks({
     onMessage: (m) => engine.onMessage(m),
     onCall: (c) => engine.onCall(c),
-    onParticipantsChanged: (id, p) => engine.onParticipantsChanged(id, p),
+    onParticipantsChanged: (id, change) => engine.onParticipantsChanged(id, change),
     onReconnect: () => engine.onReconnect(),
     registerIdentities: (refs) => engine.auth.registerIdentities(refs),
     processPendingLeaves: () => engine.processPendingLeaves(),
@@ -105,6 +105,7 @@ async function main(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     log.info('shutdown.start', { signal });
+    await engine.flushBatches();
     await wa.stop();
     authHandle.close();
     db.close();

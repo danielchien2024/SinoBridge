@@ -23,6 +23,8 @@ export interface WhatsAppPort {
   leaveGroup(chatId: string): Promise<void>;
   /** Downloads an audio payload into memory (never requires persistent media files on disk). */
   downloadAudio(mediaRef: string): Promise<{ bytes: Uint8Array; mimeType: string } | null>;
+  /** Releases a cached audio reference after transcription completes or fails terminally. */
+  releaseMedia?(mediaRef: string): void;
   sendMessage(chatId: string, text: string, opts?: { replyToWaId?: string }): Promise<{ waId: string }>;
   /** Attempts to reject an incoming call; returns false if unsupported or impossible. */
   rejectCall(callId: string, fromJid: string): Promise<boolean>;
@@ -64,6 +66,8 @@ export interface RespondInput {
   responseLang: Lang;
   requesterName: string | null;
   target: StoredMessage | null;
+  /** Multiple target messages when a forwarded burst is batched into a single interpretation. */
+  targets?: readonly StoredMessage[];
   /** Fallback text from WhatsApp's quoted payload when the quoted message is not in local memory. */
   quotedFallbackText: string | null;
   /** True when the requested target message/audio could not be recovered locally. */

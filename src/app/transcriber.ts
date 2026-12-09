@@ -13,6 +13,12 @@ export interface TranscribeAttemptResult {
   budgetReason?: BudgetDenyReason;
 }
 
+const RETRY_BACKOFF_MS = [30_000, 90_000, 180_000] as const;
+
+function retryDelayMs(attemptNumber: number): number {
+  return RETRY_BACKOFF_MS[Math.min(Math.max(0, attemptNumber - 1), RETRY_BACKOFF_MS.length - 1)]!;
+}
+
 /**
  * Single-pass audio transcriber (both passive queue and on-demand).
  * - Deduplicates concurrent transcription of the same message via `inFlight`.
@@ -164,20 +170,26 @@ export class Transcriber {
     // Download audio payload into memory only after budget is reserved.
     const mediaRef = msg.mediaRef;
     let payload: { bytes: Uint8Array; mimeType: string } | null = null;
+    let downloadFailed = false;
     try {
       payload = mediaRef ? await this.wa.downloadAudio(mediaRef) : null;
     } catch (err) {
+      downloadFailed = true;
       this.log.warn('transcribe.download_error', {
         messageId: msg.id,
         error: err instanceof Error ? err.message : String(err),
       });
-      payload = null;
     }
 
     if (!payload) {
       // Never called the LLM -> release reservation in full.
+      // A null return (cache miss / process restart) is terminal; a thrown error retries with backoff.
       this.budget.release(reservation.id, this.clock.now());
-      this.store.failTranscript(msg.id, this.config.audio.maxAttempts, false);
+      const terminal = !downloadFailed;
+      const attempt = msg.transcriptAttempts + 1;
+      const nextRetryAt = terminal ? null : this.clock.now() + retryDelayMs(attempt);
+      const nextStatus = this.store.failTranscript(msg.id, this.config.audio.maxAttempts, terminal, nextRetryAt);
+      if (mediaRef && nextStatus === 'failed') this.wa.releaseMedia?.(mediaRef);
       return { message: this.store.getMessage(msg.id), status: 'unavailable' };
     }
 
@@ -187,6 +199,7 @@ export class Transcriber {
     if (cached) {
       this.budget.release(reservation.id, this.clock.now());
       this.store.completeTranscript(msg.id, cached.transcript, cached.lang, cached.model, audioSha256);
+      if (mediaRef) this.wa.releaseMedia?.(mediaRef);
       if (!msg.isForwarded && cached.lang !== 'und') {
         this.store.bumpLang(msg.senderId, msg.senderName, cached.lang, this.clock.now());
       }
@@ -204,6 +217,7 @@ export class Transcriber {
       const settled = this.budget.settle(reservation.id, model, out.usage, this.clock.now());
       const lang = out.lang === 'und' ? detectLang(out.text) : out.lang;
       this.store.completeTranscript(msg.id, out.text, lang, model, audioSha256);
+      if (mediaRef) this.wa.releaseMedia?.(mediaRef);
       if (!msg.isForwarded && lang !== 'und') {
         this.store.bumpLang(msg.senderId, msg.senderName, lang, this.clock.now());
       }
@@ -211,6 +225,8 @@ export class Transcriber {
         messageId: msg.id,
         chatId: msg.chatId,
         lang,
+        attempt: msg.transcriptAttempts + 1,
+        recovered: msg.transcriptAttempts > 0,
         costMicros: settled.actualMicros,
         transcript: out.text,
       });
@@ -228,10 +244,15 @@ export class Transcriber {
         this.budget.release(reservation.id, this.clock.now());
       }
 
-      const nextStatus = this.store.failTranscript(msg.id, this.config.audio.maxAttempts, terminal);
+      const attempt = msg.transcriptAttempts + 1;
+      const nextRetryAt = terminal ? null : this.clock.now() + retryDelayMs(attempt);
+      const nextStatus = this.store.failTranscript(msg.id, this.config.audio.maxAttempts, terminal, nextRetryAt);
+      if (mediaRef && nextStatus === 'failed') this.wa.releaseMedia?.(mediaRef);
       this.log.warn('transcribe.failed', {
         messageId: msg.id,
+        attempt,
         nextStatus,
+        nextRetryAt: nextStatus === 'pending' ? nextRetryAt : null,
         possiblyBilled,
         error: err instanceof Error ? err.message : String(err),
       });

@@ -15,6 +15,7 @@ describe('config', () => {
     assert.equal(cfg.budget.timeZone, 'America/Los_Angeles');
     assert.equal(cfg.dataDir, '/home/alice/.local/share/sinobridge');
     assert.equal(cfg.dbPath, '/home/alice/.local/share/sinobridge/sinobridge.db');
+    assert.equal(cfg.limits.forwardBatchWindowMs, 2500);
   });
 
   it('resolves portable DATA_DIR outside OneDrive on Windows and XDG on Linux', () => {
@@ -51,6 +52,14 @@ describe('config', () => {
     assert.equal(cfg.llm.thinkingLevel, 'medium');
     // Secret value itself must never appear in serialized config.
     assert.equal(JSON.stringify(cfg).includes('dummy-not-stored'), false);
+
+    // Brazilian 12/13-digit mobile variant is accepted consistently between AUTHORIZED_NUMBERS and ADMIN_NUMBERS.
+    const brCfg = loadConfig(
+      { AUTHORIZED_NUMBERS: '5541988881111', ADMIN_NUMBERS: '554188881111' },
+      'linux',
+      '/tmp',
+    );
+    assert.equal(brCfg.admins.size, 1);
   });
 
   it('fails fast with clear errors on invalid settings', () => {

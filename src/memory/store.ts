@@ -337,18 +337,22 @@ export class Store {
     );
   }
 
-  /** Claims the oldest pending transcription from an active chat, if any. */
+  /** Claims the oldest ready pending transcription from an active chat, respecting retry backoff. */
   claimNextTranscript(now: number, maxAttempts: number): StoredMessage | null {
     const r = this.get(
       `UPDATE messages SET transcript_status = 'processing', transcript_claimed_at = ?
        WHERE id = (
          SELECT m.id FROM messages m
          JOIN chats c ON c.id = m.chat_id
-         WHERE c.status = 'active' AND m.transcript_status = 'pending' AND m.transcript_attempts < ? AND m.media_ref IS NOT NULL
+         WHERE c.status = 'active'
+           AND m.transcript_status = 'pending'
+           AND m.transcript_attempts < ?
+           AND m.media_ref IS NOT NULL
+           AND (m.transcript_next_retry_at IS NULL OR m.transcript_next_retry_at <= ?)
          ORDER BY m.id LIMIT 1
        )
        RETURNING *`,
-      now, maxAttempts,
+      now, maxAttempts, now,
     );
     return r ? toMessage(r) : null;
   }
@@ -388,21 +392,23 @@ export class Store {
     transaction(this.db, () => {
       this.run(
         `UPDATE messages SET transcript = ?, transcript_lang = ?, transcript_model = ?, audio_sha256 = COALESCE(?, audio_sha256),
-           transcript_status = 'done', transcript_claimed_at = NULL, media_ref = NULL WHERE id = ?`,
+           transcript_status = 'done', transcript_claimed_at = NULL, transcript_next_retry_at = NULL, media_ref = NULL WHERE id = ?`,
         transcript, lang, model, audioSha256 ?? null, id,
       );
       this.reindex(id);
     });
   }
 
-  /** Records a failed attempt; goes back to pending until attempts are exhausted. */
-  failTranscript(id: number, maxAttempts: number, terminal = false): TranscriptStatus {
+  /** Records a failed attempt; returns to pending with optional retry backoff until attempts are exhausted. */
+  failTranscript(id: number, maxAttempts: number, terminal = false, nextRetryAt: number | null = null): TranscriptStatus {
+    const t = terminal ? 1 : 0;
     this.run(
       `UPDATE messages SET transcript_attempts = transcript_attempts + 1, transcript_claimed_at = NULL,
          transcript_status = CASE WHEN ? = 1 OR transcript_attempts + 1 >= ? THEN 'failed' ELSE 'pending' END,
+         transcript_next_retry_at = CASE WHEN ? = 1 OR transcript_attempts + 1 >= ? THEN NULL ELSE ? END,
          media_ref = CASE WHEN ? = 1 OR transcript_attempts + 1 >= ? THEN NULL ELSE media_ref END
        WHERE id = ?`,
-      terminal ? 1 : 0, maxAttempts, terminal ? 1 : 0, maxAttempts, id,
+      t, maxAttempts, t, maxAttempts, nextRetryAt, t, maxAttempts, id,
     );
     return (this.getMessage(id)?.transcriptStatus ?? 'failed');
   }
@@ -419,7 +425,7 @@ export class Store {
   /** Crash recovery: re-queues transcriptions stuck in 'processing'. */
   recoverStaleTranscripts(olderThan: number): number {
     return this.run(
-      "UPDATE messages SET transcript_status = 'pending', transcript_claimed_at = NULL WHERE transcript_status = 'processing' AND transcript_claimed_at < ?",
+      "UPDATE messages SET transcript_status = 'pending', transcript_claimed_at = NULL, transcript_next_retry_at = NULL WHERE transcript_status = 'processing' AND transcript_claimed_at < ?",
       olderThan,
     ).changes;
   }
@@ -479,23 +485,5 @@ export class Store {
       patch.status, patch.reason ?? null, patch.targetMessageId ?? null, patch.responseLang ?? null, patch.responseMessageId ?? null,
       patch.sources ? JSON.stringify(patch.sources) : null, patch.model ?? null, patch.costMicros ?? 0, now, id,
     );
-  }
-
-  /** Counters for abuse control. Denied/expired requests do not count. */
-  rateState(requesterId: string, chatId: string, now: number, excludeRequestId: number): {
-    lastUserRequestAt: number | null;
-    userRequestsLastHour: number;
-    chatRequestsLastHour: number;
-  } {
-    const hourAgo = now - 3_600_000;
-    const counted = "status IN ('pending', 'done', 'failed')";
-    const last = this.get(`SELECT MAX(created_at) AS t FROM requests WHERE requester_id = ? AND id <> ? AND ${counted}`, requesterId, excludeRequestId);
-    const user = this.get(`SELECT COUNT(*) AS c FROM requests WHERE requester_id = ? AND id <> ? AND created_at >= ? AND ${counted}`, requesterId, excludeRequestId, hourAgo);
-    const chat = this.get(`SELECT COUNT(*) AS c FROM requests WHERE chat_id = ? AND id <> ? AND created_at >= ? AND ${counted}`, chatId, excludeRequestId, hourAgo);
-    return {
-      lastUserRequestAt: n(last?.['t']),
-      userRequestsLastHour: Number(user?.['c'] ?? 0),
-      chatRequestsLastHour: Number(chat?.['c'] ?? 0),
-    };
   }
 }

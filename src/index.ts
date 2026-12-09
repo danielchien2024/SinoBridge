@@ -18,13 +18,11 @@ export type {
   TranscriptStatus,
 } from './domain/types.ts';
 export { detectLang, hasHan, countHan, otherLang, estimateTokens, fold, truncate } from './domain/text.ts';
-export { normalizeJid, isGroupJid, isLidJid, isPhoneJid, normalizePhone, phoneFromJid, phoneJid, jidUser, refIds } from './domain/identity.ts';
-export { evaluateGroupAccess, isAuthorizer } from './domain/authorization.ts';
+export { normalizeJid, isGroupJid, isLidJid, isPhoneJid, normalizePhone, brazilianMobileAlternate, phoneFromJid, phoneJid, jidUser, refIds } from './domain/identity.ts';
+export { evaluateGroupAccess, hasAuthorizedPhone, isAuthorizer } from './domain/authorization.ts';
 export type { GroupAccess, ResolvedPerson } from './domain/authorization.ts';
 export { classifyInteraction, explicitResponseLang, resolveResponseLang } from './domain/interaction.ts';
 export type { BotIdentity, ClassifyOptions, Interaction, LangProfile, ResponseLangInput } from './domain/interaction.ts';
-export { checkRate } from './domain/abuse.ts';
-export type { RateDecision, RateLimits, RateState } from './domain/abuse.ts';
 
 export { openDatabase, migrate, transaction } from './memory/database.ts';
 export type { Db } from './memory/database.ts';
@@ -42,6 +40,7 @@ export type { BudgetConfig, BudgetDenyReason, BudgetSnapshot, ReserveInput, Rese
 export { LlmError, systemClock } from './app/ports.ts';
 export type { Clock, ExpandQueryInput, ExpandQueryOutput, LlmPort, Logger, RespondInput, RespondOutput, TranscribeInput, TranscribeOutput, WhatsAppPort } from './app/ports.ts';
 export { AuthService } from './app/auth-service.ts';
+export type { DirectAuthResult, ParticipantChange } from './app/auth-service.ts';
 export { Transcriber } from './app/transcriber.ts';
 export { SinoBridgeEngine } from './app/engine.ts';
 export type { MessageOutcome, RecoveryReport } from './app/engine.ts';
