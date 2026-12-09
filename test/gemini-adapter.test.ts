@@ -1,0 +1,125 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { ApiError, type GenerateContentResponse } from '@google/genai';
+import { extractUsage, GeminiLlmAdapter, mapGeminiError, type GeminiModelsClient } from '../src/ai/gemini.ts';
+import { resolvePricingTable, thinkingConfigFor } from '../src/ai/models.ts';
+import { buildRespondUserPrompt, RESPOND_SYSTEM_PROMPT } from '../src/ai/prompts.ts';
+import { LlmError } from '../src/app/ports.ts';
+import { buildRespondEvalCases, buildRetrievalEvalCases } from '../src/cli/eval-suite.ts';
+
+function fakeResponse(text: string, usage?: GenerateContentResponse['usageMetadata']): GenerateContentResponse {
+  return { text, usageMetadata: usage } as unknown as GenerateContentResponse;
+}
+
+describe('Phase 2 Gemini adapter & prompts (offline)', () => {
+  it('extracts audio modality tokens and includes thoughtsTokenCount in outputTokens', () => {
+    const usage = extractUsage(
+      fakeResponse('ok', {
+        promptTokenCount: 1000,
+        candidatesTokenCount: 120,
+        thoughtsTokenCount: 80,
+        promptTokensDetails: [
+          { modality: 'TEXT' as never, tokenCount: 250 },
+          { modality: 'AUDIO' as never, tokenCount: 750 },
+        ],
+      }),
+    );
+    assert.deepEqual(usage, { inputTokens: 1000, audioInputTokens: 750, outputTokens: 200 });
+  });
+
+  it('maps Gemini HTTP and timeout errors to accurate retry & billing semantics', () => {
+    const e429 = mapGeminiError(new ApiError({ status: 429, message: 'quota' }));
+    assert.ok(e429 instanceof LlmError);
+    assert.equal(e429.retryable, true);
+    assert.equal(e429.possiblyBilled, false);
+
+    const e400 = mapGeminiError(new ApiError({ status: 400, message: 'bad request' }));
+    assert.equal(e400.retryable, false);
+    assert.equal(e400.possiblyBilled, false);
+
+    const e503 = mapGeminiError(new ApiError({ status: 503, message: 'unavailable' }));
+    assert.equal(e503.retryable, true);
+    assert.equal(e503.possiblyBilled, true);
+
+    const abortErr = new Error('aborted');
+    abortErr.name = 'AbortError';
+    const eTimeout = mapGeminiError(abortErr);
+    assert.equal(eTimeout.retryable, true);
+    assert.equal(eTimeout.possiblyBilled, true);
+  });
+
+  it('executes transcribe, expandQuery and respond against mocked SDK client without network', async () => {
+    const calls: Array<{ model: string; contents: unknown; config: unknown }> = [];
+    const client: GeminiModelsClient = {
+      async generateContent(params) {
+        calls.push({ model: params.model, contents: params.contents, config: params.config });
+        if (params.config?.responseMimeType === 'application/json') {
+          if (String(params.config.systemInstruction).includes('transcritor')) {
+            return fakeResponse(JSON.stringify({ text: '明天见', lang: 'zh' }), {
+              promptTokenCount: 400,
+              candidatesTokenCount: 15,
+              promptTokensDetails: [{ modality: 'AUDIO' as never, tokenCount: 350 }],
+            });
+          }
+          return fakeResponse(JSON.stringify({ terms: ['合同', 'contrato', 'assinatura'] }), {
+            promptTokenCount: 120,
+            candidatesTokenCount: 25,
+          });
+        }
+        return fakeResponse('Ele agradeceu o esforço e ofereceu um café.', {
+          promptTokenCount: 500,
+          candidatesTokenCount: 30,
+          thoughtsTokenCount: 10,
+        });
+      },
+    };
+
+    const adapter = new GeminiLlmAdapter({ client, timeZone: 'America/Sao_Paulo' });
+
+    const tr = await adapter.transcribe({
+      audio: new Uint8Array([1, 2, 3]),
+      mimeType: 'audio/ogg',
+      model: 'gemini-2.5-flash-lite',
+      maxOutputTokens: 256,
+    });
+    assert.equal(tr.text, '明天见');
+    assert.equal(tr.lang, 'zh');
+    assert.equal(tr.usage.audioInputTokens, 350);
+
+    const exp = await adapter.expandQuery({
+      text: 'O contrato já foi assinado?',
+      lang: 'pt',
+      model: 'gemini-2.5-flash-lite',
+      maxOutputTokens: 128,
+    });
+    assert.deepEqual(exp.terms, ['合同', 'contrato', 'assinatura']);
+
+    const firstCase = buildRespondEvalCases()[0]!;
+    const resp = await adapter.respond({ ...firstCase.input, model: 'gemini-2.5-flash', maxOutputTokens: 512 });
+    assert.ok(resp.text.includes('esforço'));
+    assert.equal(resp.usage.outputTokens, 40);
+    assert.equal(calls.length, 3);
+  });
+
+  it('builds structured contextual prompts, pricing catalog, thinking configs, and eval cases', () => {
+    assert.ok(RESPOND_SYSTEM_PROMPT.includes('intérprete conversacional bilíngue'));
+    assert.ok(RESPOND_SYSTEM_PROMPT.includes('NÃO é um tradutor literal'));
+
+    const cases = buildRespondEvalCases();
+    assert.ok(cases.length >= 9);
+    const ragCases = buildRetrievalEvalCases();
+    assert.equal(ragCases.length, 5);
+
+    const prompt = buildRespondUserPrompt({ ...cases[0]!.input, model: 'gemini-2.5-flash', maxOutputTokens: 512 });
+    assert.ok(prompt.includes('<CONVERSATION_CONTEXT>'));
+    assert.ok(prompt.includes('<TARGET_MESSAGE>'));
+    assert.ok(prompt.includes('辛苦了'));
+
+    const table = resolvePricingTable({ 'custom-model': { inputPerMTok: 0.5, outputPerMTok: 1.0 } });
+    assert.ok(table['gemini-2.5-flash-lite']);
+    assert.ok(table['custom-model']);
+    assert.deepEqual(thinkingConfigFor('gemini-2.5-flash', 'respond'), { thinkingBudget: 0 });
+    assert.deepEqual(thinkingConfigFor('gemini-3-flash-preview', 'transcribe'), { thinkingLevel: 'MINIMAL' });
+    assert.deepEqual(thinkingConfigFor('gemini-3-flash-preview', 'respond'), { thinkingLevel: 'LOW' });
+  });
+});

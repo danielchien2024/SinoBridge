@@ -9,7 +9,10 @@
   },
   "scripts": {
     "test": "node --test \"test/**/*.test.ts\"",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "eval:models": "node src/cli/eval.ts --list-models",
+    "eval": "node src/cli/eval.ts",
+    "try": "node src/cli/try.ts"
   },
   "repository": {
     "type": "git",
@@ -19,5 +22,8 @@
   "devDependencies": {
     "@types/node": "26.6.11",
     "typescript": "7.0.2"
+  },
+  "dependencies": {
+    "@google/genai": "3.8.0"
   }
 }

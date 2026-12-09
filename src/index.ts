@@ -48,3 +48,9 @@ export type { MessageOutcome, RecoveryReport } from './app/engine.ts';
 
 export { createLogger } from './ops/logger.ts';
 export type { LoggerOptions } from './ops/logger.ts';
+export { loadLocalEnv } from './ops/env.ts';
+
+export { GeminiLlmAdapter, extractUsage, mapGeminiError, listAvailableGeminiModels } from './ai/gemini.ts';
+export type { GeminiAdapterOptions, GeminiModelsClient } from './ai/gemini.ts';
+export { DEFAULT_GEMINI_PRICING, resolvePricingTable, thinkingConfigFor } from './ai/models.ts';
+export { PROMPT_VERSION, RESPOND_SYSTEM_PROMPT, TRANSCRIBE_SYSTEM_PROMPT, EXPAND_QUERY_SYSTEM_PROMPT, buildRespondUserPrompt } from './ai/prompts.ts';
