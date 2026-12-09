@@ -5,7 +5,7 @@ import { extractUsage, GeminiLlmAdapter, mapGeminiError, type GeminiModelsClient
 import { resolvePricingTable, thinkingConfigFor } from '../src/ai/models.ts';
 import { buildRespondUserPrompt, RESPOND_SYSTEM_PROMPT } from '../src/ai/prompts.ts';
 import { LlmError } from '../src/app/ports.ts';
-import { buildRespondEvalCases, buildRetrievalEvalCases } from '../src/cli/eval-suite.ts';
+import { buildBusinessEvalCases, buildRespondEvalCases, buildRetrievalEvalCases } from '../src/cli/eval-suite.ts';
 
 function fakeResponse(text: string, usage?: GenerateContentResponse['usageMetadata']): GenerateContentResponse {
   return { text, usageMetadata: usage } as unknown as GenerateContentResponse;
@@ -24,7 +24,10 @@ describe('Phase 2 Gemini adapter & prompts (offline)', () => {
         ],
       }),
     );
-    assert.deepEqual(usage, { usage: { inputTokens: 1000, audioInputTokens: 750, outputTokens: 200 }, estimated: false });
+    assert.deepEqual(usage, {
+      usage: { inputTokens: 1000, audioInputTokens: 750, outputTokens: 200, thoughtsTokens: 80 },
+      estimated: false,
+    });
 
     const missing = extractUsage(fakeResponse('resposta sem metadados'), { inputTokens: 300, outputTokens: 90 });
     assert.equal(missing.estimated, true);
@@ -145,6 +148,8 @@ describe('Phase 2 Gemini adapter & prompts (offline)', () => {
 
     const cases = buildRespondEvalCases();
     assert.ok(cases.length >= 9);
+    const bizCases = buildBusinessEvalCases();
+    assert.equal(bizCases.length, 7);
     const ragCases = buildRetrievalEvalCases();
     assert.equal(ragCases.length, 5);
 
@@ -154,13 +159,15 @@ describe('Phase 2 Gemini adapter & prompts (offline)', () => {
     assert.ok(prompt.includes('辛苦了'));
 
     const table = resolvePricingTable({ 'custom-model': { inputPerMTok: 0.5, outputPerMTok: 1.0 } });
-    assert.ok(table['gemini-2.5-flash-lite']);
+    assert.ok(table['gemini-4-hydrogen']);
     assert.ok(table['custom-model']);
     assert.deepEqual(thinkingConfigFor('gemini-2.5-flash', 'respond'), { thinkingBudget: 0 });
     assert.deepEqual(thinkingConfigFor('gemini-3.5-flash-lite', 'transcribe'), { thinkingLevel: 'MINIMAL' });
     assert.deepEqual(thinkingConfigFor('gemini-3.8-flash', 'transcribe'), { thinkingLevel: 'LOW' });
-    assert.deepEqual(thinkingConfigFor('gemini-3.8-flash', 'respond'), { thinkingLevel: 'LOW' });
-    assert.deepEqual(thinkingConfigFor('gemini-4-hydrogen', 'transcribe'), { thinkingLevel: 'LOW' });
-    assert.deepEqual(thinkingConfigFor('gemini-4-neon', 'respond'), { thinkingLevel: 'LOW' });
+    assert.deepEqual(thinkingConfigFor('gemini-4-hydrogen', 'respond'), { thinkingLevel: 'LOW' });
+    assert.deepEqual(thinkingConfigFor('gemini-4-hydrogen', 'respond', 'MEDIUM'), { thinkingLevel: 'MEDIUM' });
+    assert.deepEqual(thinkingConfigFor('gemini-4-hydrogen', 'respond', 'HIGH'), { thinkingLevel: 'HIGH' });
+    // MINIMAL is unsupported on Gemini 4 -> safely clamped to LOW.
+    assert.deepEqual(thinkingConfigFor('gemini-4-hydrogen', 'respond', 'MINIMAL'), { thinkingLevel: 'LOW' });
   });
 });

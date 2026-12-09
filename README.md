@@ -1,9 +1,9 @@
 # SinoBridge
 
-**Intérprete conversacional bilíngue com memória contextual** (**português brasileiro ⇄ chinês simplificado**) para grupos comuns do WhatsApp. Ferramenta privada e de pequena escala para ajudar amigos a se entenderem além da tradução literal.
+**Intérprete conversacional bilíngue com memória contextual** (**português brasileiro ⇄ chinês simplificado**) para grupos comuns do WhatsApp. Ferramenta privada e de pequena escala voltada a comunicação objetiva e sem ruídos em grupos profissionais (despachantes aduaneiros, advogados, contadores, responsáveis técnicos) e grupos de amigos.
 
 > [!IMPORTANT]
-> Status: **Fase 1 (núcleo offline) implementada e testada.** WhatsApp, Gemini API e Google Cloud ainda não foram conectados. Veja o [ROADMAP](ROADMAP.md).
+> Status: **Fase 2 (adaptador Gemini, prompts e benchmarks reais) validada na branch `feat/phase-2-gemini`**, aguardando aprovação antes do merge e da Fase 3. WhatsApp e Google Cloud ainda não foram conectados. Veja [ROADMAP.md](ROADMAP.md) e [docs/FASE2_AVALIACAO.md](docs/FASE2_AVALIACAO.md).
 
 ## Como funciona
 
@@ -22,7 +22,7 @@
 |---|---|
 | Runtime | Node.js 26 LTS + TypeScript executado nativamente (sem build) |
 | WhatsApp (Fase 3) | Baileys v7 (preferencial, atrás de `WhatsAppPort`; Whatsmeow como Plano B) |
-| IA (Fase 2) | Gemini API via `@google/genai` (modelos configuráveis) |
+| IA (Fase 2) | Gemini API via `@google/genai` (`gemini-4-hydrogen`, `thinkingLevel=LOW`, configurável) |
 | Memória e busca | SQLite nativo (`node:sqlite`) + FTS5 bilíngue (suporte a termos chineses de 1+ caracteres) |
 | Orçamento | Controle preventivo e persistente em SQLite (diário US\$ 2 · alerta US\$ 15 · limite mensal US\$ 20) |
 | Testes | `node:test` (100% offline com adaptadores simulados) |

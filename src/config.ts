@@ -5,6 +5,7 @@ import type { Lang } from './domain/types.ts';
 import type { PriceTable } from './budget/pricing.ts';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
+export type ThinkingLevelSetting = 'minimal' | 'low' | 'medium' | 'high';
 
 export interface Config {
   nodeEnv: 'development' | 'production' | 'test';
@@ -45,6 +46,8 @@ export interface Config {
     /** Only whether a key is present; the key itself is read by the adapter (Phase 2). */
     hasApiKey: boolean;
     models: { transcribe: string; respond: string; expand: string };
+    /** Optional global reasoning level override (minimal | low | medium | high). Defaults to model policy (LOW for Gemini 4). */
+    thinkingLevel: ThinkingLevelSetting | null;
     maxOutputTokens: number;
     promptOverheadTokens: number;
     maxAttempts: number;
@@ -177,6 +180,15 @@ export function loadConfig(env: Env = process.env, platform: NodeJS.Platform = p
 
   const fast = str('GEMINI_MODEL_FAST', '');
   const smart = str('GEMINI_MODEL_SMART', '');
+  const thinkingRaw = env['GEMINI_THINKING_LEVEL']?.trim().toLowerCase();
+  let thinkingLevel: ThinkingLevelSetting | null = null;
+  if (thinkingRaw) {
+    if (['minimal', 'low', 'medium', 'high'].includes(thinkingRaw)) {
+      thinkingLevel = thinkingRaw as ThinkingLevelSetting;
+    } else {
+      problems.push(`GEMINI_THINKING_LEVEL must be one of minimal, low, medium, high (got "${thinkingRaw}")`);
+    }
+  }
 
   const config: Config = {
     nodeEnv: oneOf('NODE_ENV', ['development', 'production', 'test'] as const, 'development'),
@@ -213,7 +225,12 @@ export function loadConfig(env: Env = process.env, platform: NodeJS.Platform = p
     },
     llm: {
       hasApiKey: Boolean(env['GEMINI_API_KEY']?.trim()),
-      models: { transcribe: str('GEMINI_MODEL_TRANSCRIBE', fast), respond: smart, expand: str('GEMINI_MODEL_EXPAND', fast) },
+      models: {
+        transcribe: str('GEMINI_MODEL_TRANSCRIBE', fast || smart),
+        respond: smart,
+        expand: str('GEMINI_MODEL_EXPAND', fast || smart),
+      },
+      thinkingLevel,
       maxOutputTokens: num('GEMINI_MAX_OUTPUT_TOKENS', 1024, { min: 64, int: true }),
       promptOverheadTokens: num('PROMPT_OVERHEAD_TOKENS', 800, { int: true }),
       maxAttempts: num('GEMINI_MAX_ATTEMPTS', 2, { min: 1, max: 5, int: true }),

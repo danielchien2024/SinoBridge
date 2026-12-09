@@ -1,5 +1,5 @@
 export { loadConfig, defaultDataDir, ConfigError } from './config.ts';
-export type { Config, LogLevel } from './config.ts';
+export type { Config, LogLevel, ThinkingLevelSetting } from './config.ts';
 
 export type {
   AdminCommand,
@@ -52,5 +52,6 @@ export { loadLocalEnv } from './ops/env.ts';
 
 export { GeminiLlmAdapter, extractUsage, mapGeminiError, listAvailableGeminiModels } from './ai/gemini.ts';
 export type { GeminiAdapterOptions, GeminiModelsClient } from './ai/gemini.ts';
-export { DEFAULT_GEMINI_PRICING, resolvePricingTable, thinkingConfigFor } from './ai/models.ts';
+export { DEFAULT_GEMINI_PRICING, STEADY_STATE_2027_PRICING, resolvePricingTable, thinkingConfigFor } from './ai/models.ts';
+export type { GeminiThinkingLevel } from './ai/models.ts';
 export { PROMPT_VERSION, RESPOND_SYSTEM_PROMPT, TRANSCRIBE_SYSTEM_PROMPT, EXPAND_QUERY_SYSTEM_PROMPT, buildRespondUserPrompt } from './ai/prompts.ts';

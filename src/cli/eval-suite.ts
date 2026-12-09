@@ -3,7 +3,18 @@ import type { Lang, StoredMessage } from '../domain/types.ts';
 
 export interface EvalCase {
   id: string;
-  category: 'contextual' | 'explicit_override' | 'ambiguity' | 'history_rag' | 'anti_hallucination';
+  category:
+    | 'contextual'
+    | 'explicit_override'
+    | 'ambiguity'
+    | 'history_rag'
+    | 'anti_hallucination'
+    | 'business_comex'
+    | 'business_legal'
+    | 'business_accounting'
+    | 'business_technical'
+    | 'business_synthesis'
+    | 'business_subtext';
   description: string;
   input: Omit<RespondInput, 'model' | 'maxOutputTokens'>;
   expectedLang: Lang;
@@ -284,5 +295,231 @@ export function buildRetrievalEvalCases(): RetrievalEvalCase[] {
     { id: 'rag_pt_invoice', queryLang: 'pt', query: 'Como ficou a nota fiscal?', history, expectedWaId: 'h3' },
     { id: 'rag_zh_bbq', queryLang: 'zh', query: '欢送烧烤定在星期几？', history, expectedWaId: 'h4' },
     { id: 'rag_zh_customs', queryLang: 'zh', query: '海关放行样品了吗？', history, expectedWaId: 'h5' },
+  ];
+}
+
+/**
+ * Representative professional scenarios for an entrepreneur working with customs brokers,
+ * lawyers, accountants, and technical leads (used for LOW vs MEDIUM vs HIGH thinking eval).
+ */
+export function buildBusinessEvalCases(): EvalCase[] {
+  const b1 = mkMsg(
+    101,
+    'b1',
+    'Roberto (Despachante)',
+    'Pessoal, a DI 26/1849201-4 caiu em Canal Amarelo em Santos. O fiscal questionou a NCM 8504.40.90 e quer catálogo técnico traduzido + fatura comercial retificada até sexta às 17h. Se não protocolarmos no prazo, começa demurrage de US$ 140/dia a partir de segunda e há risco de reclassificação com multa de 1% sobre o valor aduaneiro mais diferença de II/IPI/ICMS (desde que não caracterize fraude, senão sobe para 75%).',
+    'pt',
+    0,
+  );
+
+  const b2 = mkMsg(
+    102,
+    'b2',
+    'Chen (Logística CN)',
+    '这票货原定FOB深圳，现在客户改成CIF桑托斯，运费和保险多出4200美金。货值15.8万人民币（按7.15汇率折算），截单时间周四12:00，截关周五18:00。注意：正本提单电放必须等尾款30%到账后才能安排，另外HS编码前六位务必和巴西清关一致，不然目的港会有滞箱费。',
+    'zh',
+    10,
+  );
+
+  const b3 = mkMsg(
+    103,
+    'b3',
+    'Dra. Fernanda (Advogada)',
+    'Revisei a minuta do contrato de distribuição. Podemos aceitar a exclusividade no Sul/Sudeste, MAS condicionada a compra mínima anual de US$ 350 mil e revisão após 12 meses. Rejeitei a cláusula de arbitragem em Hong Kong — recomendo manter foro em São Paulo ou arbitragem CCBC. A multa rescisória de 15% só é aceitável se incluirmos prazo de cura de 10 dias úteis após notificação formal por escrito.',
+    'pt',
+    20,
+  );
+
+  const b4 = mkMsg(
+    104,
+    'b4',
+    'Marcos (Contador)',
+    'Sobre a remessa de US$ 18.500 para a fábrica na China referente a desenvolvimento de molde e engenharia: se enquadrar como serviço técnico, incide IRRF de 15% (com gross-up caso o fornecedor exija líquido), CIDE de 10%, PIS/COFINS-Importação (9,25%) e IOF de 0,38%. Ressalva importante: o acordo Brasil-China para evitar bitributação não zera a CIDE nem PIS/COFINS, e o DARF vence no último dia útil do mês seguinte ao fechamento do câmbio — só feche o câmbio depois de aprovarmos o enquadramento no contrato.',
+    'pt',
+    30,
+  );
+
+  const b5 = mkMsg(
+    105,
+    'b5',
+    'Eng. Zhou (Fábrica)',
+    '巴西市场是220V/60Hz，我们标准版是50Hz，改电源模块没问题，但模具要微调外壳散热孔，开模费3.8万人民币，工期18天。另外外壳材质如果从PC换成ABS，成本能降8%，但IP65防水等级可能会掉到IP54，而且现有的检测报告必须全部重做（INMETRO认证那边也要重新送样）。',
+    'zh',
+    40,
+  );
+
+  // Multi-turn thread with conflicting updates across customs broker, supplier & accountant
+  const t1 = mkMsg(201, 't1', 'Chen (Fornecedor)', '首批2000台单价18.5美金，交期12月20日，付款30%定金+70%发货前付清。', 'zh', 60);
+  const t2 = mkMsg(202, 't2', 'Marcos (Contador)', 'Atenção: para embarque em dezembro, o fechamento de câmbio precisa estar pronto até 16/12 por causa do corte bancário de fim de ano.', 'pt', 65);
+  const t3 = mkMsg(203, 't3', 'Chen (Fornecedor)', '更新一下：原料涨价没谈下来，如果只要2000台单价要涨到19.2美金；但如果提到2500台可以维持18.5美金，不过交期顺延到12月28日。尾款可以改成见提单复印件付款。', 'zh', 75);
+  const t4 = mkMsg(204, 't4', 'Roberto (Despachante)', 'Se sair só em 28/12, a LI não-automática atual vence em 05/01 e vamos precisar pedir prorrogação antes do embarque; sem a LI válida não embarquem!', 'pt', 80);
+  const t5 = mkMsg(205, 't5', 'Daniel', 'Pessoal, então vamos fechar nos 2500 mesmo pra segurar o preço antigo.', 'pt', 85);
+
+  // Subtle diplomatic refusal / indirect pushback in Chinese business negotiation
+  const s1 = mkMsg(301, 's1', 'Daniel', 'Chen, consegue liberar o lote inteiro no navio de quinta sem esperar a compensação do câmbio da segunda parcela? A gente sempre pagou certinho.', 'pt', 100);
+  const s2 = mkMsg(
+    302,
+    's2',
+    'Chen (Fornecedor)',
+    '理解理解，咱们合作这么久了肯定信任您。原则上是可以配合的，不过年底财务审计特别严，老板也不在公司，审批流程走下来估计赶不上周四这班船。要不这样，我们先按已到账的款项把一半货发出去，剩下的等尾款一到立刻安排下周的船，您看行吗？',
+    'zh',
+    103,
+  );
+
+  return [
+    {
+      id: 'biz_comex_pt_to_zh',
+      category: 'business_comex',
+      description: 'Despachante aduaneiro (Canal Amarelo, NCM, prazo sexta 17h, demurrage US$140/dia, multa 1% vs 75%) → zh-Hans',
+      input: {
+        chatId: 'biz@g.us',
+        chatType: 'group',
+        chatName: 'Importação Santos',
+        intent: 'explain',
+        instruction: '',
+        responseLang: 'zh',
+        requesterName: 'Chen',
+        target: b1,
+        quotedFallbackText: null,
+        targetUnavailable: false,
+        targetImplicit: false,
+        ambiguousTarget: false,
+        context: [b1],
+      },
+      expectedLang: 'zh',
+      mustMentionAny: ['140', '8504.40.90', '75%'],
+    },
+    {
+      id: 'biz_comex_zh_to_pt',
+      category: 'business_comex',
+      description: 'Logística CN (FOB→CIF +US$4.200, 15.8万=158 mil RMB, 截单/截关, 电放 condicionado a 30%, HS code) → pt-BR',
+      input: {
+        chatId: 'biz@g.us',
+        chatType: 'group',
+        chatName: 'Importação Santos',
+        intent: 'explain',
+        instruction: '',
+        responseLang: 'pt',
+        requesterName: 'Daniel',
+        target: b2,
+        quotedFallbackText: null,
+        targetUnavailable: false,
+        targetImplicit: false,
+        ambiguousTarget: false,
+        context: [b2],
+      },
+      expectedLang: 'pt',
+      mustMentionAny: ['158', '4.200', '4200', 'telex'],
+    },
+    {
+      id: 'biz_legal_pt_to_zh',
+      category: 'business_legal',
+      description: 'Advogada (exclusividade condicionada a US$350k/ano + revisão 12m, foro SP/CCBC vs HK, multa 15% com cura 10 dias úteis) → zh-Hans',
+      input: {
+        chatId: 'biz@g.us',
+        chatType: 'group',
+        chatName: 'Jurídico & Contratos',
+        intent: 'explain',
+        instruction: '',
+        responseLang: 'zh',
+        requesterName: 'Chen',
+        target: b3,
+        quotedFallbackText: null,
+        targetUnavailable: false,
+        targetImplicit: false,
+        ambiguousTarget: false,
+        context: [b3],
+      },
+      expectedLang: 'zh',
+      mustMentionAny: ['35', '15%', '10'],
+    },
+    {
+      id: 'biz_accounting_pt_to_zh',
+      category: 'business_accounting',
+      description: 'Contador (US$18.500 serviço técnico: IRRF 15% + gross-up, CIDE 10%, PIS/COFINS 9,25%, IOF 0,38%, ressalva acordo bitributação e trava de câmbio) → zh-Hans',
+      input: {
+        chatId: 'biz@g.us',
+        chatType: 'group',
+        chatName: 'Financeiro & Contabilidade',
+        intent: 'explain',
+        instruction: '',
+        responseLang: 'zh',
+        requesterName: 'Chen',
+        target: b4,
+        quotedFallbackText: null,
+        targetUnavailable: false,
+        targetImplicit: false,
+        ambiguousTarget: false,
+        context: [b4],
+      },
+      expectedLang: 'zh',
+      mustMentionAny: ['18,500', '18500', '18.500', '15%', '10%', '9.25%', '9,25%'],
+    },
+    {
+      id: 'biz_technical_zh_to_pt',
+      category: 'business_technical',
+      description: 'Engenheiro CN (220V/60Hz vs 50Hz, molde 3.8万=38 mil RMB, 18 dias, PC→ABS -8% mas cai IP65→IP54 e invalida laudos/INMETRO) → pt-BR',
+      input: {
+        chatId: 'biz@g.us',
+        chatType: 'group',
+        chatName: 'Engenharia Produto',
+        intent: 'explain',
+        instruction: '',
+        responseLang: 'pt',
+        requesterName: 'Daniel',
+        target: b5,
+        quotedFallbackText: null,
+        targetUnavailable: false,
+        targetImplicit: false,
+        ambiguousTarget: false,
+        context: [b5],
+      },
+      expectedLang: 'pt',
+      mustMentionAny: ['38', 'ip54', 'inmetro'],
+    },
+    {
+      id: 'biz_synthesis_conflicting_history',
+      category: 'business_synthesis',
+      description: 'Síntese de histórico com revisões conflitantes (2000→2500 un., US$18,50 mantido, embarque 28/12, saldo contra BL, trava da LI vencendo 05/01 e corte câmbio 16/12)',
+      input: {
+        chatId: 'biz@g.us',
+        chatType: 'group',
+        chatName: 'Operação Dezembro',
+        intent: 'ask',
+        instruction: 'Qual ficou sendo a condição final desse pedido (quantidade, preço, pagamento, embarque) e quais pendências críticas travam o embarque?',
+        responseLang: 'pt',
+        requesterName: 'Daniel',
+        target: null,
+        quotedFallbackText: null,
+        targetUnavailable: false,
+        targetImplicit: false,
+        ambiguousTarget: false,
+        context: [t1, t2, t3, t4, t5],
+      },
+      expectedLang: 'pt',
+      mustMentionAny: ['2.500', '2500', '28/12', '05/01', '16/12'],
+    },
+    {
+      id: 'biz_subtext_diplomatic_no',
+      category: 'business_subtext',
+      description: 'Subtexto empresarial chinês ("原则上可以，不过..." = recusa polida ao lote inteiro na quinta + contraproposta concreta de embarcar metade)',
+      input: {
+        chatId: 'biz@g.us',
+        chatType: 'group',
+        chatName: 'Comercial CN',
+        intent: 'explain',
+        instruction: '',
+        responseLang: 'pt',
+        requesterName: 'Daniel',
+        target: s2,
+        quotedFallbackText: null,
+        targetUnavailable: false,
+        targetImplicit: false,
+        ambiguousTarget: false,
+        context: [s1, s2],
+      },
+      expectedLang: 'pt',
+      mustMentionAny: ['metade', 'quinta', 'prática', 'pratico', 'prático', 'recus', 'não vai'],
+    },
   ];
 }

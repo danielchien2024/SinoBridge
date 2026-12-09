@@ -4,7 +4,7 @@
 
 ## 1. Visão do produto e requisitos consolidados
 
-O SinoBridge é um **intérprete conversacional bilíngue com memória contextual** (pt-BR ⇄ zh-Hans), de uso privado e pequena escala, que participa de grupos comuns do WhatsApp como um integrante virtual. A intenção implícita padrão é **compreensão contextualizada** (referências implícitas, acontecimentos anteriores, nuances culturais e ambiguidades) — não tradução literal.
+O SinoBridge é um **intérprete conversacional bilíngue com memória contextual** (pt-BR ⇄ zh-Hans), de uso privado e pequena escala, que participa de grupos comuns do WhatsApp — incluindo grupos profissionais (com empresário, despachantes aduaneiros, advogados, contadores e responsáveis técnicos) e grupos de amigos. A intenção implícita padrão é **compreensão contextualizada** (com liberdade para combinar tradução natural, explicação e contextualização, preservando integralmente valores, prazos, condições, exigências, ressalvas e terminologia profissional, sem repetições desnecessárias).
 
 | ID | Requisito | Categoria |
 |---|---|---|
@@ -125,8 +125,8 @@ Reavaliação frente aos requisitos consolidados (grupos comuns, áudios, metada
   - **Eficiência da expansão bilíngue:** `expandQuery` só é chamado quando o histórico do chat ultrapassa a janela recente (`HISTORY_WINDOW_MESSAGES`), evitando chamadas extras redundantes quando todas as mensagens já estão no contexto.
 
 ### ADR-007 — IA (Gemini API) e controle preventivo de gastos
-- **Decisão:** preferencialmente Gemini API via `@google/genai` (Fase 2), mantendo modelos e preços configuráveis (`src/ai/models.ts` + overrides em `GEMINI_PRICING_JSON`).
-  - **Seleção validada na Fase 2 (qualidade-preço):** **`gemini-4-hydrogen`** para `respond` e `transcribe` (`thinkingLevel: LOW` — melhor naturalidade em WhatsApp, áudio rápido ~1,9s e transcrição consistente em code-switching) + **`gemini-3.5-flash-lite`** para `expandQuery` (`thinkingLevel: MINIMAL` — 5/5 recall, 2,7× mais rápido e 12× mais barato). Alternativa mais econômica: `gemini-3.8-flash` para `respond`/`transcribe`.
+- **Decisão:** preferencialmente Gemini API via `@google/genai` (Fase 2), mantendo modelo, `GEMINI_THINKING_LEVEL` e preços configuráveis (`src/ai/models.ts` + overrides em `GEMINI_PRICING_JSON`).
+  - **Seleção validada na Fase 2 (modelo único):** **`gemini-4-hydrogen`** para todas as tarefas (`respond`, `transcribe`, `expand`) com **`GEMINI_THINKING_LEVEL=low`** (ver relatório detalhado em [docs/FASE2_AVALIACAO.md](docs/FASE2_AVALIACAO.md)). A avaliação empresarial `LOW` × `MEDIUM` × `HIGH` confirmou que `LOW` preserva 100% dos valores, prazos, condições, ressalvas e terminologia profissional com metade do custo/latência de `MEDIUM`/`HIGH`. O nível de raciocínio permanece ajustável via `.env` sem complexidade adicional.
   - **Robustez do adaptador:** contabiliza tokens de áudio (`promptTokensDetails`) e `thoughtsTokenCount` no custo; rejeita transcrições truncadas (`finishReason=MAX_TOKENS`) escalando `maxOutputTokens` pela duração do áudio; aplica estimativa conservadora quando `usageMetadata` vier ausente.
   - **Indexação FTS5 enriquecida:** `message_fts` indexa também `sender_name` e marcador bilíngue de áudio (`audio voz 语音`), permitindo recuperar áudios por remetente/tipo mesmo sem repetir palavras do conteúdo.
 - **Controle de orçamento (`BudgetLedger`):**

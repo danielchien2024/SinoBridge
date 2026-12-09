@@ -12,7 +12,7 @@ import {
 import type { TokenUsage } from '../budget/pricing.ts';
 import { detectLang, estimateTokens } from '../domain/text.ts';
 import type { DetectedLang } from '../domain/types.ts';
-import { thinkingConfigFor } from './models.ts';
+import { thinkingConfigFor, type GeminiThinkingLevel } from './models.ts';
 import {
   buildExpandUserPrompt,
   buildRespondUserPrompt,
@@ -33,6 +33,8 @@ export interface GeminiAdapterOptions {
   client?: GeminiModelsClient;
   timeZone?: string;
   timeoutMs?: number;
+  /** Optional default reasoning level for `respond` (LOW | MEDIUM | HIGH | MINIMAL). Transcribe/expand stay lean unless explicitly overridden. */
+  thinkingLevel?: GeminiThinkingLevel | null;
 }
 
 /**
@@ -66,10 +68,12 @@ export function extractUsage(
     }
   }
 
-  const usage: TokenUsage =
-    audioInputTokens > 0
-      ? { inputTokens: promptTokens, audioInputTokens, outputTokens }
-      : { inputTokens: promptTokens, outputTokens };
+  const usage: TokenUsage = {
+    inputTokens: promptTokens,
+    ...(audioInputTokens > 0 ? { audioInputTokens } : {}),
+    outputTokens,
+    ...(thoughtsTokens > 0 ? { thoughtsTokens } : {}),
+  };
   return { usage, estimated: false };
 }
 
@@ -118,6 +122,7 @@ export class GeminiLlmAdapter implements LlmPort {
   private readonly models: GeminiModelsClient;
   private readonly timeZone: string;
   private readonly timeoutMs: number;
+  private readonly thinkingLevel: GeminiThinkingLevel | null;
 
   constructor(opts: GeminiAdapterOptions = {}) {
     if (opts.client) {
@@ -130,6 +135,7 @@ export class GeminiLlmAdapter implements LlmPort {
     }
     this.timeZone = opts.timeZone ?? 'America/Sao_Paulo';
     this.timeoutMs = opts.timeoutMs ?? 60_000;
+    this.thinkingLevel = opts.thinkingLevel ?? null;
   }
 
   async transcribe(input: TranscribeInput): Promise<TranscribeOutput> {
@@ -214,10 +220,18 @@ export class GeminiLlmAdapter implements LlmPort {
   }
 
   async respond(input: RespondInput): Promise<RespondOutput> {
-    const thinking = thinkingConfigFor(input.model, 'respond');
+    const thinking = thinkingConfigFor(input.model, 'respond', this.thinkingLevel);
     const userPrompt = buildRespondUserPrompt(input, this.timeZone);
-    // Reserve sufficient headroom when thinking tokens share maxOutputTokens.
-    const maxOutputTokens = Math.max(input.maxOutputTokens, thinking?.thinkingLevel ? 2048 : input.maxOutputTokens);
+    // Reserve sufficient headroom when thinking tokens share maxOutputTokens (especially at MEDIUM/HIGH).
+    const minForThinking =
+      thinking?.thinkingLevel === 'HIGH'
+        ? 8192
+        : thinking?.thinkingLevel === 'MEDIUM'
+          ? 4096
+          : thinking?.thinkingLevel
+            ? 2048
+            : input.maxOutputTokens;
+    const maxOutputTokens = Math.max(input.maxOutputTokens, minForThinking);
 
     const res = await this.call({
       model: input.model,

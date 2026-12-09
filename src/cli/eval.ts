@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { GeminiLlmAdapter, listAvailableGeminiModels } from '../ai/gemini.ts';
-import { resolvePricingTable, STEADY_STATE_2027_PRICING } from '../ai/models.ts';
+import { resolvePricingTable, STEADY_STATE_2027_PRICING, type GeminiThinkingLevel } from '../ai/models.ts';
 import { PROMPT_VERSION } from '../ai/prompts.ts';
 import { SinoBridgeEngine } from '../app/engine.ts';
 import { systemClock, type WhatsAppPort } from '../app/ports.ts';
@@ -15,7 +15,7 @@ import { buildFtsQuery, extractTerms } from '../memory/search.ts';
 import { Store } from '../memory/store.ts';
 import { loadLocalEnv } from '../ops/env.ts';
 import { createLogger } from '../ops/logger.ts';
-import { buildRespondEvalCases, buildRetrievalEvalCases } from './eval-suite.ts';
+import { buildBusinessEvalCases, buildRespondEvalCases, buildRetrievalEvalCases } from './eval-suite.ts';
 
 interface ModelStats {
   model: string;
@@ -344,6 +344,116 @@ async function runE2EValidation(opts: {
   return lines;
 }
 
+/** Compares LOW, MEDIUM and HIGH thinking levels on a single model across representative business scenarios. */
+async function runThinkingEval(opts: {
+  model: string;
+  levels: readonly GeminiThinkingLevel[];
+  pricing: ReturnType<typeof resolvePricingTable>;
+  budget: BudgetLedger;
+  maxCumulativeMicros: number;
+  timeZone: string;
+}): Promise<string[]> {
+  const cases = buildBusinessEvalCases();
+  const lines: string[] = [
+    `# SinoBridge — Avaliação de Thinking Levels (\`${opts.model}\`, ${new Date().toISOString()})`,
+    '',
+    `Prompt version: \`${PROMPT_VERSION}\` · Cenários empresariais: ${cases.length}`,
+    '',
+    '| Thinking | Idioma | Lat. avg / p95 | Chars avg | Tokens in | Visível out | Thinking tok | Total out | Custo (USD) | Trunc |',
+    '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
+  ];
+
+  const byCase = new Map<
+    string,
+    { desc: string; category: string; outputs: Record<string, { text: string; ms: number; chars: number; visibleOut: number; thoughts: number; cost: number; truncated: boolean }> }
+  >();
+  for (const c of cases) byCase.set(c.id, { desc: c.description, category: c.category, outputs: {} });
+
+  for (const level of opts.levels) {
+    if (opts.budget.totalSpentMicros() >= opts.maxCumulativeMicros) break;
+    const adapter = new GeminiLlmAdapter({ timeZone: opts.timeZone, thinkingLevel: level, timeoutMs: 120_000 });
+    let langOkCount = 0;
+    let totalIn = 0;
+    let totalOut = 0;
+    let totalThoughts = 0;
+    let totalCost = 0;
+    let truncCount = 0;
+    const latencies: number[] = [];
+    const charLengths: number[] = [];
+
+    for (const c of cases) {
+      if (opts.budget.totalSpentMicros() >= opts.maxCumulativeMicros) break;
+      const res = opts.budget.reserve({
+        task: 'respond',
+        model: opts.model,
+        passive: false,
+        estimate: { inputTokens: 1500, outputTokens: level === 'HIGH' ? 3000 : level === 'MEDIUM' ? 1800 : 1024 },
+        ref: `think:${opts.model}:${level}:${c.id}`,
+        now: Date.now(),
+      });
+      if (!res.ok) break;
+      const t0 = performance.now();
+      try {
+        const out = await adapter.respond({ ...c.input, model: opts.model, maxOutputTokens: 1536 });
+        const ms = Math.round(performance.now() - t0);
+        const settled = opts.budget.settle(res.id, opts.model, out.usage, Date.now());
+        const thoughts = out.usage.thoughtsTokens ?? 0;
+        const visibleOut = Math.max(0, out.usage.outputTokens - thoughts);
+
+        latencies.push(ms);
+        charLengths.push(out.text.length);
+        totalIn += out.usage.inputTokens;
+        totalOut += out.usage.outputTokens;
+        totalThoughts += thoughts;
+        totalCost += settled.actualMicros;
+        if (detectLang(out.text) === c.expectedLang) langOkCount++;
+        if (out.truncated) truncCount++;
+
+        byCase.get(c.id)!.outputs[level] = {
+          text: out.text,
+          ms,
+          chars: out.text.length,
+          visibleOut,
+          thoughts,
+          cost: settled.actualMicros,
+          truncated: out.truncated === true,
+        };
+      } catch (err) {
+        opts.budget.settleUnknown(res.id, Date.now());
+        byCase.get(c.id)!.outputs[level] = {
+          text: `(erro: ${err instanceof Error ? err.message : String(err)})`,
+          ms: Math.round(performance.now() - t0),
+          chars: 0,
+          visibleOut: 0,
+          thoughts: 0,
+          cost: 0,
+          truncated: false,
+        };
+      }
+    }
+
+    const totalVisible = Math.max(0, totalOut - totalThoughts);
+    const row = `| \`${level}\` | ${langOkCount}/${cases.length} | ${avg(latencies)} / ${percentile(latencies, 95)} ms | ${avg(charLengths)} | ${totalIn} | ${totalVisible} | ${totalThoughts} | ${totalOut} | $${microsToUsd(totalCost).toFixed(5)} | ${truncCount} |`;
+    lines.push(row);
+    console.log(row);
+  }
+
+  for (const [id, entry] of byCase) {
+    lines.push('', `## ${id} (${entry.category})`, `_${entry.desc}_`, '');
+    for (const level of opts.levels) {
+      const o = entry.outputs[level];
+      if (!o) continue;
+      lines.push(
+        `### ${level} — ${o.ms}ms · ${o.chars} chars · vis=${o.visibleOut} tok · think=${o.thoughts} tok · $${microsToUsd(o.cost).toFixed(5)}${o.truncated ? ' · TRUNCATED' : ''}`,
+        `> ${o.text.replace(/\n/g, '\n> ')}`,
+        '',
+      );
+    }
+  }
+
+  return lines;
+}
+
 async function main(): Promise<void> {
   loadLocalEnv();
   const cfg = loadConfig(process.env);
@@ -364,6 +474,7 @@ async function main(): Promise<void> {
   const maxCumulativeMicros = usdToMicros(maxUsd);
   const audioDir = parseArg('audio-dir') ?? path.join(cfg.dataDir, 'audio-samples');
   const e2eArg = parseArg('e2e');
+  const thinkingModelArg = parseArg('thinking-eval');
 
   const evalDbPath = path.join(cfg.dataDir, 'phase2-eval.db');
   const db = openDatabase(evalDbPath);
@@ -388,6 +499,33 @@ async function main(): Promise<void> {
     );
     db.close();
     process.exit(1);
+  }
+
+  if (thinkingModelArg) {
+    console.log(
+      `SinoBridge Thinking Eval | model=${thinkingModelArg} | prompt=${PROMPT_VERSION} | gasto prévio=$${microsToUsd(alreadySpent).toFixed(5)} | teto acumulado=$${maxUsd.toFixed(2)}`,
+    );
+    const thinkLines = await runThinkingEval({
+      model: thinkingModelArg,
+      levels: ['LOW', 'MEDIUM', 'HIGH'],
+      pricing,
+      budget,
+      maxCumulativeMicros,
+      timeZone: cfg.timeZone,
+    });
+    const totalAfter = budget.totalSpentMicros();
+    const runDelta = totalAfter - alreadySpent;
+    thinkLines.push(
+      '---',
+      `**Consumo desta execução:** US$ ${microsToUsd(runDelta).toFixed(5)}`,
+      `**Consumo acumulado total da Fase 2:** US$ ${microsToUsd(totalAfter).toFixed(5)} / US$ ${maxUsd.toFixed(2)}`,
+    );
+    const reportPath = path.join(cfg.dataDir, 'phase2-thinking-report.md');
+    fs.writeFileSync(reportPath, thinkLines.join('\n'), 'utf8');
+    console.log(`\nRelatório salvo em: ${reportPath}`);
+    console.log(`Consumo desta execução: US$ ${microsToUsd(runDelta).toFixed(5)} | Acumulado Fase 2: US$ ${microsToUsd(totalAfter).toFixed(5)} / US$ ${maxUsd.toFixed(2)}`);
+    db.close();
+    return;
   }
 
   let candidateModels = (parseArg('models') ?? '')

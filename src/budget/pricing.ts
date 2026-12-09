@@ -12,6 +12,8 @@ export interface TokenUsage {
   inputTokens: number;
   audioInputTokens?: number;
   outputTokens: number;
+  /** Subset of `outputTokens` spent on internal reasoning (observability only; already included in `outputTokens`). */
+  thoughtsTokens?: number;
 }
 
 export class UnknownModelPriceError extends Error {

@@ -41,32 +41,37 @@ export function resolvePricingTable(overrides: PriceTable): PriceTable {
   return { ...DEFAULT_GEMINI_PRICING, ...overrides };
 }
 
+export type GeminiThinkingLevel = 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH';
+
 /**
  * Generation-aware thinkingConfig:
- * - Gemini 4 (`hydrogen`/`neon`/`carbon`): supports LOW/MEDIUM/HIGH/XHIGH (MINIMAL returns 400).
- * - Gemini 3.6/3.7/3.8 Flash: supports LOW/MEDIUM/HIGH (MINIMAL returns 400).
+ * - Gemini 4 (`hydrogen`/`neon`/`carbon`): supports LOW/MEDIUM/HIGH/XHIGH (MINIMAL returns 400 -> clamped to LOW).
+ * - Gemini 3.6/3.7/3.8 Flash: supports LOW/MEDIUM/HIGH (MINIMAL returns 400 -> clamped to LOW).
  * - Gemini 3.1/3.5 Flash-Lite & 3.5 Flash: supports MINIMAL/LOW/MEDIUM/HIGH.
  * - Gemini 2.5: uses integer thinkingBudget (0 disables thinking on Flash).
  */
 export function thinkingConfigFor(
   model: string,
   task: 'transcribe' | 'expand' | 'respond',
-): { thinkingBudget?: number; thinkingLevel?: 'MINIMAL' | 'LOW' } | undefined {
+  overrideLevel?: GeminiThinkingLevel | null,
+): { thinkingBudget?: number; thinkingLevel?: GeminiThinkingLevel } | undefined {
   const m = model.toLowerCase();
-  if (m.includes('gemini-4')) {
-    return { thinkingLevel: 'LOW' };
-  }
-  if (/gemini-3\.[6-9]-flash/.test(m)) {
-    return { thinkingLevel: 'LOW' };
+  const level = overrideLevel ?? undefined;
+
+  if (m.includes('gemini-4') || /gemini-3\.[6-9]-flash/.test(m)) {
+    const resolved: GeminiThinkingLevel = level && level !== 'MINIMAL' ? level : 'LOW';
+    return { thinkingLevel: resolved };
   }
   if (m.includes('gemini-3')) {
-    return { thinkingLevel: task === 'respond' ? 'LOW' : 'MINIMAL' };
+    return { thinkingLevel: level ?? (task === 'respond' ? 'LOW' : 'MINIMAL') };
   }
   if (m.includes('gemini-2.5-pro')) {
-    return { thinkingBudget: task === 'respond' ? 256 : 128 };
+    const map: Record<GeminiThinkingLevel, number> = { MINIMAL: 128, LOW: 256, MEDIUM: 1024, HIGH: 2048 };
+    return { thinkingBudget: level ? map[level] : task === 'respond' ? 256 : 128 };
   }
   if (m.includes('gemini-2.5')) {
-    return { thinkingBudget: 0 };
+    const map: Record<GeminiThinkingLevel, number> = { MINIMAL: 0, LOW: 0, MEDIUM: 512, HIGH: 1024 };
+    return { thinkingBudget: level ? map[level] : 0 };
   }
   return undefined;
 }

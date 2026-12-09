@@ -22,10 +22,10 @@ async function main(): Promise<void> {
   loadLocalEnv();
   const cfg = loadConfig({
     AUTHORIZED_NUMBERS: process.env['AUTHORIZED_NUMBERS'] || '5511999991111',
-    GEMINI_MODEL_FAST: process.env['GEMINI_MODEL_FAST'] || 'gemini-3.5-flash-lite',
     GEMINI_MODEL_SMART: process.env['GEMINI_MODEL_SMART'] || 'gemini-4-hydrogen',
     GEMINI_MODEL_TRANSCRIBE: process.env['GEMINI_MODEL_TRANSCRIBE'] || 'gemini-4-hydrogen',
-    GEMINI_MODEL_EXPAND: process.env['GEMINI_MODEL_EXPAND'] || 'gemini-3.5-flash-lite',
+    GEMINI_MODEL_EXPAND: process.env['GEMINI_MODEL_EXPAND'] || 'gemini-4-hydrogen',
+    GEMINI_THINKING_LEVEL: process.env['GEMINI_THINKING_LEVEL'] || 'low',
     ...process.env,
   });
 
@@ -38,7 +38,10 @@ async function main(): Promise<void> {
   const store = new Store(db);
   const pricing = resolvePricingTable(cfg.llm.pricing);
   const budget = new BudgetLedger(store, cfg.budget, pricing);
-  const llm = new GeminiLlmAdapter({ timeZone: cfg.timeZone });
+  const llm = new GeminiLlmAdapter({
+    timeZone: cfg.timeZone,
+    thinkingLevel: cfg.llm.thinkingLevel ? (cfg.llm.thinkingLevel.toUpperCase() as 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH') : null,
+  });
   const log = createLogger({ level: cfg.logLevel, logMessageContent: cfg.logMessageContent });
 
   const localAudios = new Map<string, { bytes: Uint8Array; mimeType: string }>();

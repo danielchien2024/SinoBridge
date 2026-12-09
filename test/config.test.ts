@@ -30,11 +30,13 @@ describe('config', () => {
     assert.equal(defaultDataDir({}, 'darwin', '/Users/u'), '/Users/u/Library/Application Support/SinoBridge');
   });
 
-  it('parses phone numbers and LIDs and defaults admins to authorizers when unset', () => {
+  it('parses phone numbers, LIDs, single-model fallback, and thinkingLevel', () => {
     const cfg = loadConfig(
       {
         AUTHORIZED_NUMBERS: '+55 (11) 99999-1111, 123456789@lid',
         GEMINI_API_KEY: 'dummy-not-stored',
+        GEMINI_MODEL_SMART: 'gemini-4-hydrogen',
+        GEMINI_THINKING_LEVEL: 'medium',
       },
       'linux',
       '/tmp',
@@ -43,6 +45,10 @@ describe('config', () => {
     assert.equal(cfg.authorizers.has('123456789@lid'), true);
     assert.equal(cfg.admins.size, 2);
     assert.equal(cfg.llm.hasApiKey, true);
+    assert.equal(cfg.llm.models.respond, 'gemini-4-hydrogen');
+    assert.equal(cfg.llm.models.transcribe, 'gemini-4-hydrogen');
+    assert.equal(cfg.llm.models.expand, 'gemini-4-hydrogen');
+    assert.equal(cfg.llm.thinkingLevel, 'medium');
     // Secret value itself must never appear in serialized config.
     assert.equal(JSON.stringify(cfg).includes('dummy-not-stored'), false);
   });
