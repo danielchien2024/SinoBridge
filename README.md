@@ -3,7 +3,7 @@
 **Intérprete conversacional bilíngue com memória contextual** (**português brasileiro ⇄ chinês simplificado**) para grupos comuns do WhatsApp. Ferramenta privada e de pequena escala voltada a comunicação objetiva e sem ruídos em grupos profissionais (despachantes aduaneiros, advogados, contadores, responsáveis técnicos) e grupos de amigos.
 
 > [!IMPORTANT]
-> Status: **Fase 2 (adaptador Gemini, prompts e benchmarks reais) validada na branch `feat/phase-2-gemini`**, aguardando aprovação antes do merge e da Fase 3. WhatsApp e Google Cloud ainda não foram conectados. Veja [ROADMAP.md](ROADMAP.md) e [docs/FASE2_AVALIACAO.md](docs/FASE2_AVALIACAO.md).
+> Status: **Fase 3 (adaptador WhatsApp Baileys v7 em modo silencioso) validada em teste real e ajustada em `feat/phase-3-whatsapp`**, aguardando revalidação pontual antes do merge e da Fase 4. Google Cloud segue bloqueado até aprovação da Fase 5. Veja [ROADMAP.md](ROADMAP.md) e [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Como funciona
 
@@ -11,7 +11,7 @@
 - **Tradução e transcrição integrais sob demanda:** `/t`, `/翻译`, `/transcrever` ou instruções explícitas em linguagem natural.
 - **Perguntas sobre o histórico:** responde no idioma de quem perguntou, citando o contexto recuperado, sem inventar informações.
 - **Continuidade natural:** responder a uma mensagem do próprio bot continua o assunto com o contexto anterior.
-- **Encaminhamentos no privado:** mensagens e áudios encaminhados no privado por pessoas autorizadas são explicados em português brasileiro (configurável via `DM_DEFAULT_LANG`).
+- **Encaminhamentos no privado (inclusive em lote):** mensagens e áudios encaminhados simultaneamente no privado por pessoas autorizadas são agrupados em janela curta (`FORWARD_BATCH_WINDOW_MS`) e explicados em conjunto em português brasileiro (configurável via `DM_DEFAULT_LANG`).
 - **Áudios passivos:** compreende também áudios não direcionados ao bot, transcrevendo uma única vez e reutilizando o texto sem acumular arquivos de mídia.
 - **Silêncio padrão e recusa de chamadas:** nunca fala sem ser chamado (0 tokens interativos) e recusa/ignora ligações e videochamadas.
 - **Autorização por presença:** qualquer grupo com pelo menos uma pessoa autorizadora fica ativo para todos os membros; sem autorizador, o serviço é interrompido e o grupo é abandonado após confirmação.
@@ -34,9 +34,10 @@ Detalhes em [ARCHITECTURE.md](ARCHITECTURE.md) e auditoria do projeto de referê
 
 ```powershell
 Copy-Item .env.example .env   # preencha localmente; nunca versione o .env
-npm install                   # instala apenas typescript e @types/node (Fase 1)
+npm install
 npm run typecheck
 npm test
+npm run start:shadow          # executa em modo silencioso (WA_SHADOW_MODE=true)
 ```
 
 Por padrão, os dados locais ficam em `%LOCALAPPDATA%\SinoBridge` no Windows (fora do OneDrive) e `~/.local/share/sinobridge` no Linux.

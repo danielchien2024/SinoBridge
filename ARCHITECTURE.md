@@ -1,6 +1,6 @@
 # Arquitetura do SinoBridge
 
-> Status: **Fases 0, 1 e 2 integradas em `main`; Fase 3 (adaptador WhatsApp Baileys v7 em modo silencioso) implementada em `feat/phase-3-whatsapp`, aguardando pareamento de teste e revisão.** Google Cloud segue bloqueado até aprovação da Fase 5.
+> Status: **Fases 0, 1 e 2 integradas em `main`; Fase 3 (adaptador WhatsApp Baileys v7 em modo silencioso) validada em teste real e ajustada em `feat/phase-3-whatsapp`, aguardando revalidação pontual.** Google Cloud segue bloqueado até aprovação da Fase 5.
 
 ## 1. Visão do produto e requisitos consolidados
 
@@ -33,8 +33,9 @@ flowchart LR
   ENG --> DB
   ENG -- "áudio passivo / sob demanda" --> TR["Transcriber\n(dedup em voo + uso único)"]
   ENG -- "sem gatilho" --> SIL["Silêncio (0 tokens)"]
-  ENG -- "gatilho determinístico" --> ABU["Rate limit\n(sem IA)"]
-  ABU --> RET["Retrieval seletivo\n(alvo + vizinhos + FTS + janela)"]
+  ENG -- "encaminhamentos em lote (DM)" --> BAT["Batching temporal\n(debounce por chat)"]
+  ENG -- "gatilho determinístico" --> RET["Retrieval seletivo\n(alvo + vizinhos + FTS + janela)"]
+  BAT --> RET
   RET --> DB
   TR --> BUD["BudgetLedger\n(reserva preventiva em SQLite)"]
   ENG --> BUD
@@ -51,10 +52,9 @@ src/
   domain/                    # código puro, sem I/O
     types.ts                 # tipos agnósticos de transporte e IA
     text.ts                  # detecção de idioma pt/zh (0 tokens), estimativa de tokens
-    identity.ts              # normalização JID/LID/telefone
+    identity.ts              # normalização JID/LID/telefone + variante segura de 9º dígito BR
     authorization.ts         # regra pura de acesso por presença (autorizado/não/incerto)
     interaction.ts           # classificação determinística de gatilhos e idioma de resposta
-    abuse.ts                 # controle determinístico de taxa (cooldown e teto/hora)
   memory/                    # persistência e busca (node:sqlite)
     database.ts              # WAL, PRAGMAs, transações BEGIN IMMEDIATE, migrações
     migrations.ts            # esquema versionado (PRAGMA user_version)
@@ -110,7 +110,7 @@ Reavaliação frente aos requisitos consolidados (grupos comuns, áudios, metada
 
 - **Decisão:** manter **Baileys v7** (`baileys@7.2.0`, versão fixa, nunca autoatualizar) + `qrcode-terminal@0.12.0` (0 dependências transitivas) isolados atrás de `WhatsAppPort`:
   - **Sessão isolada em `node:sqlite` (`<DATA_DIR>/wa-session.db`):** substitui `useMultiFileAuthState` sem exigir binários nativos (`better-sqlite3`), evita contenção de escrita com `sinobridge.db` e separa chaves criptográficas Signal dos backups de memória.
-  - **Zero arquivos de mídia em disco:** `InMemoryMediaCache` mantém o envelope `WAMessage` em memória com TTL e limite de itens apenas até o download do áudio para transcrição, descartando-o logo em seguida.
+  - **Zero arquivos de mídia em disco:** `InMemoryMediaCache` mantém o envelope `WAMessage` em memória com TTL (30 min) e limite de itens enquanto o áudio está pendente ou aguardando retry (ex.: HTTP 503 transitório), descartando-o via `releaseMedia()` assim que a transcrição conclui ou falha terminalmente.
   - **Modo silencioso/sombra (`WA_SHADOW_MODE=true` por padrão na Fase 3):** executa todo o ciclo real (conexão, autorização por presença, mapeamento LID↔telefone, transcrição passiva, recusa de chamadas e captura offline sem resposta), bloqueando qualquer envio acidental ao WhatsApp.
   - Se durante o teste real da Fase 3 o Baileys v7 apresentar instabilidade de sessão ou LID, troca-se apenas `src/whatsapp/` para uma ponte **Whatsmeow** sem tocar o núcleo.
 
@@ -119,9 +119,9 @@ Reavaliação frente aos requisitos consolidados (grupos comuns, áudios, metada
   - **Grupo com ≥ 1 autorizador confirmado** → `active` (todos os membros podem interagir).
   - **Incerteza** (metadados indisponíveis, lista vazia ou participantes com LID não resolvido sem nenhum autorizador confirmado) → `suspended` (interrompe processamento; **nunca** abandona o grupo por incerteza).
   - **Sem autorizador** (todos os participantes não-bot resolvidos e nenhum autorizador) → `pending_leave` com prazo `LEAVE_CONFIRM_DELAY_MS` (padrão 10 min); após o prazo, realiza nova consulta fresca de participantes e só chama `leaveGroup` se continuar confirmado não autorizado.
-  - **Saída da última autorizadora** (`group-participants.update`) e **reconexão** reavaliam imediatamente e interrompem o serviço naquele grupo.
-  - **Privado (DM):** mensagens de não autorizados são ignoradas antes de qualquer armazenamento; apenas `ADMIN_NUMBERS` (subconjunto de `AUTHORIZED_NUMBERS`) executam comandos administrativos (`/status`, `/pausar`, `/retomar`).
-  - Mapeamentos `LID ↔ telefone` são persistidos na tabela `identity_links` para sobreviver a reinícios e reconexões.
+  - **Saída da última autorizadora e consistência imediata:** eventos `group-participants.update` de mudança de membros (`remove`, `add`, `modify`) são serializados por grupo em `AuthService` (eventos `promote`/`demote` são ignorados por não alterarem membros). Em `remove`, os identificadores removidos são filtrados por uma janela curta (15s) caso o `groupMetadata` do WhatsApp ainda retorne dados obsoletos por consistência eventual, interrompendo **imediatamente** ingestão e respostas — o prazo `LEAVE_CONFIRM_DELAY_MS` (10 min) aplica-se exclusivamente à saída automática (`leaveGroup`), que sempre revalida com `groupMetadata` fresco. Além disso, o cache de status `active` possui TTL de revalidação de 2 minutos como proteção adicional contra eventos perdidos.
+  - **Privado (DM):** mensagens de não autorizados são ignoradas antes de qualquer armazenamento; apenas `ADMIN_NUMBERS` (subconjunto de `AUTHORIZED_NUMBERS`) executam comandos administrativos (`/status`, `/pausar`, `/retomar`). Não há cooldown nem limites horários artificiais por usuário/grupo (controle de gastos e concorrência permanecem no `BudgetLedger` e na fila do `Transcriber`).
+  - **Identidade LID ↔ telefone e 9º dígito brasileiro:** mapeamentos `LID ↔ telefone` são aprendidos de eventos Baileys e do store local `signalRepository.lidMapping` (sem chamadas extras de rede) e persistidos em `identity_links`. Para mitigar a convenção legada do WhatsApp em contas brasileiras sem o 9º dígito (`55 + DDD + 8 dígitos`), `brazilianMobileAlternate()` aceita equivalência **estritamente** para celulares brasileiros na faixa ANATEL `[6–9]` após o 9 (`55 + DDD(11–99) + 9? + [6–9]XXXXXXX`), onde não existe assinante distinto de 8 dígitos — nunca aplicando equivalência a telefones fixos (`[2–5]`), celulares `9[0–5]` ou outros países.
 
 ### ADR-005 — Persistência e busca bilíngue (`node:sqlite` + FTS5 com Han espaçado)
 - **Decisão:** SQLite embutido (`node:sqlite`, SQLite 3.54.1, modo WAL, zero binários nativos) com migrações versionadas (`PRAGMA user_version`) e deduplicação por `UNIQUE(chat_id, wa_id)`.
@@ -134,8 +134,8 @@ Reavaliação frente aos requisitos consolidados (grupos comuns, áudios, metada
 - **Decisão:** nenhuma chamada de IA decide gatilhos ou autorização.
   - **Grupos:** responde apenas a `@menção`, resposta a mensagem do bot (`continue`) ou comando `/` (`/t`, `/翻译`, `/transcrever`, `/e`, `/p`, `/问`…). Qualquer outra mensagem é apenas armazenada em silêncio (0 tokens interativos).
   - **Menção isolada:** intenção `explain` sobre a mensagem citada ou a mensagem relevante anterior de outro participante.
-  - **Privado autorizado:** encaminhamentos, áudios e textos em idioma estrangeiro disparam `explain` no idioma `DM_DEFAULT_LANG` (padrão `pt`). Encaminhamentos nunca acionam comandos administrativos por acidente.
-  - **Transcrição única e reutilizável:** áudios são transcritos uma vez (passivamente em `eager` ou sob demanda em `lazy`), com deduplicação de execuções simultâneas (`inFlight`), deduplicação por hash de conteúdo (`SHA-256` em `audio_sha256` para áudios encaminhados/repetidos) e remoção de `media_ref` após concluir. Pedidos puros de `/transcrever` reutilizam a transcrição salva com **0 tokens adicionais**.
+  - **Privado autorizado e encaminhamento em lote:** encaminhamentos, áudios e textos em idioma estrangeiro disparam `explain` no idioma `DM_DEFAULT_LANG` (padrão `pt`). Múltiplos encaminhamentos simultâneos (textos e/ou áudios) no mesmo privado são agrupados por debounce configurável (`FORWARD_BATCH_WINDOW_MS`, padrão 2,5s; teto de 10 itens / 12s) em uma única chamada ao Gemini (`<TARGET_MESSAGES>`), inclusive acoplando uma instrução enviada logo em seguida — preservando pedidos independentes, comandos explícitos, isolamento entre conversas e silêncio padrão nos grupos. Encaminhamentos nunca acionam comandos administrativos por acidente.
+  - **Transcrição única, reutilizável e resiliente a 503:** áudios são transcritos uma vez (passivamente em `eager` ou sob demanda em `lazy`), com deduplicação de execuções simultâneas (`inFlight`), deduplicação por hash de conteúdo (`SHA-256` em `audio_sha256` para áudios encaminhados/repetidos), retry com backoff persistido (`transcript_next_retry_at`, migração v3: 30s / 90s / 180s) mantendo a mídia em `InMemoryMediaCache` até concluir ou falhar terminalmente, e limpeza imediata de `media_ref` e cache ao finalizar. Pedidos puros de `/transcrever` reutilizam a transcrição salva com **0 tokens adicionais**.
   - **Idioma de resposta e ambiguidade:** instruções explícitas de idioma (`"responda em chinês"`, `"用葡语解释"`) prevalecem sobre a detecção automática; mensagens encaminhadas não alteram o perfil linguístico do solicitante (`participant_profiles`); menções isoladas após múltiplos remetentes recentes sinalizam `ambiguousTarget` ao modelo para resposta cuidadosa sem inventar contexto.
   - **Eficiência da expansão bilíngue:** `expandQuery` só é chamado quando o histórico do chat ultrapassa a janela recente (`HISTORY_WINDOW_MESSAGES`), evitando chamadas extras redundantes quando todas as mensagens já estão no contexto.
 

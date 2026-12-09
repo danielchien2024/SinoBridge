@@ -48,7 +48,7 @@ Cada fase só começa após **aprovação explícita** do responsável pelo proj
 - [x] Validação ponta a ponta (`SinoBridgeEngine` + SQLite + `GeminiLlmAdapter`) com 2 áudios reais do WhatsApp (pt-BR e zh-Hans)
 - [x] Relatório consolidado em [docs/FASE2_AVALIACAO.md](docs/FASE2_AVALIACAO.md) integrado em `main` (`64547b4`)
 
-## Fase 3 — Adaptador WhatsApp em modo silencioso 🔄 (implementada em `feat/phase-3-whatsapp`, aguardando pareamento real)
+## Fase 3 — Adaptador WhatsApp em modo silencioso 🔄 (testada em modo sombra + ajustes aplicados em `feat/phase-3-whatsapp`)
 
 - [x] Refinamentos pós-revisão da Fase 2: tratamento de respostas truncadas (`MAX_TOKENS` com retry + aviso localizado), coerência única `effectiveMaxOutputTokens()` entre reserva e geração, e documentação de `GEMINI_THINKING_LEVEL` por operação
 - [x] Estratégia de memória contextual de longo prazo documentada (ADR-009, para validação na Fase 4)
@@ -56,7 +56,8 @@ Cada fase só começa após **aprovação explícita** do responsável pelo proj
 - [x] `createSqliteAuthState` sobre `node:sqlite` (`<DATA_DIR>/wa-session.db`, isolado de `sinobridge.db`, sem `useMultiFileAuthState` nem addons nativos)
 - [x] `normalize.ts` (mensagens, wrappers ephemeral/viewOnce, áudios, citações, menções, encaminhamentos, LID + `participantAlt`/`remoteJidAlt`, participantes e chamadas) e `InMemoryMediaCache` (zero mídias em disco)
 - [x] `BaileysAdapter` + `src/main.ts` (`npm run start:shadow`): modo silencioso (`WA_SHADOW_MODE=true`), QR no terminal ou código de 8 dígitos (`WA_PAIRING_NUMBER`), reconexão exponencial com guarda contra sockets concorrentes, coleta de `LID ↔ telefone`, recusa de chamadas e testes offline completos
-- [ ] **Pendente (requer pareamento da conta dedicada):** validação real em modo silencioso em grupo de teste (conexão, reconexão, ingestão de texto/áudio, presença/LIDs, recusa de chamadas e saída confirmada de grupo sem autorizador)
+- [x] Ajustes pós-teste real: correção da revogação imediata de autorização por presença (serialização, filtro anti-`groupMetadata` obsoleto, ignorar `promote`/`demote`, TTL de 2 min), remoção de cooldown/tetos horários por usuário e grupo, agrupamento temporal de encaminhamentos múltiplos no privado (`FORWARD_BATCH_WINDOW_MS`), recuperação de transcrições após HTTP 503 (retenção de cache até conclusão + backoff persistido na migração v3) e equivalência segura do 9º dígito brasileiro + consulta local `signalRepository.lidMapping`
+- [ ] **Pendente (revalidação pontual no WhatsApp real):** confirmar saída do último autorizador cessando ingestão/respostas imediatamente, lote de múltiplos encaminhamentos no privado, recuperação de áudio após indisponibilidade temporária e reconhecimento automático do número brasileiro com/sem 9º dígito
 
 **Critérios de aceitação da Fase 3**
 - `npm run typecheck` e `npm test` passam 100% offline cobrindo `auth-store`, `normalize`, `media-cache`, `BaileysAdapter` e refinamentos de truncamento/orçamento.
@@ -68,7 +69,7 @@ Cada fase só começa após **aprovação explícita** do responsável pelo proj
 ## Fase 4 — Experiência completa em grupos/privado e memória de longo prazo (aguardando aprovação)
 
 - Ativação das respostas interativas (`WA_SHADOW_MODE=false`) em grupos autorizados e encaminhamentos no privado
-- Ajuste fino de prompts, formato adaptativo de resposta, citações de autor/data e limites de abuso com tráfego real
+- Ajuste fino de prompts, formato adaptativo de resposta e citações de autor/data com tráfego real
 - Validação e implementação incremental da memória contextual de longo prazo (ADR-009: consolidação espaçada de decisões vigentes/substituídas, responsáveis, prazos e pendências com rastreabilidade e uso seletivo de `thinkingLevel=MEDIUM` apenas na consolidação)
 - Avaliação empírica da recuperação (decisão baseada em dados sobre necessidade ou não de busca semântica/embeddings)
 
