@@ -66,6 +66,10 @@ export interface RespondInput {
   quotedFallbackText: string | null;
   /** True when the requested target message/audio could not be recovered locally. */
   targetUnavailable: boolean;
+  /** True when target was inferred from an unquoted lone mention (`previous`), not explicitly quoted. */
+  targetImplicit: boolean;
+  /** True when an unquoted lone mention followed recent messages from >= 2 different senders. */
+  ambiguousTarget: boolean;
   context: readonly StoredMessage[];
   model: string;
   maxOutputTokens: number;

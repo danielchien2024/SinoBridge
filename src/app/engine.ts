@@ -179,7 +179,8 @@ export class SinoBridgeEngine {
     );
 
     if (!inserted.inserted) return { status: 'duplicate', messageId: inserted.id };
-    if (lang !== 'und') this.store.bumpLang(senderId, msg.senderName ?? null, lang, now);
+    // Never let forwarded messages corrupt the sender's own language preference.
+    if (!msg.isForwarded && lang !== 'und') this.store.bumpLang(senderId, msg.senderName ?? null, lang, now);
 
     const interaction = classifyInteraction(msg, {
       bot: this.wa.getBotIdentity(),
@@ -288,7 +289,13 @@ export class SinoBridgeEngine {
 
     // 2. Resolve target message & prior continuation sources.
     let target = this.resolveTarget(msg.chatId, triggerMessage, senderId, targetRef);
-    const targetUnavailable = targetRef.kind === 'quoted' && target === null;
+    const targetImplicit = targetRef.kind === 'previous';
+    const targetUnavailable = (targetRef.kind === 'quoted' || targetRef.kind === 'previous') && target === null;
+    const ambiguousTarget =
+      targetImplicit &&
+      target !== null &&
+      this.store.recentOtherSenders(msg.chatId, triggerMessage.id, senderId, triggerMessage.timestamp - 120_000).length >= 2;
+    let requestAdmitted = false;
     let priorSourceIds: number[] = [];
     if (intent === 'continue' && triggerMessage.quotedWaId) {
       const quotedBotMsg = this.store.getMessageByWaId(msg.chatId, triggerMessage.quotedWaId);
@@ -334,6 +341,7 @@ export class SinoBridgeEngine {
       } else {
         const tr = await this.transcriber.ensureTranscribed(target.id);
         target = tr.message ?? target;
+        if (tr.status === 'done') requestAdmitted = true;
         if (tr.status === 'deferred_budget' && tr.budgetReason) {
           const lang = resolveResponseLang({
             instruction,
@@ -393,16 +401,18 @@ export class SinoBridgeEngine {
       return { status: 'replied', requestId, responseWaId: sent.waId, responseLang, sources: [target.id], costMicros: 0 };
     }
 
-    // 5. Optional cross-language query expansion (best-effort, budgeted) when chat has prior history.
+    // 5. Optional cross-language query expansion (only when chat history exceeds the recent window).
     let expandedTerms: string[] = [];
     let totalCostMicros = 0;
-    const hasHistory = this.store.recentBefore(msg.chatId, triggerMessage.id, 1).length > 0;
-    const needsExpansion = hasHistory && (intent === 'ask' || intent === 'explain' || intent === 'continue') && this.config.llm.models.expand !== '';
+    const exceedsRecentWindow = this.store.countMessages(msg.chatId) > this.config.retrieval.recentMessages + 1;
+    const needsExpansion =
+      exceedsRecentWindow && (intent === 'ask' || intent === 'explain' || intent === 'continue') && this.config.llm.models.expand !== '';
     const expandSeed = [instruction, target?.text ?? target?.transcript ?? ''].filter(Boolean).join(' ').trim();
     if (needsExpansion && expandSeed) {
-      const exp = await this.tryExpandQuery(expandSeed, responseLang, requestId);
+      const exp = await this.tryExpandQuery(expandSeed, responseLang, requestId, requestAdmitted);
       expandedTerms = exp.terms;
       totalCostMicros += exp.costMicros;
+      if (exp.admitted) requestAdmitted = true;
     }
 
     // 6. Selective context retrieval (isolated to chatId, capped by token budget, traceable).
@@ -417,6 +427,7 @@ export class SinoBridgeEngine {
     });
 
     // 7. Call LLM with preventive budget reservation & bounded retries.
+    // Once a direct request has started (admitted), continuation steps & retries complete without mid-flight cutoff.
     const model = this.config.llm.models.respond;
     const estimatedInput =
       this.config.llm.promptOverheadTokens + ctx.estimatedTokens + estimateTokens(instruction) + estimateTokens(triggerMessage.quotedText);
@@ -429,6 +440,7 @@ export class SinoBridgeEngine {
           task: 'respond',
           model,
           passive: false,
+          continuation: requestAdmitted || attempt > 1,
           estimate: { inputTokens: estimatedInput, outputTokens: this.config.llm.maxOutputTokens },
           ref: `req:${requestId}#${attempt}`,
           now: this.clock.now(),
@@ -448,6 +460,7 @@ export class SinoBridgeEngine {
         );
         return { status: 'denied', requestId, reason: reservation.reason };
       }
+      requestAdmitted = true;
 
       try {
         const out = await this.llm.respond({
@@ -461,6 +474,8 @@ export class SinoBridgeEngine {
           target,
           quotedFallbackText: target === null ? triggerMessage.quotedText : null,
           targetUnavailable,
+          targetImplicit,
+          ambiguousTarget,
           context: ctx.messages,
           model,
           maxOutputTokens: this.config.llm.maxOutputTokens,
@@ -545,7 +560,12 @@ export class SinoBridgeEngine {
     return this.store.findPreviousRelevant(chatId, trigger.id, senderId);
   }
 
-  private async tryExpandQuery(text: string, lang: Lang, requestId: number): Promise<{ terms: string[]; costMicros: number }> {
+  private async tryExpandQuery(
+    text: string,
+    lang: Lang,
+    requestId: number,
+    continuation: boolean,
+  ): Promise<{ terms: string[]; costMicros: number; admitted: boolean }> {
     const model = this.config.llm.models.expand;
     let reservation;
     try {
@@ -553,29 +573,30 @@ export class SinoBridgeEngine {
         task: 'expand',
         model,
         passive: false,
+        continuation,
         estimate: { inputTokens: estimateTokens(text) + 150, outputTokens: 128 },
         ref: `exp:${requestId}`,
         now: this.clock.now(),
       });
     } catch {
-      return { terms: [], costMicros: 0 };
+      return { terms: [], costMicros: 0, admitted: false };
     }
-    if (!reservation.ok) return { terms: [], costMicros: 0 };
+    if (!reservation.ok) return { terms: [], costMicros: 0, admitted: false };
 
     try {
       const out = await this.llm.expandQuery({ text, lang, model, maxOutputTokens: 128 });
       const settled = this.budget.settle(reservation.id, model, out.usage, this.clock.now());
       if (settled.monthlyAlertTriggered) await this.notifyAdminsMonthlyAlert(settled.snapshot);
-      return { terms: out.terms, costMicros: settled.actualMicros };
+      return { terms: out.terms, costMicros: settled.actualMicros, admitted: true };
     } catch (err) {
       const possiblyBilled = err instanceof LlmError ? err.possiblyBilled : true;
       if (possiblyBilled) {
         const settled = this.budget.settleUnknown(reservation.id, this.clock.now());
         if (settled.monthlyAlertTriggered) await this.notifyAdminsMonthlyAlert(settled.snapshot);
-        return { terms: [], costMicros: settled.actualMicros };
+        return { terms: [], costMicros: settled.actualMicros, admitted: true };
       }
       this.budget.release(reservation.id, this.clock.now());
-      return { terms: [], costMicros: 0 };
+      return { terms: [], costMicros: 0, admitted: false };
     }
   }
 

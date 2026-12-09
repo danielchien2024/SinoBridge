@@ -21,7 +21,7 @@ export { detectLang, hasHan, countHan, otherLang, estimateTokens, fold, truncate
 export { normalizeJid, isGroupJid, isLidJid, isPhoneJid, normalizePhone, phoneFromJid, phoneJid, jidUser, refIds } from './domain/identity.ts';
 export { evaluateGroupAccess, isAuthorizer } from './domain/authorization.ts';
 export type { GroupAccess, ResolvedPerson } from './domain/authorization.ts';
-export { classifyInteraction, resolveResponseLang } from './domain/interaction.ts';
+export { classifyInteraction, explicitResponseLang, resolveResponseLang } from './domain/interaction.ts';
 export type { BotIdentity, ClassifyOptions, Interaction, LangProfile, ResponseLangInput } from './domain/interaction.ts';
 export { checkRate } from './domain/abuse.ts';
 export type { RateDecision, RateLimits, RateState } from './domain/abuse.ts';

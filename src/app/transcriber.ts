@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { BudgetDenyReason, BudgetLedger, BudgetSnapshot } from '../budget/ledger.ts';
 import type { Config } from '../config.ts';
 import { detectLang } from '../domain/text.ts';
@@ -177,6 +178,19 @@ export class Transcriber {
       return { message: this.store.getMessage(msg.id), status: 'unavailable' };
     }
 
+    // Content-hash deduplication: reuse prior transcript for identical audio bytes at 0 cost.
+    const audioSha256 = createHash('sha256').update(payload.bytes).digest('hex');
+    const cached = this.store.findTranscriptByAudioHash(audioSha256);
+    if (cached) {
+      this.budget.release(reservation.id, this.clock.now());
+      this.store.completeTranscript(msg.id, cached.transcript, cached.lang, cached.model, audioSha256);
+      if (!msg.isForwarded && cached.lang !== 'und') {
+        this.store.bumpLang(msg.senderId, msg.senderName, cached.lang, this.clock.now());
+      }
+      this.log.info('transcribe.reused_hash', { messageId: msg.id, chatId: msg.chatId, lang: cached.lang });
+      return { message: this.store.getMessage(msg.id), status: 'done' };
+    }
+
     try {
       const out = await this.llm.transcribe({
         audio: payload.bytes,
@@ -186,8 +200,10 @@ export class Transcriber {
       });
       const settled = this.budget.settle(reservation.id, model, out.usage, this.clock.now());
       const lang = out.lang === 'und' ? detectLang(out.text) : out.lang;
-      this.store.completeTranscript(msg.id, out.text, lang, model);
-      if (lang !== 'und') this.store.bumpLang(msg.senderId, msg.senderName, lang, this.clock.now());
+      this.store.completeTranscript(msg.id, out.text, lang, model, audioSha256);
+      if (!msg.isForwarded && lang !== 'und') {
+        this.store.bumpLang(msg.senderId, msg.senderName, lang, this.clock.now());
+      }
       this.log.info('transcribe.done', {
         messageId: msg.id,
         chatId: msg.chatId,

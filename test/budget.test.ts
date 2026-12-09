@@ -66,7 +66,7 @@ describe('budget ledger', () => {
     assert.equal(snap.activeReservations, 0);
   });
 
-  it('triggers monthly alert once at $15 and enforces monthly limit ($20) over daily limit', () => {
+  it('triggers monthly alert once at $15, allows started work to finish, and blocks new tasks once monthly limit ($20) is reached', () => {
     const store = new Store(openDatabase(':memory:'));
     const ledger = new BudgetLedger(
       store,
@@ -93,19 +93,30 @@ describe('budget ledger', () => {
     assert.equal(r10.ok, true);
     if (r10.ok) ledger.settle(r10.id, 'unit-model', { inputTokens: 1_500_000, outputTokens: 0 }, day10);
 
-    // Day 11: fresh daily limit ($2), but only $0.50 remains in the month -> $0.60 denied by monthly_limit!
+    // Day 11: fresh daily limit ($2), only $0.50 remains in the month.
+    // Passive work of $0.60 is strictly blocked so it cannot cross the monthly cap.
     const day11 = Date.parse('2026-12-11T12:00:00Z');
     const snap11 = ledger.snapshot(day11);
     assert.equal(snap11.daySpentMicros, 0);
     assert.equal(snap11.effectiveDailyRemainingMicros, usdToMicros(0.5));
 
-    const blocked = ledger.reserve({ task: 'respond', model: 'unit-model', passive: false, estimate: { inputTokens: 600_000, outputTokens: 0 }, now: day11 });
+    const passiveBlocked = ledger.reserve({ task: 'transcribe', model: 'unit-model', passive: true, estimate: { inputTokens: 600_000, outputTokens: 0 }, now: day11 });
+    assert.equal(passiveBlocked.ok, false);
+    if (!passiveBlocked.ok) assert.equal(passiveBlocked.reason, 'monthly_limit');
+
+    // Direct request starting strictly below $20 ($19.50 < $20.00) is allowed to complete (small overrun accepted).
+    const directStart = ledger.reserve({ task: 'respond', model: 'unit-model', passive: false, estimate: { inputTokens: 600_000, outputTokens: 0 }, now: day11 });
+    assert.equal(directStart.ok, true);
+    // Continuation step of an already-started request is never interrupted mid-flight.
+    const cont = ledger.reserve({ task: 'respond', model: 'unit-model', passive: false, continuation: true, estimate: { inputTokens: 100_000, outputTokens: 0 }, now: day11 });
+    assert.equal(cont.ok, true);
+    if (directStart.ok) ledger.settle(directStart.id, 'unit-model', { inputTokens: 600_000, outputTokens: 0 }, day11);
+    if (cont.ok) ledger.release(cont.id, day11);
+
+    // Now month is at $20.10 >= $20.00 -> any new direct request is blocked by monthly_limit (even with $1.40 left in daily limit!).
+    const blocked = ledger.reserve({ task: 'respond', model: 'unit-model', passive: false, estimate: { inputTokens: 100_000, outputTokens: 0 }, now: day11 });
     assert.equal(blocked.ok, false);
     if (!blocked.ok) assert.equal(blocked.reason, 'monthly_limit');
-
-    // $0.50 fits exactly.
-    const ok = ledger.reserve({ task: 'respond', model: 'unit-model', passive: false, estimate: { inputTokens: 500_000, outputTokens: 0 }, now: day11 });
-    assert.equal(ok.ok, true);
   });
 
   it('conservatively settles stale reservations on crash recovery and respects billing time zone', () => {

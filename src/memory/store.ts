@@ -348,13 +348,43 @@ export class Store {
     return r ? toMessage(r) : null;
   }
 
-  /** Stores the transcript, drops the media reference and reindexes. */
-  completeTranscript(id: number, transcript: string, lang: DetectedLang, model: string): void {
+  /** Total non-bot + bot messages persisted in a chat (used to skip redundant FTS expansion). */
+  countMessages(chatId: string): number {
+    return Number(this.get('SELECT COUNT(*) AS c FROM messages WHERE chat_id = ?', chatId)?.['c'] ?? 0);
+  }
+
+  /** Recent non-bot messages from other senders within a short window before `beforeId` (ambiguity check). */
+  recentOtherSenders(chatId: string, beforeId: number, excludeSenderId: string, sinceTs: number): string[] {
+    return this.all(
+      `SELECT DISTINCT sender_id FROM messages
+       WHERE chat_id = ? AND id < ? AND is_bot = 0 AND sender_id <> ? AND ts >= ?`,
+      chatId, beforeId, excludeSenderId, sinceTs,
+    ).map((r) => String(r['sender_id']));
+  }
+
+  /** Looks up an already-completed transcript for an identical audio content hash (SHA-256). */
+  findTranscriptByAudioHash(sha256: string): { transcript: string; lang: DetectedLang; model: string } | null {
+    const r = this.get(
+      `SELECT transcript, transcript_lang, transcript_model FROM messages
+       WHERE audio_sha256 = ? AND transcript_status = 'done' AND transcript IS NOT NULL
+       ORDER BY id DESC LIMIT 1`,
+      sha256,
+    );
+    if (!r) return null;
+    return {
+      transcript: String(r['transcript']),
+      lang: (s(r['transcript_lang']) as DetectedLang | null) ?? 'und',
+      model: s(r['transcript_model']) ?? 'reused',
+    };
+  }
+
+  /** Stores the transcript, optional audio content hash, drops media_ref, and reindexes. */
+  completeTranscript(id: number, transcript: string, lang: DetectedLang, model: string, audioSha256?: string): void {
     transaction(this.db, () => {
       this.run(
-        `UPDATE messages SET transcript = ?, transcript_lang = ?, transcript_model = ?, transcript_status = 'done',
-           transcript_claimed_at = NULL, media_ref = NULL WHERE id = ?`,
-        transcript, lang, model, id,
+        `UPDATE messages SET transcript = ?, transcript_lang = ?, transcript_model = ?, audio_sha256 = COALESCE(?, audio_sha256),
+           transcript_status = 'done', transcript_claimed_at = NULL, media_ref = NULL WHERE id = ?`,
+        transcript, lang, model, audioSha256 ?? null, id,
       );
       this.reindex(id);
     });

@@ -173,12 +173,43 @@ export interface ResponseLangInput {
   targetLang: Lang | 'und' | null;
 }
 
+const PT_REPORTED_SPEECH = /\b(disse|falou|escreveu|mandou|enviou|como\s+(se\s+)?diz)\b[^.?!]{0,30}\b(em|no)\s+(chines|mandarim|portugues|pt(?:-br)?|zh)\b/u;
+const EXPLICIT_ZH_PT = /\b(respond\w*|explic\w*|traduz\w*|fal\w*|escrev\w*|resum\w*|diz|diga|pode\s+\w+)?\s*(em|para|pro|pra)\s+(chines|mandarim|zh(?:-cn|-hans)?)\b/u;
+const EXPLICIT_PT_PT = /\b(respond\w*|explic\w*|traduz\w*|fal\w*|escrev\w*|resum\w*|diz|diga|pode\s+\w+)?\s*(em|para|pro|pra)\s+(portugues|pt(?:-br)?)\b/u;
+const EXPLICIT_ZH_CN = /(?:用|以|翻成|翻译成|换成|改为|转成)(?:简体)?(?:中文|汉语|普通话)/u;
+const EXPLICIT_PT_CN = /(?:用|以|翻成|翻译成|换成|改为|转成)(?:巴西)?(?:葡语|葡萄牙语|葡文)/u;
+
 /**
- * Response language: explicit instruction language > (DM default | requester's
- * habitual language) > opposite of the target message language > pt.
+ * Detects explicit output-language instructions (e.g. "responda em chinês", "用葡语解释"),
+ * ignoring reported-speech mentions like "o que ele falou em chinês?".
+ */
+export function explicitResponseLang(instruction: string): Lang | null {
+  const raw = instruction.trim();
+  if (!raw) return null;
+  if (EXPLICIT_PT_CN.test(raw)) return 'pt';
+  if (EXPLICIT_ZH_CN.test(raw)) return 'zh';
+  const f = fold(raw);
+  if (PT_REPORTED_SPEECH.test(f)) return null;
+  const zhMatch = EXPLICIT_ZH_PT.exec(f);
+  const ptMatch = EXPLICIT_PT_PT.exec(f);
+  if (zhMatch && ptMatch) return zhMatch.index > ptMatch.index ? 'zh' : 'pt';
+  if (zhMatch) return 'zh';
+  if (ptMatch) return 'pt';
+  return null;
+}
+
+/**
+ * Response language priority:
+ * 1. Explicit output-language directive ("responda em chinês", "用葡语解释")
+ * 2. Language of the instruction itself
+ * 3. DM default (`dmLang`) or requester's habitual language (groups)
+ * 4. Opposite of target message language
+ * 5. Default `pt`
  */
 export function resolveResponseLang(input: ResponseLangInput): Lang {
   const text = input.instruction.trim();
+  const explicit = explicitResponseLang(text);
+  if (explicit) return explicit;
   const instructionLang = detectLang(text);
   const meaningful = hasHan(text) || text.replace(/[^\p{L}]/gu, '').length >= 3;
   if (meaningful && instructionLang !== 'und') return instructionLang;

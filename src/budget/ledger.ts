@@ -32,6 +32,13 @@ export interface ReserveInput {
   task: 'transcribe' | 'expand' | 'respond';
   model: string;
   passive: boolean;
+  /**
+   * True when continuing an already-admitted direct request (e.g. respond after
+   * on-demand transcription, or a bounded retry). Continuation steps are allowed
+   * to complete so in-flight work is never interrupted mid-way, while still
+   * recording spend accurately so new tasks stop once the cap is reached.
+   */
+  continuation?: boolean;
   estimate: TokenUsage;
   ref?: string;
   now: number;
@@ -136,15 +143,32 @@ export class BudgetLedger {
 
     return transaction(this.db, () => {
       const snap = this.snapshotFor(day, month);
-      // Monthly limit takes strict precedence over daily limit.
-      if (snap.monthSpentMicros + reservedMicros > snap.monthlyLimitMicros) {
-        return { ok: false, reason: 'monthly_limit', reservedMicros, snapshot: snap };
-      }
-      if (snap.daySpentMicros + reservedMicros > snap.dailyLimitMicros) {
-        return { ok: false, reason: 'daily_limit', reservedMicros, snapshot: snap };
-      }
-      if (input.passive && snap.passiveDaySpentMicros + reservedMicros > snap.passiveDailyLimitMicros) {
-        return { ok: false, reason: 'passive_daily_limit', reservedMicros, snapshot: snap };
+      const isContinuation = input.continuation === true && !input.passive;
+
+      if (!isContinuation) {
+        if (input.passive) {
+          // Passive background work stops strictly before touching direct-request headroom or caps.
+          if (snap.monthSpentMicros >= snap.monthlyLimitMicros || snap.monthSpentMicros + reservedMicros > snap.monthlyLimitMicros) {
+            return { ok: false, reason: 'monthly_limit', reservedMicros, snapshot: snap };
+          }
+          if (snap.daySpentMicros >= snap.dailyLimitMicros || snap.daySpentMicros + reservedMicros > snap.dailyLimitMicros) {
+            return { ok: false, reason: 'daily_limit', reservedMicros, snapshot: snap };
+          }
+          if (snap.passiveDaySpentMicros + reservedMicros > snap.passiveDailyLimitMicros) {
+            return { ok: false, reason: 'passive_daily_limit', reservedMicros, snapshot: snap };
+          }
+        } else {
+          // Direct user requests: block once cap is already reached (monthly overrides daily).
+          // A task starting strictly below the cap is allowed to complete even if its
+          // worst-case estimate slightly exceeds the boundary; its reservation immediately
+          // blocks subsequent concurrent tasks.
+          if (snap.monthSpentMicros >= snap.monthlyLimitMicros) {
+            return { ok: false, reason: 'monthly_limit', reservedMicros, snapshot: snap };
+          }
+          if (snap.daySpentMicros >= snap.dailyLimitMicros) {
+            return { ok: false, reason: 'daily_limit', reservedMicros, snapshot: snap };
+          }
+        }
       }
 
       const r = this.db

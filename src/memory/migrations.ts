@@ -119,4 +119,12 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       CREATE INDEX idx_budget_reserved ON budget_ledger (status, created_at) WHERE status = 'reserved';
     `,
   },
+  {
+    version: 2,
+    sql: `
+      ALTER TABLE messages ADD COLUMN audio_sha256 TEXT;
+      CREATE INDEX idx_messages_audio_sha256 ON messages (audio_sha256)
+        WHERE audio_sha256 IS NOT NULL AND transcript_status = 'done';
+    `,
+  },
 ];

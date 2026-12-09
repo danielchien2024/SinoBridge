@@ -267,7 +267,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     llm.onRespond = async () => {
       attempts++;
       if (attempts === 1) throw new LlmError('rate_limited', { retryable: true, possiblyBilled: false });
-      return { text: 'Explicação pronta', usage: { inputTokens: 1_000, outputTokens: 1_500 } }; // cost = $0.0015 + $0.01125 = $0.01275 (> $0.01 alert!)
+      return { text: 'Explicação pronta', usage: { inputTokens: 2_000, outputTokens: 2_400 } }; // cost = $0.003 + $0.018 = $0.021 (> $0.01 alert & >= $0.02 cap!)
     };
 
     const r1 = await engine.onMessage(
@@ -293,7 +293,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal(rCool.status, 'denied');
     if (rCool.status === 'denied') assert.equal(rCool.reason, 'user_cooldown');
 
-    // Advance past cooldown -> remaining monthly budget ($0.00725) is below worst-case reservation -> denied by monthly_limit!
+    // Advance past cooldown -> monthly cap ($0.02) has been reached ($0.021 >= $0.02) -> new task denied by monthly_limit!
     clock.advance(6000);
     const rCap = await engine.onMessage(
       groupMsg(groupId, {
@@ -355,7 +355,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
       { chatId: groupId, triggerMessageId: stuckAudio.id, requesterId: 'u1', intent: 'ask', instruction: 'hi', targetKind: 'none' },
       clock.now(),
     );
-    budget.reserve({ task: 'expand', model: 'fast-model', passive: false, estimate: { inputTokens: 100, outputTokens: 10 }, now: clock.now() });
+    budget.reserve({ task: 'expand', model: 'fast-model', passive: false, continuation: true, estimate: { inputTokens: 100, outputTokens: 10 }, now: clock.now() });
 
     clock.advance(20 * 60_000);
     const rec = engine.recover();
@@ -441,5 +441,103 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('prevents forwarded messages from skewing profile, flags ambiguous lone mentions, dedups audio by hash, and skips redundant expansion', async () => {
+    const { engine, wa, llm, store, clock, groupId } = setup({ HISTORY_WINDOW_MESSAGES: '4' });
+    const sameBytes = new Uint8Array([42, 43, 44, 45]);
+    wa.audios.set('hash_ref_1', { bytes: sameBytes, mimeType: 'audio/ogg' });
+    wa.audios.set('hash_ref_2', { bytes: sameBytes, mimeType: 'audio/ogg' });
+    llm.onTranscribe = async () => ({ text: '明天下午三点开会', lang: 'zh', usage: { inputTokens: 300, audioInputTokens: 250, outputTokens: 30 } });
+
+    // 1. Forwarded Chinese messages & audio in DM must NOT bump zh_count on Daniel's profile.
+    await engine.onMessage({
+      chatId: '5511999991111@s.whatsapp.net',
+      chatType: 'direct',
+      messageId: 'fwd_zh_text',
+      sender: { jid: '5511999991111@s.whatsapp.net', phone: '5511999991111' },
+      timestamp: clock.now(),
+      kind: 'text',
+      text: '这个合同明天一定要签完',
+      mentions: [],
+      isForwarded: true,
+      fromMe: false,
+    });
+    await engine.onMessage({
+      chatId: '5511999991111@s.whatsapp.net',
+      chatType: 'direct',
+      messageId: 'fwd_zh_audio',
+      sender: { jid: '5511999991111@s.whatsapp.net', phone: '5511999991111' },
+      timestamp: clock.now(),
+      kind: 'audio',
+      audio: { seconds: 8, mimeType: 'audio/ogg', mediaRef: 'hash_ref_1' },
+      mentions: [],
+      isForwarded: true,
+      fromMe: false,
+    });
+    assert.equal(store.getProfile('5511999991111@s.whatsapp.net'), null);
+    assert.equal(llm.transcribeCalls.length, 1);
+
+    // 2. Identical audio forwarded into group reuses transcript via SHA-256 with 0 extra LLM calls!
+    await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'g_dup_audio',
+        kind: 'audio',
+        audio: { seconds: 8, mimeType: 'audio/ogg', mediaRef: 'hash_ref_2' },
+        isForwarded: true,
+      }),
+    );
+    assert.equal(await engine.drainTranscriptions(), 1);
+    assert.equal(llm.transcribeCalls.length, 1, 'identical audio bytes must reuse transcript without re-calling LLM');
+    assert.equal(store.getMessageByWaId(groupId, 'g_dup_audio')?.transcript, '明天下午三点开会');
+
+    // 3. Ambiguous lone mention: two different senders speak within 2 minutes before unquoted @SinoBridge.
+    await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'amb_1',
+        sender: { jid: '8613800138000@s.whatsapp.net', phone: '8613800138000' },
+        senderName: 'Wei',
+        timestamp: clock.now(),
+        text: '你觉得这个方案怎么样？',
+      }),
+    );
+    await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'amb_2',
+        sender: { jid: '5511999992222@s.whatsapp.net', phone: '5511999992222' },
+        senderName: 'Carla',
+        timestamp: clock.now() + 10_000,
+        text: 'Acho melhor esperar até sexta.',
+      }),
+    );
+    await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'amb_mention',
+        sender: { jid: '5511999991111@s.whatsapp.net', phone: '5511999991111' },
+        senderName: 'Daniel',
+        timestamp: clock.now() + 20_000,
+        text: '@SinoBridge',
+        mentions: ['999000111@lid'],
+      }),
+    );
+    assert.equal(llm.respondCalls.at(-1)?.targetImplicit, true);
+    assert.equal(llm.respondCalls.at(-1)?.ambiguousTarget, true);
+    // Total messages in group (4) <= recentMessages+1 (5) -> redundant expandQuery was skipped!
+    assert.equal(llm.expandCalls.length, 0);
+
+    // 4. Once history exceeds recent window, expandQuery runs for history questions.
+    for (let i = 0; i < 4; i++) {
+      await engine.onMessage(groupMsg(groupId, { messageId: `more_${i}`, text: `Mensagem extra ${i}`, timestamp: clock.now() + 30_000 + i * 1000 }));
+    }
+    await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'ask_hist',
+        sender: { jid: '5511999991111@s.whatsapp.net' },
+        timestamp: clock.now() + 40_000,
+        text: '@SinoBridge qual foi o horário da reunião?',
+        mentions: ['999000111@lid'],
+      }),
+    );
+    assert.equal(llm.expandCalls.length, 1);
   });
 });

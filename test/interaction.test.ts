@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { classifyInteraction, resolveResponseLang, type BotIdentity } from '../src/domain/interaction.ts';
+import { classifyInteraction, explicitResponseLang, resolveResponseLang, type BotIdentity } from '../src/domain/interaction.ts';
 import type { InboundMessage } from '../src/domain/types.ts';
 
 const bot: BotIdentity = {
@@ -133,7 +133,29 @@ describe('domain/interaction', () => {
     assert.equal(nonAdminPause.type, 'request');
   });
 
-  it('resolves response language following instruction > DM default > user profile > opposite of target', () => {
+  it('resolves response language with explicit directives overriding auto-detection', () => {
+    // Explicit output-language directives override the language the prompt was written in.
+    assert.equal(explicitResponseLang('responda em chinês por favor'), 'zh');
+    assert.equal(explicitResponseLang('traduza para mandarim'), 'zh');
+    assert.equal(explicitResponseLang('用葡语解释一下'), 'pt');
+    assert.equal(explicitResponseLang('翻译成葡萄牙语'), 'pt');
+    assert.equal(explicitResponseLang('请用中文回答'), 'zh');
+    // Reported speech / metalinguistic questions must NOT override requester language.
+    assert.equal(explicitResponseLang('o que ele falou em chinês ontem?'), null);
+    assert.equal(explicitResponseLang('como se diz obrigado em chinês?'), null);
+
+    assert.equal(
+      resolveResponseLang({ instruction: 'responda em chinês', chatType: 'group', dmLang: 'pt', requesterProfile: { pt: 20, zh: 0 }, targetLang: 'pt' }),
+      'zh',
+    );
+    assert.equal(
+      resolveResponseLang({ instruction: '请用葡语解释', chatType: 'group', dmLang: 'pt', requesterProfile: { pt: 0, zh: 20 }, targetLang: 'zh' }),
+      'pt',
+    );
+    assert.equal(
+      resolveResponseLang({ instruction: 'o que ele falou em chinês?', chatType: 'group', dmLang: 'pt', requesterProfile: { pt: 10, zh: 0 }, targetLang: 'zh' }),
+      'pt',
+    );
     assert.equal(
       resolveResponseLang({ instruction: 'o que é 发票?', chatType: 'group', dmLang: 'pt', requesterProfile: { pt: 0, zh: 10 }, targetLang: 'zh' }),
       'pt',

@@ -8,8 +8,8 @@ import { Store } from '../src/memory/store.ts';
 describe('memory, bilingual search & selective retrieval', () => {
   it('runs migrations idempotently and deduplicates by (chat_id, wa_id)', () => {
     const db = openDatabase(':memory:');
-    assert.equal(migrate(db), 1);
-    assert.equal(migrate(db), 1);
+    assert.equal(migrate(db), 2);
+    assert.equal(migrate(db), 2);
 
     const store = new Store(db);
     store.ensureChat('g1@g.us', 'group', 'Amigos', 1000);
