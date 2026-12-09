@@ -94,6 +94,17 @@ export class BudgetLedger {
     return this.snapshotFor(day, month);
   }
 
+  /** Total cumulative spend (settled + active reservations) across all dates in this ledger. */
+  totalSpentMicros(): number {
+    const row = this.db
+      .prepare(
+        `SELECT COALESCE(SUM(CASE WHEN status = 'reserved' THEN reserved_micros WHEN status = 'settled' THEN actual_micros ELSE 0 END), 0) AS total
+         FROM budget_ledger`,
+      )
+      .get() as { total?: number } | undefined;
+    return Number(row?.total ?? 0);
+  }
+
   private snapshotFor(day: string, month: string): BudgetSnapshot {
     const sumSql = `SELECT
         COALESCE(SUM(CASE WHEN status = 'reserved' THEN reserved_micros WHEN status = 'settled' THEN actual_micros ELSE 0 END), 0) AS total,

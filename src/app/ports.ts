@@ -39,6 +39,7 @@ export interface TranscribeOutput {
   text: string;
   lang: DetectedLang;
   usage: TokenUsage;
+  usageEstimated?: boolean;
 }
 
 export interface ExpandQueryInput {
@@ -51,6 +52,7 @@ export interface ExpandQueryInput {
 export interface ExpandQueryOutput {
   terms: string[];
   usage: TokenUsage;
+  usageEstimated?: boolean;
 }
 
 export interface RespondInput {
@@ -78,6 +80,8 @@ export interface RespondInput {
 export interface RespondOutput {
   text: string;
   usage: TokenUsage;
+  truncated?: boolean;
+  usageEstimated?: boolean;
 }
 
 /**

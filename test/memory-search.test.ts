@@ -77,6 +77,11 @@ describe('memory, bilingual search & selective retrieval', () => {
     assert.ok(q3);
     assert.deepEqual(store.search('g1@g.us', q3, 10).map((h) => h.message.id), [mAudio.id]);
 
+    // Sender + audio marker search finds transcribed voice notes even without topic words
+    const qAudio = buildFtsQuery(['Wei', 'audio']);
+    assert.ok(qAudio);
+    assert.equal(store.search('g1@g.us', qAudio, 10)[0]?.message.id, mAudio.id);
+
     // Portuguese accent & plural variants: "fornecedores" & "reunioes"
     const q4 = buildFtsQuery(['fornecedores', 'reunioes']);
     assert.ok(q4);

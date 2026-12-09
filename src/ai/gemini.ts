@@ -10,7 +10,7 @@ import {
   type TranscribeOutput,
 } from '../app/ports.ts';
 import type { TokenUsage } from '../budget/pricing.ts';
-import { detectLang } from '../domain/text.ts';
+import { detectLang, estimateTokens } from '../domain/text.ts';
 import type { DetectedLang } from '../domain/types.ts';
 import { thinkingConfigFor } from './models.ts';
 import {
@@ -35,14 +35,29 @@ export interface GeminiAdapterOptions {
   timeoutMs?: number;
 }
 
-/** Extracts billed token usage, including audio modality breakdown and thinking tokens. */
-export function extractUsage(response: GenerateContentResponse): TokenUsage {
+/**
+ * Extracts billed token usage, including audio modality breakdown and thinking tokens.
+ * When the API omits usageMetadata (or reports 0/0), falls back to a conservative
+ * local estimate so the budget ledger never silently undercounts spend.
+ */
+export function extractUsage(
+  response: GenerateContentResponse,
+  fallback?: TokenUsage,
+): { usage: TokenUsage; estimated: boolean } {
   const meta = response.usageMetadata;
-  if (!meta) return { inputTokens: 0, outputTokens: 0 };
-
-  const inputTokens = meta.promptTokenCount ?? 0;
+  const promptTokens = meta?.promptTokenCount ?? 0;
+  const candidateTokens = meta?.candidatesTokenCount ?? 0;
+  const thoughtsTokens = meta?.thoughtsTokenCount ?? 0;
   // Thinking tokens are billed at output token rates on Gemini models.
-  const outputTokens = (meta.candidatesTokenCount ?? 0) + (meta.thoughtsTokenCount ?? 0);
+  const outputTokens = candidateTokens + thoughtsTokens;
+
+  if (!meta || (promptTokens === 0 && outputTokens === 0)) {
+    const est: TokenUsage = fallback ?? {
+      inputTokens: 250,
+      outputTokens: Math.max(64, estimateTokens(response.text)),
+    };
+    return { usage: est, estimated: true };
+  }
 
   let audioInputTokens = 0;
   for (const detail of meta.promptTokensDetails ?? []) {
@@ -51,9 +66,15 @@ export function extractUsage(response: GenerateContentResponse): TokenUsage {
     }
   }
 
-  return audioInputTokens > 0
-    ? { inputTokens, audioInputTokens, outputTokens }
-    : { inputTokens, outputTokens };
+  const usage: TokenUsage =
+    audioInputTokens > 0
+      ? { inputTokens: promptTokens, audioInputTokens, outputTokens }
+      : { inputTokens: promptTokens, outputTokens };
+  return { usage, estimated: false };
+}
+
+function finishReasonOf(response: GenerateContentResponse): string | undefined {
+  return response.candidates?.[0]?.finishReason ? String(response.candidates[0].finishReason) : undefined;
 }
 
 /** Maps Gemini SDK / HTTP / timeout errors to LlmError with accurate retry & billing semantics. */
@@ -108,12 +129,15 @@ export class GeminiLlmAdapter implements LlmPort {
       this.models = ai.models as unknown as GeminiModelsClient;
     }
     this.timeZone = opts.timeZone ?? 'America/Sao_Paulo';
-    this.timeoutMs = opts.timeoutMs ?? 45_000;
+    this.timeoutMs = opts.timeoutMs ?? 60_000;
   }
 
   async transcribe(input: TranscribeInput): Promise<TranscribeOutput> {
     const audioBase64 = Buffer.from(input.audio).toString('base64');
     const thinking = thinkingConfigFor(input.model, 'transcribe');
+    // Ensure output headroom accounts for thinking tokens so long WhatsApp audios don't truncate.
+    const maxOutputTokens = Math.max(input.maxOutputTokens, 2048);
+
     const res = await this.call({
       model: input.model,
       contents: [
@@ -122,7 +146,7 @@ export class GeminiLlmAdapter implements LlmPort {
       ],
       config: {
         systemInstruction: TRANSCRIBE_SYSTEM_PROMPT,
-        maxOutputTokens: input.maxOutputTokens,
+        maxOutputTokens,
         temperature: 0,
         responseMimeType: 'application/json',
         responseJsonSchema: TRANSCRIBE_JSON_SCHEMA,
@@ -130,28 +154,48 @@ export class GeminiLlmAdapter implements LlmPort {
       },
     });
 
+    if (finishReasonOf(res) === 'MAX_TOKENS') {
+      throw new LlmError('Transcription truncated (MAX_TOKENS)', { retryable: false, possiblyBilled: true });
+    }
+
     const parsed = parseJsonObject(res.text, 'transcribe');
     const text = typeof parsed['text'] === 'string' ? parsed['text'].trim() : '';
     const rawLang = typeof parsed['lang'] === 'string' ? parsed['lang'] : 'und';
     const lang: DetectedLang = rawLang === 'pt' || rawLang === 'zh' ? rawLang : detectLang(text);
 
-    return { text, lang, usage: extractUsage(res) };
+    // Conservative fallback if API omits usageMetadata (~2 KB/s for Ogg Opus -> ~25 tok/s).
+    const estAudioTokens = Math.max(100, Math.ceil((input.audio.byteLength / 2000) * 32));
+    const { usage, estimated } = extractUsage(res, {
+      inputTokens: estAudioTokens + 200,
+      audioInputTokens: estAudioTokens,
+      outputTokens: Math.max(64, estimateTokens(text) + 32),
+    });
+
+    return { text, lang, usage, ...(estimated ? { usageEstimated: true } : {}) };
   }
 
   async expandQuery(input: ExpandQueryInput): Promise<ExpandQueryOutput> {
     const thinking = thinkingConfigFor(input.model, 'expand');
+    const userPrompt = buildExpandUserPrompt(input.text, input.lang);
+    // Provide headroom when models allocate low/minimal thinking tokens alongside JSON output.
+    const maxOutputTokens = Math.max(input.maxOutputTokens, 512);
+
     const res = await this.call({
       model: input.model,
-      contents: [{ text: buildExpandUserPrompt(input.text, input.lang) }],
+      contents: [{ text: userPrompt }],
       config: {
         systemInstruction: EXPAND_QUERY_SYSTEM_PROMPT,
-        maxOutputTokens: input.maxOutputTokens,
+        maxOutputTokens,
         temperature: 0.1,
         responseMimeType: 'application/json',
         responseJsonSchema: EXPAND_QUERY_JSON_SCHEMA,
         ...(thinking ? { thinkingConfig: thinking as GenerateContentConfig['thinkingConfig'] } : {}),
       },
     });
+
+    if (finishReasonOf(res) === 'MAX_TOKENS') {
+      throw new LlmError('Query expansion truncated (MAX_TOKENS)', { retryable: false, possiblyBilled: true });
+    }
 
     const parsed = parseJsonObject(res.text, 'expandQuery');
     const rawTerms = Array.isArray(parsed['terms']) ? parsed['terms'] : [];
@@ -161,17 +205,26 @@ export class GeminiLlmAdapter implements LlmPort {
       .filter((t) => t.length > 0)
       .slice(0, 12);
 
-    return { terms, usage: extractUsage(res) };
+    const { usage, estimated } = extractUsage(res, {
+      inputTokens: estimateTokens(EXPAND_QUERY_SYSTEM_PROMPT) + estimateTokens(userPrompt),
+      outputTokens: Math.max(64, estimateTokens(res.text)),
+    });
+
+    return { terms, usage, ...(estimated ? { usageEstimated: true } : {}) };
   }
 
   async respond(input: RespondInput): Promise<RespondOutput> {
     const thinking = thinkingConfigFor(input.model, 'respond');
+    const userPrompt = buildRespondUserPrompt(input, this.timeZone);
+    // Reserve sufficient headroom when thinking tokens share maxOutputTokens.
+    const maxOutputTokens = Math.max(input.maxOutputTokens, thinking?.thinkingLevel ? 2048 : input.maxOutputTokens);
+
     const res = await this.call({
       model: input.model,
-      contents: [{ text: buildRespondUserPrompt(input, this.timeZone) }],
+      contents: [{ text: userPrompt }],
       config: {
         systemInstruction: RESPOND_SYSTEM_PROMPT,
-        maxOutputTokens: input.maxOutputTokens,
+        maxOutputTokens,
         temperature: input.intent === 'translate' ? 0.15 : 0.35,
         ...(thinking ? { thinkingConfig: thinking as GenerateContentConfig['thinkingConfig'] } : {}),
       },
@@ -179,8 +232,19 @@ export class GeminiLlmAdapter implements LlmPort {
 
     const text = res.text?.trim() ?? '';
     if (!text) throw new LlmError('Empty text response from Gemini', { retryable: true, possiblyBilled: true });
+    const truncated = finishReasonOf(res) === 'MAX_TOKENS';
 
-    return { text, usage: extractUsage(res) };
+    const { usage, estimated } = extractUsage(res, {
+      inputTokens: estimateTokens(RESPOND_SYSTEM_PROMPT) + estimateTokens(userPrompt),
+      outputTokens: Math.max(64, estimateTokens(text)),
+    });
+
+    return {
+      text,
+      usage,
+      ...(truncated ? { truncated: true } : {}),
+      ...(estimated ? { usageEstimated: true } : {}),
+    };
   }
 
   private async call(params: { model: string; contents: unknown; config: GenerateContentConfig }): Promise<GenerateContentResponse> {

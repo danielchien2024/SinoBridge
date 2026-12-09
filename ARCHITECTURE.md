@@ -1,6 +1,6 @@
 # Arquitetura do SinoBridge
 
-> Status: **Fase 1 (núcleo offline) implementada e validada com testes automatizados.** Integrações externas (Gemini API, WhatsApp e Google Cloud) seguem bloqueadas até aprovação das fases seguintes.
+> Status: **Fase 1 (núcleo offline) aprovada em `main`; Fase 2 (adaptador Gemini, prompts e validação real com áudios) concluída em `feat/phase-2-gemini` aguardando aprovação.** WhatsApp e Google Cloud seguem bloqueados até aprovação das fases seguintes.
 
 ## 1. Visão do produto e requisitos consolidados
 
@@ -125,7 +125,10 @@ Reavaliação frente aos requisitos consolidados (grupos comuns, áudios, metada
   - **Eficiência da expansão bilíngue:** `expandQuery` só é chamado quando o histórico do chat ultrapassa a janela recente (`HISTORY_WINDOW_MESSAGES`), evitando chamadas extras redundantes quando todas as mensagens já estão no contexto.
 
 ### ADR-007 — IA (Gemini API) e controle preventivo de gastos
-- **Decisão:** preferencialmente Gemini API via `@google/genai` (Fase 2), sem fixar prematuramente modelos no código (`GEMINI_MODEL_FAST`, `GEMINI_MODEL_SMART`, `GEMINI_MODEL_TRANSCRIBE`, `GEMINI_MODEL_EXPAND` e `GEMINI_PRICING_JSON` configuráveis).
+- **Decisão:** preferencialmente Gemini API via `@google/genai` (Fase 2), mantendo modelos e preços configuráveis (`src/ai/models.ts` + overrides em `GEMINI_PRICING_JSON`).
+  - **Seleção validada na Fase 2 (qualidade-preço):** **`gemini-4-hydrogen`** para `respond` e `transcribe` (`thinkingLevel: LOW` — melhor naturalidade em WhatsApp, áudio rápido ~1,9s e transcrição consistente em code-switching) + **`gemini-3.5-flash-lite`** para `expandQuery` (`thinkingLevel: MINIMAL` — 5/5 recall, 2,7× mais rápido e 12× mais barato). Alternativa mais econômica: `gemini-3.8-flash` para `respond`/`transcribe`.
+  - **Robustez do adaptador:** contabiliza tokens de áudio (`promptTokensDetails`) e `thoughtsTokenCount` no custo; rejeita transcrições truncadas (`finishReason=MAX_TOKENS`) escalando `maxOutputTokens` pela duração do áudio; aplica estimativa conservadora quando `usageMetadata` vier ausente.
+  - **Indexação FTS5 enriquecida:** `message_fts` indexa também `sender_name` e marcador bilíngue de áudio (`audio voz 语音`), permitindo recuperar áudios por remetente/tipo mesmo sem repetir palavras do conteúdo.
 - **Controle de orçamento (`BudgetLedger`):**
   - **Fail-closed:** modelos sem preço configurado são recusados antes de chamar a API.
   - **Conclusão de tarefas iniciadas e prioridade interativa:** limites impedem o início de **novas** tarefas quando atingidos, sem interromper solicitações diretas já em andamento (`continuation: true`), aceitando pequenas ultrapassagens de conclusão. Reservas atômicas em `BEGIN IMMEDIATE` impedem rajadas concorrentes após o teto.

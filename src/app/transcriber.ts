@@ -121,10 +121,12 @@ export class Transcriber {
     const model = this.config.llm.models.transcribe;
     const seconds = Math.max(1, msg.audioSeconds ?? 30);
     const audioInputTokens = Math.ceil(seconds * this.config.audio.tokensPerSecond);
+    // Scale output cap with audio duration so multi-minute voice notes are not truncated.
+    const maxOutputTokens = Math.min(8192, Math.max(this.config.llm.maxOutputTokens, Math.ceil(seconds * 15)));
     const estimate = {
       inputTokens: audioInputTokens + 200,
       audioInputTokens,
-      outputTokens: this.config.llm.maxOutputTokens,
+      outputTokens: maxOutputTokens,
     };
 
     const fallbackStatus = this.config.audio.mode === 'eager' ? 'pending' : 'none';
@@ -196,7 +198,7 @@ export class Transcriber {
         audio: payload.bytes,
         mimeType: payload.mimeType,
         model,
-        maxOutputTokens: this.config.llm.maxOutputTokens,
+        maxOutputTokens,
       });
       const settled = this.budget.settle(reservation.id, model, out.usage, this.clock.now());
       const lang = out.lang === 'und' ? detectLang(out.text) : out.lang;

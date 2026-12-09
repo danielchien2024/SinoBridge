@@ -12,7 +12,7 @@ function fakeResponse(text: string, usage?: GenerateContentResponse['usageMetada
 }
 
 describe('Phase 2 Gemini adapter & prompts (offline)', () => {
-  it('extracts audio modality tokens and includes thoughtsTokenCount in outputTokens', () => {
+  it('extracts audio modality tokens, includes thoughtsTokenCount, and falls back safely when usageMetadata is missing', () => {
     const usage = extractUsage(
       fakeResponse('ok', {
         promptTokenCount: 1000,
@@ -24,7 +24,45 @@ describe('Phase 2 Gemini adapter & prompts (offline)', () => {
         ],
       }),
     );
-    assert.deepEqual(usage, { inputTokens: 1000, audioInputTokens: 750, outputTokens: 200 });
+    assert.deepEqual(usage, { usage: { inputTokens: 1000, audioInputTokens: 750, outputTokens: 200 }, estimated: false });
+
+    const missing = extractUsage(fakeResponse('resposta sem metadados'), { inputTokens: 300, outputTokens: 90 });
+    assert.equal(missing.estimated, true);
+    assert.deepEqual(missing.usage, { inputTokens: 300, outputTokens: 90 });
+  });
+
+  it('rejects truncated transcriptions (MAX_TOKENS) and flags truncated responses', async () => {
+    const client: GeminiModelsClient = {
+      async generateContent(params) {
+        if (params.config?.responseMimeType === 'application/json') {
+          return {
+            text: '{"text":"incompleto',
+            candidates: [{ finishReason: 'MAX_TOKENS' }],
+          } as unknown as GenerateContentResponse;
+        }
+        return {
+          text: 'Resposta cortada',
+          candidates: [{ finishReason: 'MAX_TOKENS' }],
+        } as unknown as GenerateContentResponse;
+      },
+    };
+    const adapter = new GeminiLlmAdapter({ client });
+    await assert.rejects(
+      () =>
+        adapter.transcribe({
+          audio: new Uint8Array([1, 2, 3]),
+          mimeType: 'audio/ogg',
+          model: 'gemini-3.5-flash-lite',
+          maxOutputTokens: 256,
+        }),
+      (err: unknown) => err instanceof LlmError && err.message.includes('MAX_TOKENS') && err.possiblyBilled === true,
+    );
+
+    const firstCase = buildRespondEvalCases()[0]!;
+    const resp = await adapter.respond({ ...firstCase.input, model: 'gemini-4-hydrogen', maxOutputTokens: 512 });
+    assert.equal(resp.truncated, true);
+    assert.equal(resp.usageEstimated, true);
+    assert.ok(resp.usage.inputTokens > 0 && resp.usage.outputTokens > 0);
   });
 
   it('maps Gemini HTTP and timeout errors to accurate retry & billing semantics', () => {
@@ -119,7 +157,10 @@ describe('Phase 2 Gemini adapter & prompts (offline)', () => {
     assert.ok(table['gemini-2.5-flash-lite']);
     assert.ok(table['custom-model']);
     assert.deepEqual(thinkingConfigFor('gemini-2.5-flash', 'respond'), { thinkingBudget: 0 });
-    assert.deepEqual(thinkingConfigFor('gemini-3-flash-preview', 'transcribe'), { thinkingLevel: 'MINIMAL' });
-    assert.deepEqual(thinkingConfigFor('gemini-3-flash-preview', 'respond'), { thinkingLevel: 'LOW' });
+    assert.deepEqual(thinkingConfigFor('gemini-3.5-flash-lite', 'transcribe'), { thinkingLevel: 'MINIMAL' });
+    assert.deepEqual(thinkingConfigFor('gemini-3.8-flash', 'transcribe'), { thinkingLevel: 'LOW' });
+    assert.deepEqual(thinkingConfigFor('gemini-3.8-flash', 'respond'), { thinkingLevel: 'LOW' });
+    assert.deepEqual(thinkingConfigFor('gemini-4-hydrogen', 'transcribe'), { thinkingLevel: 'LOW' });
+    assert.deepEqual(thinkingConfigFor('gemini-4-neon', 'respond'), { thinkingLevel: 'LOW' });
   });
 });

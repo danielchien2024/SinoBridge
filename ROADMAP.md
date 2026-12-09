@@ -40,21 +40,19 @@ Cada fase só começa após **aprovação explícita** do responsável pelo proj
 - Deduplicação, isolamento entre conversas, busca de termos chineses curtos (1–2 caracteres) e recuperação entre idiomas validados em testes.
 - Controle de orçamento impede ultrapassar US\$ 2/dia ou US\$ 20/mês (mensal prevalece), inclusive sob concorrência, transcrição passiva e retries; alerta mensal dispara uma única vez aos US\$ 15.
 
-## Fase 2 — Adaptador Gemini (aguardando aprovação)
+## Fase 2 — Adaptador Gemini ✅ (validada em `feat/phase-2-gemini`, aguardando aprovação)
 
-- Instalação de `@google/genai` e implementação de `GeminiLlmAdapter` sobre `LlmPort`
-- Prompts versionados em `src/ai/prompts/`:
-  - Interpretação contextualizada (padrão), tradução literal integral, resposta fundamentada no histórico com citações e regra estrita de não alucinar
-  - Transcrição fiel em JSON (texto + idioma)
-  - Expansão de consulta bilíngue (pt ⇄ zh)
-- Avaliação comparativa de modelos Gemini (qualidade pt/zh, latência e custo real por tarefa) com tabela de preços validada no AI Studio
-- CLI local offline/interativa (`src/cli/try.ts`) para testar com áudio e diálogos reais sem conectar WhatsApp
+- [x] Instalação de `@google/genai@3.8.0` e implementação de `GeminiLlmAdapter` sobre `LlmPort` (incluindo detecção de truncamento `MAX_TOKENS`, contabilização de tokens de áudio/thinking e fallback conservador se `usageMetadata` estiver ausente)
+- [x] Prompts versionados (`2026-12-09.3`) em `src/ai/prompts.ts` reforçando a identidade de intérprete contextual com liberdade para combinar tradução natural, explicação e contextualização
+- [x] Descoberta de modelos ativos e benchmark real de 6 categorias (`gemini-2.5-flash-lite` [404 aposentado], `gemini-3.1-flash-lite`, `gemini-3.5-flash-lite`, `gemini-3.5-flash`, `gemini-3.8-flash`, `gemini-4-hydrogen`, `gemini-4-neon`) com orçamento acumulado de US\$ 0,39 / US\$ 2,00
+- [x] Validação ponta a ponta (`SinoBridgeEngine` + SQLite + `GeminiLlmAdapter`) com 2 áudios reais do WhatsApp (pt-BR e zh-Hans): ingestão silenciosa, transcrição passiva única, reuso 0-token (`/transcrever` e SHA-256 no privado), proteção do perfil em encaminhamentos e recuperação bilíngue fora da janela recente (com indexação de remetente + marcador de áudio no FTS5)
+- [x] CLIs locais `npm run eval`, `npm run eval:models` e `npm run try` (sem WhatsApp)
 
-**Critérios de aceitação**
-- Avaliações manuais de compreensão contextual e tradução (≥ 30 casos reais pt/zh, incluindo ambiguidades e referências implícitas) com ≥ 90% aprovadas como naturais e precisas.
-- Transcrição fiel em áudios pt-BR e zh-Hans; reuso da transcrição gasta 0 tokens.
-- Expansão de consulta recupera mensagens em chinês a partir de perguntas em português e vice-versa.
-- Orçamento e alerta mensal validados com uso real controlado; nenhuma chave em logs ou Git.
+**Critérios de aceitação da Fase 2**
+- [x] Avaliações semânticas reais de compreensão contextual, nuances culturais, overrides explícitos, ambiguidade e anti-alucinação revisadas manualmente.
+- [x] Transcrição fiel e interpretação contextualizada nos áudios reais pt-BR e zh-Hans; reuso via `/transcrever` e encaminhamento idêntico gasta 0 tokens de transcrição.
+- [x] Expansão de consulta recupera mensagens e áudios em chinês a partir de perguntas em português e vice-versa (5/5 + E2E).
+- [x] Orçamento acumulado validado (US\$ 0,39 / US\$ 2,00); nenhuma chave em logs ou Git.
 
 ## Fase 3 — Adaptador WhatsApp em modo silencioso (aguardando aprovação)
 

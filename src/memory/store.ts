@@ -311,12 +311,17 @@ export class Store {
     ).map((r) => ({ message: toMessage(r), rank: Number(r['rank']) }));
   }
 
-  /** Rebuilds the FTS entry of a message from its original text and transcript. */
+  /** Rebuilds the FTS entry of a message from its sender name, media kind, original text and transcript. */
   reindex(id: number): void {
     this.run('DELETE FROM message_fts WHERE rowid = ?', id);
-    const r = this.get('SELECT text, transcript, is_bot FROM messages WHERE id = ?', id);
+    const r = this.get('SELECT sender_name, kind, text, transcript, is_bot FROM messages WHERE id = ?', id);
     if (!r || Number(r['is_bot']) === 1) return;
-    const body = [s(r['text']), s(r['transcript'])].filter(Boolean).join('\n');
+    const text = s(r['text']);
+    const transcript = s(r['transcript']);
+    // Only index messages that have searchable text or transcript content.
+    if (!text?.trim() && !transcript?.trim()) return;
+    const kindMarker = String(r['kind']) === 'audio' ? 'audio voz 语音' : null;
+    const body = [s(r['sender_name']), kindMarker, text, transcript].filter(Boolean).join('\n');
     if (body.trim()) this.run('INSERT INTO message_fts (rowid, body) VALUES (?, ?)', id, toIndexText(body));
   }
 
