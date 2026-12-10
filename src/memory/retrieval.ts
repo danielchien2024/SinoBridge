@@ -5,7 +5,7 @@ import type { Store } from './store.ts';
 
 export interface RetrievalConfig {
   recentMessages: number;
-  maxRetrieved: number;
+  maxRetrieved?: number;
   contextTokenBudget: number;
 }
 
@@ -100,9 +100,10 @@ export function retrieveContext(store: Store, cfg: RetrievalConfig, input: Retri
   }
 
   // 4. Lexical search across original messages & transcripts (for ask / explain / continue).
+  const maxRetrieved = cfg.maxRetrieved ?? 20;
   let ftsQuery: string | null = null;
   const wantsSearch = intent === 'ask' || intent === 'explain' || intent === 'continue';
-  if (wantsSearch && cfg.maxRetrieved > 0) {
+  if (wantsSearch && maxRetrieved > 0) {
     const querySeed = [
       instruction,
       target ? messageBody(target) : '',
@@ -113,7 +114,7 @@ export function retrieveContext(store: Store, cfg: RetrievalConfig, input: Retri
     const terms = [...extractTerms(querySeed), ...(input.expandedTerms ?? [])];
     ftsQuery = buildFtsQuery(terms);
     if (ftsQuery) {
-      for (const hit of store.search(chatId, ftsQuery, cfg.maxRetrieved)) {
+      for (const hit of store.search(chatId, ftsQuery, maxRetrieved)) {
         if (hit.message.id === triggerMessage.id) continue;
         if (!tryAdd(hit.message)) break;
         // Include 1 neighbor before/after top hits so answers have immediate conversational context.

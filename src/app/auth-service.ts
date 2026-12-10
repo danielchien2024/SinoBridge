@@ -18,20 +18,20 @@ export interface ParticipantChange {
 
 /** Re-verify cached group status periodically even if a WhatsApp participant event is missed. */
 const STATUS_RECHECK_TTL_MS = 2 * 60_000;
+/** Window compensating for WhatsApp's eventually-consistent `groupMetadata` right after add/remove. */
+const TRANSIENT_OVERRIDE_TTL_MS = 60_000;
 
-/**
- * Window during which participants explicitly reported as removed are excluded
- * if WhatsApp's eventually-consistent `groupMetadata` still echoes them.
- */
-const RECENTLY_REMOVED_TTL_MS = 60_000;
+interface TransientGroupState {
+  removed: Map<string, number>;
+  added: Map<string, { ref: PersonRef; expiresAt: number }>;
+}
 
 /**
  * Presence-based authorization manager:
  * - A group is active iff at least one confirmed authorizer is present.
- * - Any uncertainty (missing metadata or unresolved LIDs with no confirmed authorizer)
- *   suspends processing and never triggers leaving.
- * - Unauthorized groups enter `pending_leave` immediately (ceasing all ingestion and replies)
- *   and are only left after `leaveConfirmDelayMs` AND a fresh re-confirmation showing still no authorizer.
+ * - Uncertainty (missing metadata or unresolved LIDs with no confirmed authorizer) suspends without leaving.
+ * - Unauthorized groups enter `pending_leave` immediately and are only left after `leaveConfirmDelayMs`
+ *   plus a fresh re-confirmation showing still no authorizer.
  * - Direct messages are processed exclusively for authorizers; everyone else is ignored.
  */
 export class AuthService {
@@ -41,8 +41,7 @@ export class AuthService {
   private readonly clock: Clock;
   private readonly log: Logger;
   private readonly inFlightEval = new Map<string, Promise<ChatStatus>>();
-  private readonly recentlyRemoved = new Map<string, Map<string, number>>();
-  private readonly recentlyAdded = new Map<string, Map<string, { ref: PersonRef; expiresAt: number }>>();
+  private readonly transient = new Map<string, TransientGroupState>();
   private evalGeneration = 0;
 
   constructor(deps: { store: Store; wa: WhatsAppPort; config: Config; clock: Clock; log: Logger }) {
@@ -60,177 +59,118 @@ export class AuthService {
   }
 
   checkDirectSender(sender: PersonRef): DirectAuthResult {
-    const now = this.clock.now();
-    const identity = this.store.resolve(sender, now);
+    const identity = this.store.resolve(sender, this.clock.now());
     const person: ResolvedPerson = { jid: identity.jid, phone: identity.phone };
     const authorized = isAuthorizer(person, this.config.authorizers);
-    const admin = authorized && isAuthorizer(person, this.config.admins);
-    return { authorized, admin, identity };
+    return { authorized, admin: authorized && isAuthorizer(person, this.config.admins), identity };
   }
 
-  /** Returns false only when the transport explicitly reports being disconnected. */
   isConnected(): boolean {
     return this.wa.isConnected ? this.wa.isConnected() : true;
   }
 
-  /**
-   * Single source of truth for whether a chat may currently process requests,
-   * invoke Gemini, or receive replies/notices.
-   */
+  /** Single source of truth for whether a chat may process requests, call Gemini, or receive replies. */
   async isChatAuthorized(chatId: string): Promise<boolean> {
     if (!this.isConnected()) return false;
     const chat = this.store.getChat(chatId);
     if (!chat) return false;
-    if (chat.type === 'direct') return chat.status === 'active';
-    return this.isGroupActive(chatId);
+    return chat.type === 'direct' ? chat.status === 'active' : this.isGroupActive(chatId);
   }
 
   /** Checks whether a group is still authorized, awaiting any in-flight evaluation first. */
   async isGroupActive(chatId: string): Promise<boolean> {
     if (!this.isConnected()) return false;
-    const inflight = this.inFlightEval.get(chatId);
-    if (inflight) await inflight;
+    await this.inFlightEval.get(chatId);
     if (!this.isConnected()) return false;
     const chat = this.store.getChat(chatId);
     return chat?.status === 'active' && chat.evaluatedAt !== null;
   }
 
-  /**
-   * Fast path for inbound group messages:
-   * - Fails closed while disconnected without corrupting persisted chat status.
-   * - Awaits any in-flight evaluation for this group first (never serves stale status).
-   * - Reuses fresh cached `active` / `pending_leave` / `unauthorized` status within TTL
-   *   (avoids redundant metadata fetches and stale reactivation after removal).
-   * - Otherwise evaluates group membership before allowing storage or processing.
-   */
+  /** Fast path for inbound group messages: awaits in-flight eval and reuses fresh status within TTL. */
   async checkGroupForMessage(chatId: string, chatName?: string): Promise<ChatStatus> {
     if (!this.isConnected()) return 'suspended';
-    const inflight = this.inFlightEval.get(chatId);
-    if (inflight) await inflight;
+    await this.inFlightEval.get(chatId);
     if (!this.isConnected()) return 'suspended';
     const existing = this.store.getChat(chatId);
-    const fresh = existing?.evaluatedAt !== null && existing?.evaluatedAt !== undefined && this.clock.now() - existing.evaluatedAt < STATUS_RECHECK_TTL_MS;
+    const fresh = existing?.evaluatedAt != null && this.clock.now() - existing.evaluatedAt < STATUS_RECHECK_TTL_MS;
     if (fresh && (existing.status === 'active' || existing.status === 'pending_leave' || existing.status === 'unauthorized')) {
       return existing.status;
     }
-    return this.evaluateGroup(chatId, chatName);
+    return this.evaluateGroup(chatId, { chatName });
   }
 
-  /**
-   * Evaluates a group's membership (serialized per chat) and transitions its persisted status.
-   * When `provided` is omitted, fetches participants from `WhatsAppPort`.
-   */
+  /** Evaluates a group's membership (serialized per chat) and persists its status. */
   async evaluateGroup(
     chatId: string,
-    chatName?: string,
-    provided?: readonly PersonRef[] | null,
-    opts: { ignoreTransientOverrides?: boolean; trigger?: string } = {},
+    opts: { chatName?: string; ignoreTransientOverrides?: boolean; trigger?: string } = {},
   ): Promise<ChatStatus> {
-    return this.enqueueEval(chatId, () => this.runEvaluateGroup(chatId, chatName, provided, opts));
-  }
-
-  private async enqueueEval(chatId: string, fn: () => Promise<ChatStatus>): Promise<ChatStatus> {
-    const prev = this.inFlightEval.get(chatId);
-    const run = (prev ? prev.catch(() => undefined) : Promise.resolve()).then(fn);
-    this.inFlightEval.set(chatId, run);
-    try {
-      return await run;
-    } finally {
-      if (this.inFlightEval.get(chatId) === run) {
-        this.inFlightEval.delete(chatId);
-      }
-    }
+    return this.enqueueEval(chatId, () => this.runEvaluateGroup(chatId, opts));
   }
 
   /**
-   * Re-evaluates a group immediately when membership changes (`remove`, `add`, `modify`).
-   * - If the bot itself left/was removed (or the group is already `left`), marks/preserves `left`
-   *   without issuing a `groupMetadata` query that would fail with `forbidden`.
-   * - On `remove`, records removed participants and invalidates cached active freshness synchronously.
-   * - On `add`, clears removal filter and records added participants briefly so stale `groupMetadata`
-   *   never delays reactivation after an authorizer rejoins.
+   * Handles membership changes (`remove`, `add`, `modify`):
+   * - Bot self-removal or events on an already-`left` group preserve `left` without calling `groupMetadata`.
+   * - `remove` records removed IDs and invalidates active freshness synchronously.
+   * - `add` clears removals and records added IDs briefly so stale `groupMetadata` cannot delay reactivation.
    */
-  async onParticipantsChanged(
-    chatId: string,
-    change?: ParticipantChange | readonly PersonRef[] | null,
-  ): Promise<ChatStatus> {
+  async onParticipantsChanged(chatId: string, change?: ParticipantChange): Promise<ChatStatus> {
+    if (!change) return this.evaluateGroup(chatId, { trigger: 'participants_changed' });
     const now = this.clock.now();
-    if (change && !Array.isArray(change) && 'action' in change) {
-      if (change.action === 'remove') {
-        if (this.includesBot(change.participants, now)) {
-          this.recentlyRemoved.delete(chatId);
-          this.recentlyAdded.delete(chatId);
-          return this.enqueueEval(chatId, async () => {
-            const existing = this.store.ensureChat(chatId, 'group', null, now);
-            if (existing.status !== 'left') {
-              this.store.setChatStatus(chatId, 'left', 'bot_removed', null, this.clock.now());
-              this.log.info('auth.group_bot_removed', { chatId, prevStatus: existing.status });
-            }
-            return 'left';
-          });
-        }
-        if (this.store.getChat(chatId)?.status === 'left') return 'left';
-        this.clearAdded(chatId, change.participants);
-        this.recordRemoved(chatId, change.participants, now);
-        this.store.invalidateActiveGroups(chatId);
-      } else if (change.action === 'add') {
-        this.clearRemoved(chatId, change.participants);
-        this.recordAdded(chatId, change.participants, now);
-      } else if (this.store.getChat(chatId)?.status === 'left') {
-        return 'left';
+
+    if (change.action === 'remove') {
+      if (this.includesBot(change.participants, now)) {
+        this.transient.delete(chatId);
+        return this.enqueueEval(chatId, async () => {
+          const existing = this.store.ensureChat(chatId, 'group', null, now);
+          if (existing.status !== 'left') {
+            this.store.setChatStatus(chatId, 'left', 'bot_removed', null, this.clock.now());
+            this.log.info('auth.group_bot_removed', { chatId, prevStatus: existing.status });
+          }
+          return 'left';
+        });
       }
-      return this.evaluateGroup(chatId, undefined, undefined, { trigger: `participants_${change.action}` });
+      if (this.store.getChat(chatId)?.status === 'left') return 'left';
+      this.applyTransientChange(chatId, 'remove', change.participants, now);
+      this.store.invalidateActiveGroups(chatId);
+    } else if (change.action === 'add') {
+      this.applyTransientChange(chatId, 'add', change.participants, now);
+    } else if (this.store.getChat(chatId)?.status === 'left') {
+      return 'left';
     }
-    return this.evaluateGroup(chatId, undefined, change as readonly PersonRef[] | null | undefined, {
-      trigger: 'participants_changed',
-    });
+
+    return this.evaluateGroup(chatId, { trigger: `participants_${change.action}` });
   }
 
-  /**
-   * Invalidates cached active group authorizations synchronously upon transport disconnect
-   * (or startup) so no in-flight work or queued transcription runs on stale presence.
-   */
+  /** Invalidates active group freshness on disconnect/startup so stale presence is never trusted. */
   onDisconnect(): void {
     this.evalGeneration++;
-    this.recentlyAdded.clear();
+    for (const s of this.transient.values()) s.added.clear();
     this.store.invalidateActiveGroups();
   }
 
-  /**
-   * Invalidates all cached active authorizations synchronously before re-evaluating every
-   * tracked group, so inbound messages arriving mid-reconnect cannot run on stale status.
-   */
+  /** Invalidates active groups synchronously and re-evaluates all tracked groups on reconnect. */
   async onReconnect(): Promise<void> {
-    this.recentlyAdded.clear();
+    for (const s of this.transient.values()) s.added.clear();
     this.store.invalidateActiveGroups();
-    const groups = this.store.listChats(['active', 'suspended', 'pending_leave', 'unknown'], 'group');
-    for (const g of groups) {
+    for (const g of this.store.listChats(['active', 'suspended', 'pending_leave', 'unknown'], 'group')) {
       if (!this.isConnected()) return;
-      await this.evaluateGroup(g.id, undefined, undefined, { trigger: 'reconnect' });
+      await this.evaluateGroup(g.id, { trigger: 'reconnect' });
     }
   }
 
-  /**
-   * Processes groups whose confirmation delay has elapsed: re-fetches participants
-   * freshly (ignoring any short-lived removal filter) and only leaves if still confirmed unauthorized.
-   */
+  /** Leaves groups whose confirmation window elapsed after a fresh re-check confirms still unauthorized. */
   async processPendingLeaves(): Promise<string[]> {
     if (this.config.unauthorizedGroupAction !== 'leave') return [];
     const now = this.clock.now();
-    const pending = this.store.listChats(['pending_leave'], 'group');
     const left: string[] = [];
 
-    for (const g of pending) {
+    for (const g of this.store.listChats(['pending_leave'], 'group')) {
       if (g.leaveAfter === null || g.leaveAfter > now) continue;
-      const rechecked = await this.evaluateGroup(g.id, undefined, undefined, {
-        ignoreTransientOverrides: true,
-        trigger: 'pending_leave_confirm',
-      });
+      const rechecked = await this.evaluateGroup(g.id, { ignoreTransientOverrides: true, trigger: 'pending_leave_confirm' });
       if (rechecked !== 'pending_leave') continue;
       try {
         await this.wa.leaveGroup(g.id);
-        this.recentlyRemoved.delete(g.id);
-        this.recentlyAdded.delete(g.id);
+        this.transient.delete(g.id);
         this.store.setChatStatus(g.id, 'left', 'confirmed_unauthorized', null, this.clock.now());
         this.log.info('auth.group_left', { chatId: g.id });
         left.push(g.id);
@@ -241,33 +181,34 @@ export class AuthService {
     return left;
   }
 
+  private async enqueueEval(chatId: string, fn: () => Promise<ChatStatus>): Promise<ChatStatus> {
+    const prev = this.inFlightEval.get(chatId);
+    const run = (prev ? prev.catch(() => undefined) : Promise.resolve()).then(fn);
+    this.inFlightEval.set(chatId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.inFlightEval.get(chatId) === run) this.inFlightEval.delete(chatId);
+    }
+  }
+
   private async runEvaluateGroup(
     chatId: string,
-    chatName: string | undefined,
-    provided: readonly PersonRef[] | null | undefined,
-    opts: { ignoreTransientOverrides?: boolean; trigger?: string },
+    opts: { chatName?: string; ignoreTransientOverrides?: boolean; trigger?: string },
   ): Promise<ChatStatus> {
     const now = this.clock.now();
     const gen = this.evalGeneration;
-    const prev = this.store.ensureChat(chatId, 'group', chatName ?? null, now);
+    const prev = this.store.ensureChat(chatId, 'group', opts.chatName ?? null, now);
+    if (!this.isConnected()) return 'suspended';
 
     let rawParticipants: readonly PersonRef[] | null;
-    if (provided !== undefined) {
-      rawParticipants = provided;
-    } else if (!this.isConnected()) {
-      return 'suspended';
-    } else {
-      try {
-        rawParticipants = await this.wa.getGroupParticipants(chatId);
-      } catch (err) {
-        this.log.warn('auth.metadata_error', { chatId, error: err instanceof Error ? err.message : String(err) });
-        rawParticipants = null;
-      }
-      // A disconnect happened while fetching metadata: never cache stale presence as active.
-      if (this.evalGeneration !== gen || !this.isConnected()) {
-        return 'suspended';
-      }
+    try {
+      rawParticipants = await this.wa.getGroupParticipants(chatId);
+    } catch (err) {
+      this.log.warn('auth.metadata_error', { chatId, error: err instanceof Error ? err.message : String(err) });
+      rawParticipants = null;
     }
+    if (this.evalGeneration !== gen || !this.isConnected()) return 'suspended';
 
     const { access, participantCount, staleRemovedFiltered, staleAddedMerged } = this.evaluateParticipants(
       chatId,
@@ -275,14 +216,10 @@ export class AuthService {
       now,
       opts.ignoreTransientOverrides === true,
     );
+    const trigger = opts.trigger ?? 'evaluate';
 
     if (staleRemovedFiltered > 0 || staleAddedMerged > 0) {
-      this.log.warn('auth.group_stale_metadata_adjusted', {
-        chatId,
-        staleRemovedFiltered,
-        staleAddedMerged,
-        trigger: opts.trigger ?? 'evaluate',
-      });
+      this.log.warn('auth.group_stale_metadata_adjusted', { chatId, staleRemovedFiltered, staleAddedMerged, trigger });
     }
 
     if (access.status === 'authorized') {
@@ -293,7 +230,7 @@ export class AuthService {
           prevStatus: prev.status,
           participantCount,
           authorizerCount: access.authorizers.length,
-          trigger: opts.trigger ?? 'evaluate',
+          trigger,
         });
       }
       return 'active';
@@ -301,35 +238,21 @@ export class AuthService {
 
     if (access.status === 'uncertain') {
       this.store.setChatStatus(chatId, 'suspended', access.reason, null, now);
-      this.log.warn('auth.group_suspended', {
-        chatId,
-        prevStatus: prev.status,
-        reason: access.reason,
-        participantCount,
-        trigger: opts.trigger ?? 'evaluate',
-      });
+      this.log.warn('auth.group_suspended', { chatId, prevStatus: prev.status, reason: access.reason, participantCount, trigger });
       return 'suspended';
     }
 
-    // Unauthorized (every non-bot participant resolved and none is an authorizer).
     if (this.config.unauthorizedGroupAction === 'ignore') {
       this.store.setChatStatus(chatId, 'unauthorized', 'no_authorizer', null, now);
       this.log.info('auth.group_unauthorized_ignored', { chatId, prevStatus: prev.status, participantCount });
       return 'unauthorized';
     }
 
-    // Preserve existing confirmation deadline if already pending_leave.
     const leaveAfter =
       prev.status === 'pending_leave' && prev.leaveAfter !== null ? prev.leaveAfter : now + this.config.leaveConfirmDelayMs;
     this.store.setChatStatus(chatId, 'pending_leave', 'no_authorizer', leaveAfter, now);
     if (prev.status !== 'pending_leave' || opts.trigger) {
-      this.log.info('auth.group_pending_leave', {
-        chatId,
-        prevStatus: prev.status,
-        participantCount,
-        leaveAfter,
-        trigger: opts.trigger ?? 'evaluate',
-      });
+      this.log.info('auth.group_pending_leave', { chatId, prevStatus: prev.status, participantCount, leaveAfter, trigger });
     }
     return 'pending_leave';
   }
@@ -338,20 +261,19 @@ export class AuthService {
     chatId: string,
     raw: readonly PersonRef[] | null,
     now: number,
-    ignoreTransientOverrides: boolean,
+    ignoreTransient: boolean,
   ) {
     if (raw === null) {
       return { access: evaluateGroupAccess(null, this.config.authorizers), participantCount: 0, staleRemovedFiltered: 0, staleAddedMerged: 0 };
     }
-    const addedRefs = ignoreTransientOverrides ? [] : this.activeAddedRefs(chatId, now);
-    if (raw.length === 0 && addedRefs.length === 0) {
+    const { removed, added } = ignoreTransient ? { removed: null, added: [] } : this.activeTransient(chatId, now);
+    if (raw.length === 0 && added.length === 0) {
       return { access: evaluateGroupAccess([], this.config.authorizers), participantCount: 0, staleRemovedFiltered: 0, staleAddedMerged: 0 };
     }
 
     const botIds = this.wa.getBotIdentity().ids;
-    const removedSet = ignoreTransientOverrides ? null : this.activeRemovedKeys(chatId, now);
     const others: ResolvedPerson[] = [];
-    const seenKeys = new Set<string>();
+    const seen = new Set<string>();
     let staleRemovedFiltered = 0;
     let staleAddedMerged = 0;
 
@@ -359,21 +281,19 @@ export class AuthService {
       const resolved = this.store.resolve(p, now);
       const keys = this.identityKeys(p, resolved);
       if (keys.some((k) => botIds.has(k))) continue;
-      if (removedSet && keys.some((k) => removedSet.has(k))) {
+      if (removed && keys.some((k) => removed.has(k))) {
         staleRemovedFiltered++;
         continue;
       }
-      for (const k of keys) seenKeys.add(k);
+      for (const k of keys) seen.add(k);
       others.push({ jid: resolved.jid, phone: resolved.phone });
     }
 
-    // Merge recently added participants omitted by eventually-consistent groupMetadata.
-    for (const p of addedRefs) {
+    for (const p of added) {
       const resolved = this.store.resolve(p, now);
       const keys = this.identityKeys(p, resolved);
-      if (keys.some((k) => botIds.has(k) || seenKeys.has(k))) continue;
-      if (removedSet && keys.some((k) => removedSet.has(k))) continue;
-      for (const k of keys) seenKeys.add(k);
+      if (keys.some((k) => botIds.has(k) || seen.has(k) || (removed?.has(k) ?? false))) continue;
+      for (const k of keys) seen.add(k);
       others.push({ jid: resolved.jid, phone: resolved.phone });
       staleAddedMerged++;
     }
@@ -381,21 +301,12 @@ export class AuthService {
     if (others.length === 0) {
       return { access: { status: 'unauthorized' as const }, participantCount: 0, staleRemovedFiltered, staleAddedMerged };
     }
-    return {
-      access: evaluateGroupAccess(others, this.config.authorizers),
-      participantCount: others.length,
-      staleRemovedFiltered,
-      staleAddedMerged,
-    };
+    return { access: evaluateGroupAccess(others, this.config.authorizers), participantCount: others.length, staleRemovedFiltered, staleAddedMerged };
   }
 
   private includesBot(refs: readonly PersonRef[], now: number): boolean {
     const botIds = this.wa.getBotIdentity().ids;
-    if (botIds.size === 0) return false;
-    return refs.some((ref) => {
-      const resolved = this.store.resolve(ref, now);
-      return this.identityKeys(ref, resolved).some((k) => botIds.has(k));
-    });
+    return botIds.size > 0 && refs.some((ref) => this.identityKeys(ref, this.store.resolve(ref, now)).some((k) => botIds.has(k)));
   }
 
   private identityKeys(ref: PersonRef, resolved: ResolvedIdentity): string[] {
@@ -406,88 +317,45 @@ export class AuthService {
     return out;
   }
 
-  private recordRemoved(chatId: string, refs: readonly PersonRef[], now: number): void {
+  private applyTransientChange(chatId: string, action: 'add' | 'remove', refs: readonly PersonRef[], now: number): void {
     if (refs.length === 0) return;
-    let map = this.recentlyRemoved.get(chatId);
-    if (!map) {
-      map = new Map();
-      this.recentlyRemoved.set(chatId, map);
+    let state = this.transient.get(chatId);
+    if (!state) {
+      state = { removed: new Map(), added: new Map() };
+      this.transient.set(chatId, state);
     }
-    const expiresAt = now + RECENTLY_REMOVED_TTL_MS;
+    const expiresAt = now + TRANSIENT_OVERRIDE_TTL_MS;
     for (const ref of refs) {
       const resolved = this.store.resolve(ref, now);
-      for (const k of this.identityKeys(ref, resolved)) {
-        map.set(k, expiresAt);
+      const keys = this.identityKeys(ref, resolved);
+      if (action === 'remove') {
+        for (const k of keys) state.removed.set(k, expiresAt);
+        for (const [personId, entry] of state.added) {
+          if (this.identityKeys(entry.ref, this.store.resolve(entry.ref, now)).some((k) => keys.includes(k))) {
+            state.added.delete(personId);
+          }
+        }
+      } else {
+        for (const k of keys) state.removed.delete(k);
+        state.added.set(resolved.personId, { ref, expiresAt });
       }
     }
   }
 
-  private clearRemoved(chatId: string, refs: readonly PersonRef[]): void {
-    const map = this.recentlyRemoved.get(chatId);
-    if (!map || refs.length === 0) return;
-    const now = this.clock.now();
-    for (const ref of refs) {
-      const resolved = this.store.resolve(ref, now);
-      for (const k of this.identityKeys(ref, resolved)) {
-        map.delete(k);
-      }
+  private activeTransient(chatId: string, now: number): { removed: Set<string> | null; added: PersonRef[] } {
+    const state = this.transient.get(chatId);
+    if (!state) return { removed: null, added: [] };
+    const removed = new Set<string>();
+    for (const [k, exp] of state.removed) {
+      if (exp > now) removed.add(k);
+      else state.removed.delete(k);
     }
-    if (map.size === 0) this.recentlyRemoved.delete(chatId);
-  }
-
-  private activeRemovedKeys(chatId: string, now: number): Set<string> | null {
-    const map = this.recentlyRemoved.get(chatId);
-    if (!map) return null;
-    const active = new Set<string>();
-    for (const [k, exp] of map) {
-      if (exp > now) active.add(k);
-      else map.delete(k);
+    const added: PersonRef[] = [];
+    for (const [k, entry] of state.added) {
+      if (entry.expiresAt > now) added.push(entry.ref);
+      else state.added.delete(k);
     }
-    if (map.size === 0) this.recentlyRemoved.delete(chatId);
-    return active.size > 0 ? active : null;
-  }
-
-  private recordAdded(chatId: string, refs: readonly PersonRef[], now: number): void {
-    if (refs.length === 0) return;
-    let map = this.recentlyAdded.get(chatId);
-    if (!map) {
-      map = new Map();
-      this.recentlyAdded.set(chatId, map);
-    }
-    const expiresAt = now + RECENTLY_REMOVED_TTL_MS;
-    for (const ref of refs) {
-      const resolved = this.store.resolve(ref, now);
-      map.set(resolved.personId, { ref, expiresAt });
-    }
-  }
-
-  private clearAdded(chatId: string, refs: readonly PersonRef[]): void {
-    const map = this.recentlyAdded.get(chatId);
-    if (!map || refs.length === 0) return;
-    const now = this.clock.now();
-    const removeKeys = new Set<string>();
-    for (const ref of refs) {
-      const resolved = this.store.resolve(ref, now);
-      for (const k of this.identityKeys(ref, resolved)) removeKeys.add(k);
-    }
-    for (const [personId, entry] of map) {
-      const resolved = this.store.resolve(entry.ref, now);
-      if (this.identityKeys(entry.ref, resolved).some((k) => removeKeys.has(k))) {
-        map.delete(personId);
-      }
-    }
-    if (map.size === 0) this.recentlyAdded.delete(chatId);
-  }
-
-  private activeAddedRefs(chatId: string, now: number): PersonRef[] {
-    const map = this.recentlyAdded.get(chatId);
-    if (!map) return [];
-    const active: PersonRef[] = [];
-    for (const [personId, entry] of map) {
-      if (entry.expiresAt > now) active.push(entry.ref);
-      else map.delete(personId);
-    }
-    if (map.size === 0) this.recentlyAdded.delete(chatId);
-    return active;
+    if (state.removed.size === 0 && state.added.size === 0) this.transient.delete(chatId);
+    return { removed: removed.size > 0 ? removed : null, added };
   }
 }

@@ -25,7 +25,6 @@ import type { BotIdentity } from '../domain/interaction.ts';
 import type { InboundCall, InboundMessage, PersonRef } from '../domain/types.ts';
 import type { Store } from '../memory/store.ts';
 import { createSqliteAuthState, type SqliteAuthHandle } from './auth-store.ts';
-import { InMemoryMediaCache } from './media-cache.ts';
 import {
   buildPersonRef,
   deserializeAudioMediaRef,
@@ -42,7 +41,7 @@ export type ConnectionPhase = 'idle' | 'connecting' | 'qr' | 'open' | 'reconnect
 export interface BaileysEngineHooks {
   onMessage(msg: InboundMessage): Promise<unknown>;
   onCall(call: InboundCall): Promise<unknown>;
-  onParticipantsChanged(chatId: string, change?: ParticipantChange | readonly PersonRef[] | null): Promise<unknown>;
+  onParticipantsChanged(chatId: string, change?: ParticipantChange): Promise<unknown>;
   onDisconnect?(): void;
   onReconnect(): Promise<unknown>;
   registerIdentities(refs: readonly PersonRef[]): void;
@@ -91,6 +90,11 @@ export interface BaileysAdapterOptions {
   onPairingCode?: (code: string) => void;
 }
 
+const RECONNECT_MAX_DELAY_MS = 60_000;
+const MAINTENANCE_INTERVAL_MS = 60_000;
+const MAX_RECENT_MESSAGES = 100;
+const MAX_RECENT_WA_IDS = 200;
+
 /**
  * Baileys v7 adapter implementing `WhatsAppPort`.
  * - Persists auth & Signal keys in an isolated `node:sqlite` DB (`wa-session.db`).
@@ -103,7 +107,6 @@ export class BaileysAdapter implements WhatsAppPort {
   private readonly store: Store;
   private readonly log: Logger;
   private readonly clock: Clock;
-  private readonly mediaCache: InMemoryMediaCache;
   private readonly socketFactory: (cfg: UserFacingSocketConfig) => BaileysSocketLike;
   private readonly fetchVersion: () => Promise<[number, number, number] | undefined>;
   private readonly mediaDownloader: (msg: WAMessage, sock: BaileysSocketLike) => Promise<Buffer>;
@@ -117,7 +120,8 @@ export class BaileysAdapter implements WhatsAppPort {
   private phase: ConnectionPhase = 'idle';
   private botIds = new Set<string>();
   private readonly groupNames = new Map<string, string>();
-  private readonly recentWaIds = new Map<string, number>();
+  private readonly recentMessages = new Map<string, WAMessage>();
+  private readonly recentWaIds = new Set<string>();
 
   private starting = false;
   private stopped = false;
@@ -139,11 +143,6 @@ export class BaileysAdapter implements WhatsAppPort {
     this.clock = opts.clock ?? systemClock;
     this.auth = opts.authHandle ?? null;
     this.ownsAuth = !opts.authHandle;
-    this.mediaCache = new InMemoryMediaCache({
-      maxItems: opts.config.wa.mediaCacheMaxItems,
-      ttlMs: opts.config.wa.mediaCacheTtlMs,
-      clock: this.clock,
-    });
     this.socketFactory = opts.socketFactory ?? ((cfg) => makeWASocket(cfg) as unknown as BaileysSocketLike);
     this.fetchVersion =
       opts.fetchVersion ??
@@ -218,7 +217,7 @@ export class BaileysAdapter implements WhatsAppPort {
 
   async downloadAudio(mediaRef: string): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
     if (!this.sock || this.phase !== 'open') throw new Error('WhatsApp socket is not connected');
-    const raw = deserializeAudioMediaRef(mediaRef) ?? this.mediaCache.get(mediaRef);
+    const raw = deserializeAudioMediaRef(mediaRef);
     if (!raw) return null;
     const buf = await this.mediaDownloader(raw, this.sock);
     const inner = normalizeMessageContent(raw.message);
@@ -239,7 +238,7 @@ export class BaileysAdapter implements WhatsAppPort {
       return { waId, suppressed: true };
     }
     if (!this.sock || this.phase !== 'open') throw new Error('WhatsApp socket is not connected');
-    const quoted = opts?.replyToWaId ? (this.mediaCache.get(`${normalizeJid(chatId)}:${opts.replyToWaId}`) ?? undefined) : undefined;
+    const quoted = opts?.replyToWaId ? this.recentMessages.get(`${normalizeJid(chatId)}:${opts.replyToWaId}`) : undefined;
     const sent = await this.sock.sendMessage(chatId, { text }, quoted ? { quoted } : undefined);
     return { waId: sent?.key?.id ?? `sent_${this.clock.now()}` };
   }
@@ -297,7 +296,7 @@ export class BaileysAdapter implements WhatsAppPort {
     this.stopReceiving();
     this.phase = 'stopped';
     this.cleanupSocket();
-    this.mediaCache.clear();
+    this.recentMessages.clear();
     if (this.ownsAuth && this.auth) {
       this.auth.close();
       this.auth = null;
@@ -399,15 +398,12 @@ export class BaileysAdapter implements WhatsAppPort {
       if (ref) this.hooks?.registerIdentities([ref]);
     });
 
-    sock.ev.on('contacts.upsert', (contacts) => {
+    const onContacts = (contacts: BaileysEventMap['contacts.upsert'] | BaileysEventMap['contacts.update']) => {
       const refs = extractIdentityRefsFromContacts(contacts);
       if (refs.length > 0) this.hooks?.registerIdentities(refs);
-    });
-
-    sock.ev.on('contacts.update', (contacts) => {
-      const refs = extractIdentityRefsFromContacts(contacts);
-      if (refs.length > 0) this.hooks?.registerIdentities(refs);
-    });
+    };
+    sock.ev.on('contacts.upsert', onContacts);
+    sock.ev.on('contacts.update', onContacts);
 
     sock.ev.on('messaging-history.set', ({ contacts, lidPnMappings }) => {
       const refs = extractIdentityRefsFromContacts(contacts ?? []);
@@ -571,7 +567,6 @@ export class BaileysAdapter implements WhatsAppPort {
   private async handleMessagesUpsert(messages: readonly WAMessage[], type: 'notify' | 'append'): Promise<void> {
     let sawAudio = false;
     const now = this.clock.now();
-    this.pruneRecentWaIds(now);
 
     for (const raw of messages) {
       if (this.stopped || !this.acceptingEvents) break;
@@ -580,7 +575,7 @@ export class BaileysAdapter implements WhatsAppPort {
         const chatId = normalizeJid(raw.key.remoteJid);
         const dedupKey = `${chatId}:${raw.key.id}`;
         if (this.recentWaIds.has(dedupKey)) continue;
-        this.recentWaIds.set(dedupKey, now);
+        this.rememberWaId(dedupKey);
 
         const idRefs = extractIdentityRefsFromKey(raw.key);
         if (idRefs.length > 0) this.hooks?.registerIdentities(idRefs);
@@ -592,7 +587,6 @@ export class BaileysAdapter implements WhatsAppPort {
         });
         if (!msg) continue;
 
-        // Enrich LID-only DM senders from Baileys' local LID mapping store before authorization checks.
         if (msg.chatType === 'direct' && !msg.sender.phone && msg.sender.lid) {
           const [enriched] = await this.enrichFromLidMapping([msg.sender]);
           if (enriched?.phone) {
@@ -603,16 +597,12 @@ export class BaileysAdapter implements WhatsAppPort {
 
         if (this.stopped || !this.acceptingEvents) break;
 
-        // Also treat messages sent before the socket opened as offline catch-up (store only, never reply).
         const normalized: InboundMessage =
           !msg.offline && this.connectionOpenedAt > 0 && msg.timestamp < this.connectionOpenedAt - 5000
             ? { ...msg, offline: true }
             : msg;
 
-        // Cache raw message briefly only for quoted-reply support when sending is enabled.
-        if (!this.config.wa.shadowMode) {
-          this.mediaCache.put(dedupKey, raw);
-        }
+        if (!this.config.wa.shadowMode) this.rememberMessage(dedupKey, raw);
 
         await this.hooks?.onMessage(normalized);
         if (normalized.kind === 'audio') sawAudio = true;
@@ -627,7 +617,7 @@ export class BaileysAdapter implements WhatsAppPort {
   private scheduleReconnect(fixedDelayMs?: number): void {
     if (this.stopped || !this.acceptingEvents || this.reconnectTimer) return;
     this.reconnectAttempts++;
-    const base = fixedDelayMs ?? Math.min(1000 * Math.pow(2, this.reconnectAttempts - 1), this.config.wa.reconnectMaxDelayMs);
+    const base = fixedDelayMs ?? Math.min(1000 * Math.pow(2, this.reconnectAttempts - 1), RECONNECT_MAX_DELAY_MS);
     const delay = fixedDelayMs !== undefined ? fixedDelayMs : base + Math.floor(Math.random() * 500);
     this.log.info('wa.reconnect_scheduled', { attempt: this.reconnectAttempts, delayMs: delay });
     this.reconnectTimer = setTimeout(() => {
@@ -648,7 +638,7 @@ export class BaileysAdapter implements WhatsAppPort {
         );
       }
       this.triggerDrain();
-    }, this.config.wa.maintenanceIntervalMs);
+    }, MAINTENANCE_INTERVAL_MS);
   }
 
   private triggerDrain(): void {
@@ -698,10 +688,19 @@ export class BaileysAdapter implements WhatsAppPort {
     }
   }
 
-  private pruneRecentWaIds(now: number): void {
-    const cutoff = now - 60_000;
-    for (const [k, ts] of this.recentWaIds) {
-      if (ts < cutoff) this.recentWaIds.delete(k);
+  private rememberWaId(key: string): void {
+    if (this.recentWaIds.size >= MAX_RECENT_WA_IDS) {
+      const oldest = this.recentWaIds.values().next().value;
+      if (oldest !== undefined) this.recentWaIds.delete(oldest);
     }
+    this.recentWaIds.add(key);
+  }
+
+  private rememberMessage(key: string, msg: WAMessage): void {
+    if (this.recentMessages.size >= MAX_RECENT_MESSAGES) {
+      const oldest = this.recentMessages.keys().next().value;
+      if (oldest !== undefined) this.recentMessages.delete(oldest);
+    }
+    this.recentMessages.set(key, msg);
   }
 }

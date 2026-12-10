@@ -27,10 +27,6 @@ export function isLidJid(jid: string): boolean {
   return normalizeJid(jid).endsWith('@lid');
 }
 
-export function isPhoneJid(jid: string): boolean {
-  return normalizeJid(jid).endsWith('@s.whatsapp.net');
-}
-
 /** Digits only; returns null if not a plausible E.164 number (8–15 digits). */
 export function normalizePhone(value: string): string | null {
   const digits = value.replace(/[\s+\-().]/g, '');

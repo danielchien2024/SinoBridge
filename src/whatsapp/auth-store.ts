@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { transaction } from '../memory/database.ts';
 import {
   BufferJSON,
   initAuthCreds,
@@ -94,8 +95,7 @@ export function createSqliteAuthState(dbPath: string): SqliteAuthHandle {
     },
 
     set(data: SignalDataSet) {
-      db.exec('BEGIN IMMEDIATE');
-      try {
+      transaction(db, () => {
         for (const category of Object.keys(data) as Array<keyof SignalDataTypeMap>) {
           const entries = data[category];
           if (!entries) continue;
@@ -107,11 +107,7 @@ export function createSqliteAuthState(dbPath: string): SqliteAuthHandle {
             }
           }
         }
-        db.exec('COMMIT');
-      } catch (err) {
-        db.exec('ROLLBACK');
-        throw err;
-      }
+      });
     },
 
     clear() {
@@ -139,15 +135,10 @@ export function createSqliteAuthState(dbPath: string): SqliteAuthHandle {
       upsertCreds.run(CREDS_KEY, JSON.stringify(creds, BufferJSON.replacer));
     },
     async resetSession() {
-      db.exec('BEGIN IMMEDIATE');
-      try {
+      transaction(db, () => {
         clearCreds.run();
         clearAllKeys.run();
-        db.exec('COMMIT');
-      } catch (err) {
-        db.exec('ROLLBACK');
-        throw err;
-      }
+      });
     },
     close() {
       db.close();

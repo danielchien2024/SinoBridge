@@ -8,7 +8,6 @@ export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 export type ThinkingLevelSetting = 'minimal' | 'low' | 'medium' | 'high';
 
 export interface Config {
-  nodeEnv: 'development' | 'production' | 'test';
   logLevel: LogLevel;
   logMessageContent: boolean;
   dataDir: string;
@@ -23,33 +22,23 @@ export interface Config {
   unauthorizedGroupAction: 'leave' | 'ignore';
   leaveConfirmDelayMs: number;
   rejectCalls: boolean;
-  limits: {
-    maxInstructionChars: number;
-    requestMaxAgeMs: number;
-    /** Debounce window (ms) for grouping consecutive forwarded DM messages into one request (0 disables). */
-    forwardBatchWindowMs: number;
-  };
+  /** Debounce window (ms) for grouping consecutive forwarded DM messages into one request (0 disables). */
+  forwardBatchWindowMs: number;
   audio: {
     mode: 'eager' | 'lazy' | 'off';
     maxSeconds: number;
-    tokensPerSecond: number;
-    concurrency: number;
-    maxAttempts: number;
   };
   retrieval: {
     recentMessages: number;
-    maxRetrieved: number;
     contextTokenBudget: number;
   };
   llm: {
-    /** Only whether a key is present; the key itself is read by the adapter (Phase 2). */
+    /** Only whether a key is present; the key itself is read by the adapter. */
     hasApiKey: boolean;
     models: { transcribe: string; respond: string; expand: string };
-    /** Optional global reasoning level override (minimal | low | medium | high). Defaults to model policy (LOW for Gemini 4). */
+    /** Optional reasoning level override for `respond` (defaults to LOW for Gemini 4). */
     thinkingLevel: ThinkingLevelSetting | null;
     maxOutputTokens: number;
-    promptOverheadTokens: number;
-    maxAttempts: number;
     pricing: PriceTable;
   };
   budget: {
@@ -61,15 +50,11 @@ export interface Config {
   };
   wa: {
     sessionDbPath: string;
-    /** When true (Phase 3 silent validation), suppresses all outgoing WhatsApp messages while running full ingestion/auth/audio. */
+    /** When true (Phase 3 silent validation), suppresses all outgoing WhatsApp messages. */
     shadowMode: boolean;
     /** Digits-only phone number for 8-digit pairing code (optional; if unset, prints terminal QR). */
     pairingNumber: string | null;
     markOnline: boolean;
-    mediaCacheTtlMs: number;
-    mediaCacheMaxItems: number;
-    reconnectMaxDelayMs: number;
-    maintenanceIntervalMs: number;
   };
 }
 
@@ -106,10 +91,7 @@ function isValidTimeZone(tz: string): boolean {
 
 export function loadConfig(env: Env = process.env, platform: NodeJS.Platform = process.platform, home: string = os.homedir()): Config {
   const problems: string[] = [];
-  const str = (key: string, fallback: string): string => {
-    const v = env[key]?.trim();
-    return v ? v : fallback;
-  };
+  const str = (key: string, fallback: string): string => env[key]?.trim() || fallback;
   const num = (key: string, fallback: number, opts: { min?: number; max?: number; int?: boolean } = {}): number => {
     const raw = env[key]?.trim();
     if (!raw) return fallback;
@@ -171,8 +153,7 @@ export function loadConfig(env: Env = process.env, platform: NodeJS.Platform = p
   const pricingRaw = env['GEMINI_PRICING_JSON']?.trim();
   if (pricingRaw) {
     try {
-      const parsed: unknown = JSON.parse(pricingRaw);
-      pricing = validatePricing(parsed, problems);
+      pricing = validatePricing(JSON.parse(pricingRaw), problems);
     } catch {
       problems.push('GEMINI_PRICING_JSON is not valid JSON');
     }
@@ -190,14 +171,9 @@ export function loadConfig(env: Env = process.env, platform: NodeJS.Platform = p
   const fast = str('GEMINI_MODEL_FAST', '');
   const smart = str('GEMINI_MODEL_SMART', '');
   const thinkingRaw = env['GEMINI_THINKING_LEVEL']?.trim().toLowerCase();
-  let thinkingLevel: ThinkingLevelSetting | null = null;
-  if (thinkingRaw) {
-    if (['minimal', 'low', 'medium', 'high'].includes(thinkingRaw)) {
-      thinkingLevel = thinkingRaw as ThinkingLevelSetting;
-    } else {
-      problems.push(`GEMINI_THINKING_LEVEL must be one of minimal, low, medium, high (got "${thinkingRaw}")`);
-    }
-  }
+  const thinkingLevel: ThinkingLevelSetting | null = thinkingRaw
+    ? oneOf('GEMINI_THINKING_LEVEL', ['minimal', 'low', 'medium', 'high'] as const, 'low')
+    : null;
 
   const pairingRaw = env['WA_PAIRING_NUMBER']?.trim();
   let pairingNumber: string | null = null;
@@ -208,7 +184,6 @@ export function loadConfig(env: Env = process.env, platform: NodeJS.Platform = p
   }
 
   const config: Config = {
-    nodeEnv: oneOf('NODE_ENV', ['development', 'production', 'test'] as const, 'development'),
     logLevel: oneOf('LOG_LEVEL', ['debug', 'info', 'warn', 'error'] as const, 'info'),
     logMessageContent: bool('LOG_MESSAGE_CONTENT', false),
     dataDir,
@@ -221,21 +196,13 @@ export function loadConfig(env: Env = process.env, platform: NodeJS.Platform = p
     unauthorizedGroupAction: oneOf('UNAUTHORIZED_GROUP_ACTION', ['leave', 'ignore'] as const, 'leave'),
     leaveConfirmDelayMs: num('LEAVE_CONFIRM_DELAY_MS', 10 * 60_000, { int: true }),
     rejectCalls: bool('REJECT_CALLS', true),
-    limits: {
-      maxInstructionChars: num('MAX_INSTRUCTION_CHARS', 2000, { min: 10, int: true }),
-      requestMaxAgeMs: num('REQUEST_MAX_AGE_MS', 10 * 60_000, { min: 1000, int: true }),
-      forwardBatchWindowMs: num('FORWARD_BATCH_WINDOW_MS', 2500, { min: 0, max: 30_000, int: true }),
-    },
+    forwardBatchWindowMs: num('FORWARD_BATCH_WINDOW_MS', 2500, { min: 0, max: 30_000, int: true }),
     audio: {
       mode: oneOf('AUDIO_TRANSCRIPTION', ['eager', 'lazy', 'off'] as const, 'eager'),
       maxSeconds: num('AUDIO_MAX_SECONDS', 600, { min: 1, int: true }),
-      tokensPerSecond: num('AUDIO_TOKENS_PER_SECOND', 32, { min: 1 }),
-      concurrency: num('AUDIO_CONCURRENCY', 1, { min: 1, max: 8, int: true }),
-      maxAttempts: num('AUDIO_MAX_ATTEMPTS', 3, { min: 1, max: 10, int: true }),
     },
     retrieval: {
       recentMessages: num('HISTORY_WINDOW_MESSAGES', 30, { min: 0, max: 500, int: true }),
-      maxRetrieved: num('SEARCH_MAX_RESULTS', 20, { min: 0, max: 200, int: true }),
       contextTokenBudget: num('CONTEXT_TOKEN_BUDGET', 6000, { min: 500, int: true }),
     },
     llm: {
@@ -247,8 +214,6 @@ export function loadConfig(env: Env = process.env, platform: NodeJS.Platform = p
       },
       thinkingLevel,
       maxOutputTokens: num('GEMINI_MAX_OUTPUT_TOKENS', 1024, { min: 64, int: true }),
-      promptOverheadTokens: num('PROMPT_OVERHEAD_TOKENS', 800, { int: true }),
-      maxAttempts: num('GEMINI_MAX_ATTEMPTS', 2, { min: 1, max: 5, int: true }),
       pricing,
     },
     budget,
@@ -257,10 +222,6 @@ export function loadConfig(env: Env = process.env, platform: NodeJS.Platform = p
       shadowMode: bool('WA_SHADOW_MODE', true),
       pairingNumber,
       markOnline: bool('WA_MARK_ONLINE', false),
-      mediaCacheTtlMs: num('WA_MEDIA_CACHE_TTL_MS', 30 * 60_000, { min: 10_000, int: true }),
-      mediaCacheMaxItems: num('WA_MEDIA_CACHE_MAX_ITEMS', 200, { min: 10, max: 5000, int: true }),
-      reconnectMaxDelayMs: num('WA_RECONNECT_MAX_DELAY_MS', 60_000, { min: 1000, int: true }),
-      maintenanceIntervalMs: num('WA_MAINTENANCE_INTERVAL_MS', 60_000, { min: 5000, int: true }),
     },
   };
 

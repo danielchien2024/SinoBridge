@@ -16,7 +16,7 @@ describe('config', () => {
     assert.equal(cfg.budget.timeZone, 'America/Los_Angeles');
     assert.equal(cfg.dataDir, '/home/alice/.local/share/sinobridge');
     assert.equal(cfg.dbPath, '/home/alice/.local/share/sinobridge/sinobridge.db');
-    assert.equal(cfg.limits.forwardBatchWindowMs, 2500);
+    assert.equal(cfg.forwardBatchWindowMs, 2500);
   });
 
   it('resolves portable DATA_DIR outside OneDrive on Windows and XDG on Linux', () => {

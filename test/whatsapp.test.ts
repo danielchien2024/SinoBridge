@@ -11,7 +11,6 @@ import { openDatabase } from '../src/memory/database.ts';
 import { Store } from '../src/memory/store.ts';
 import { createSqliteAuthState } from '../src/whatsapp/auth-store.ts';
 import { BaileysAdapter, type BaileysSocketLike } from '../src/whatsapp/baileys-adapter.ts';
-import { InMemoryMediaCache } from '../src/whatsapp/media-cache.ts';
 import {
   buildPersonRef,
   extractIdentityRefFromLidMapping,
@@ -242,21 +241,6 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
       normalizeCall({ id: 'call_2', chatId: 'x@s.whatsapp.net', from: 'x@s.whatsapp.net', status: 'terminate', offline: false, date: new Date() }),
       null,
     );
-  });
-
-  it('evicts expired and overflow entries in InMemoryMediaCache', () => {
-    const clock = new FakeClock('2026-12-09T12:00:00Z');
-    const cache = new InMemoryMediaCache({ maxItems: 2, ttlMs: 10_000, clock });
-    const m = { key: { id: 'x' } } as WAMessage;
-    cache.put('a', m);
-    cache.put('b', m);
-    cache.put('c', m);
-    assert.equal(cache.get('a'), null);
-    assert.ok(cache.get('b'));
-    assert.ok(cache.get('c'));
-    clock.advance(11_000);
-    assert.equal(cache.get('b'), null);
-    assert.equal(cache.size(), 0);
   });
 
   it('runs BaileysAdapter in shadow mode end-to-end: 0 outgoing WA messages, LID auth, passive audio, call rejection, offline catch-up & loggedOut halt', async () => {

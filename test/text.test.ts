@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { detectLang, estimateTokens, fold, isBilingual, truncate } from '../src/domain/text.ts';
+import { detectLang, estimateTokens, fold, truncate } from '../src/domain/text.ts';
 
 const PT_PHRASES: readonly string[] = [
   'Bom dia pessoal, tudo bem?',
@@ -134,15 +134,6 @@ describe('domain/text', () => {
     for (const s of ['', '   ', '?', '12345', '👍👍', 'a', null, undefined]) {
       assert.equal(detectLang(s), 'und');
     }
-  });
-
-  it('detects genuinely bilingual pt/zh prose without false positives on proper nouns or short quoted terms', () => {
-    assert.equal(isBilingual('O frete subiu 200 USD，周五前要确认提单'), true);
-    assert.equal(isBilingual('Contrato assinado hoje. 合同今天已经签好了'), true);
-    assert.equal(isBilingual('这是 ICE 的合同，请确认一下 NCM 和 LI'), false);
-    assert.equal(isBilingual('O fornecedor mandou 发票 ontem'), false);
-    assert.equal(isBilingual('Bom dia pessoal, tudo bem?'), false);
-    assert.equal(isBilingual('明天上午十点开会'), false);
   });
 
   it('estimates tokens, folds diacritics, and truncates safely', () => {

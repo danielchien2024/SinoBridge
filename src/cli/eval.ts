@@ -810,8 +810,6 @@ async function main(): Promise<void> {
                 target: audioMsg,
                 quotedFallbackText: null,
                 targetUnavailable: false,
-                targetImplicit: false,
-                ambiguousTarget: false,
                 context: [audioMsg],
                 model,
                 maxOutputTokens: 1024,

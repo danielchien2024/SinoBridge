@@ -215,22 +215,16 @@ export class Store {
   }
 
   // ---------------------------------------------------------------- identity
-  linkIdentity(lid: string, phone: string, now: number): void {
-    this.run(
-      'INSERT INTO identity_links (lid, phone, updated_at) VALUES (?, ?, ?) ON CONFLICT (lid) DO UPDATE SET phone = excluded.phone, updated_at = excluded.updated_at',
-      lid, phone, now,
-    );
-  }
-
-  phoneForLid(lid: string): string | null {
-    return s(this.get('SELECT phone FROM identity_links WHERE lid = ?', lid)?.['phone']);
-  }
-
   /** Resolves a person reference, learning LID↔phone links when both are present. */
   resolve(ref: PersonRef, now: number): ResolvedIdentity {
     const ids = refIds(ref);
-    if (ids.lid && ids.phone) this.linkIdentity(ids.lid, ids.phone, now);
-    const phone = ids.phone ?? (ids.lid ? this.phoneForLid(ids.lid) : null);
+    if (ids.lid && ids.phone) {
+      this.run(
+        'INSERT INTO identity_links (lid, phone, updated_at) VALUES (?, ?, ?) ON CONFLICT (lid) DO UPDATE SET phone = excluded.phone, updated_at = excluded.updated_at',
+        ids.lid, ids.phone, now,
+      );
+    }
+    const phone = ids.phone ?? (ids.lid ? s(this.get('SELECT phone FROM identity_links WHERE lid = ?', ids.lid)?.['phone']) : null);
     return { personId: phone ? phoneJid(phone) : ids.jid, phone, jid: ids.jid };
   }
 
@@ -321,7 +315,7 @@ export class Store {
   }
 
   /** Rebuilds the FTS entry of a message from its sender name, media kind, original text and transcript. */
-  reindex(id: number): void {
+  private reindex(id: number): void {
     this.run('DELETE FROM message_fts WHERE rowid = ?', id);
     const r = this.get('SELECT sender_name, kind, text, transcript, is_bot FROM messages WHERE id = ?', id);
     if (!r || Number(r['is_bot']) === 1) return;
@@ -373,15 +367,6 @@ export class Store {
     return Number(this.get('SELECT COUNT(*) AS c FROM messages WHERE chat_id = ?', chatId)?.['c'] ?? 0);
   }
 
-  /** Recent non-bot messages from other senders within a short window before `beforeId` (ambiguity check). */
-  recentOtherSenders(chatId: string, beforeId: number, excludeSenderId: string, sinceTs: number): string[] {
-    return this.all(
-      `SELECT DISTINCT sender_id FROM messages
-       WHERE chat_id = ? AND id < ? AND is_bot = 0 AND sender_id <> ? AND ts >= ?`,
-      chatId, beforeId, excludeSenderId, sinceTs,
-    ).map((r) => String(r['sender_id']));
-  }
-
   /** Looks up an already-completed transcript for an identical audio content hash (SHA-256). */
   findTranscriptByAudioHash(sha256: string): { transcript: string; lang: DetectedLang; model: string } | null {
     const r = this.get(
@@ -429,10 +414,6 @@ export class Store {
     this.run("UPDATE messages SET transcript_status = ?, transcript_claimed_at = NULL WHERE id = ? AND transcript_status = 'processing'", status, id);
   }
 
-  setTranscriptStatus(id: number, status: TranscriptStatus): void {
-    this.run('UPDATE messages SET transcript_status = ? WHERE id = ?', status, id);
-  }
-
   /** Startup recovery (single-instance): immediately recovers all interrupted 'processing' transcriptions. */
   recoverStaleTranscripts(targetStatus: TranscriptStatus = 'pending'): number {
     return this.run(
@@ -472,10 +453,6 @@ export class Store {
   requestByResponseMessage(messageId: number): RequestRow | null {
     const r = this.get('SELECT * FROM requests WHERE response_message_id = ?', messageId);
     return r ? toRequest(r) : null;
-  }
-
-  pendingRequests(): RequestRow[] {
-    return this.all("SELECT * FROM requests WHERE status = 'pending' ORDER BY id").map(toRequest);
   }
 
   /** Startup recovery (single-instance): immediately expires all interrupted pending requests. */
