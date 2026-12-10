@@ -76,6 +76,7 @@ Cada fase só começa após **aprovação explícita** do responsável pelo proj
   - Áudio encaminhado isoladamente → explicação breve e direta no idioma preferencial do usuário (com transcrição integral disponível sob demanda)
   - Múltiplos textos e áudios encaminhados simultaneamente → compreensão integrada com baixa latência (agrupamento natural sem esperas artificiais, preservando solicitações independentes)
   - Menção isolada durante processamento → evitar resposta redundante; após a resposta → compreensão contextual mais ampla
+  - Manifestações naturais de dúvida ou dificuldade de compreensão (pt/zh, sem comandos ou citações) → interpretadas pelo Gemini sobre o contexto recente (mensagens, encaminhamentos, áudios e respostas anteriores), reformulando explicações insuficientes de forma mais simples em vez de repeti-las, sem ampliar o classificador determinístico nem adicionar chamadas de IA
   - Instruções explícitas em linguagem natural (pt/zh) prevalecem sobre qualquer comportamento padrão
 - **Experiência nos grupos:**
   - Manter silêncio absoluto padrão; menções isoladas compreendendo o conjunto relevante de mensagens do contexto do grupo, com prioridade explícita a citações

@@ -500,20 +500,17 @@ export class SinoBridgeEngine {
       this.store.recentOtherSenders(msg.chatId, triggerMessage.id, senderId, triggerMessage.timestamp - 120_000).length >= 2;
     let requestAdmitted = false;
     let priorSourceIds: number[] = [];
-    if (intent === 'continue' && triggerMessage.quotedWaId) {
-      const quotedBotMsg = this.store.getMessageByWaId(msg.chatId, triggerMessage.quotedWaId);
-      if (quotedBotMsg) {
-        const priorReq = this.store.requestByResponseMessage(quotedBotMsg.id);
-        if (priorReq) {
-          priorSourceIds = [
-            ...(priorReq.targetMessageId ? [priorReq.targetMessageId] : []),
-            ...priorReq.sources,
-            quotedBotMsg.id,
-          ];
-        } else {
-          priorSourceIds = [quotedBotMsg.id];
-        }
-      }
+    const referencedBotMsg =
+      intent === 'continue' && triggerMessage.quotedWaId
+        ? this.store.getMessageByWaId(msg.chatId, triggerMessage.quotedWaId)
+        : intent === 'ask' && targets.length === 0
+          ? this.store.recentBefore(msg.chatId, triggerMessage.id, 2).findLast((m) => m.isBot) ?? null
+          : null;
+    if (referencedBotMsg) {
+      const priorReq = this.store.requestByResponseMessage(referencedBotMsg.id);
+      priorSourceIds = priorReq
+        ? [...(priorReq.targetMessageId ? [priorReq.targetMessageId] : []), ...priorReq.sources, referencedBotMsg.id]
+        : [referencedBotMsg.id];
     }
 
     // 2. Ensure target audio(s) are transcribed once (reusing existing transcripts & SHA-256 cache).

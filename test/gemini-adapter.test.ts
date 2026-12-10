@@ -148,6 +148,7 @@ describe('Phase 2 Gemini adapter & prompts (offline)', () => {
     assert.ok(RESPOND_SYSTEM_PROMPT.includes('NÃO é um tradutor literal'));
     assert.ok(buildRespondSystemPrompt('ICEstente').includes('Você é o ICEstente'));
     assert.ok(buildRespondSystemPrompt('ICEstente').includes('"ICE"'));
+    assert.ok(buildRespondSystemPrompt('ICEstente').includes('reformule-a de forma mais simples'));
     assert.ok(TRANSCRIBE_SYSTEM_PROMPT.includes('"ICE"'));
 
     const cases = buildRespondEvalCases();

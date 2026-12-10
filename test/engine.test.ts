@@ -1221,4 +1221,96 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.ok(wa.sent.at(-1)?.text.startsWith('ICEstente retomado.'));
     assert.ok(llm.respondCalls.length >= 5);
   });
+
+  it('passes recent context, forwards, audio transcripts, and prior bot reply sources to Gemini on unquoted natural doubt expressions without extra AI calls', async () => {
+    const { engine, wa, llm, clock, groupId } = setup({
+      BOT_NAME: 'ICEstente',
+      DM_DEFAULT_LANG: 'zh',
+      HISTORY_WINDOW_MESSAGES: '3',
+    });
+    wa.bot = { ids: wa.bot.ids, name: 'ICEstente' };
+    wa.audios.set('doubt_aud', { bytes: new Uint8Array([7, 8, 9]), mimeType: 'audio/ogg' });
+    llm.onTranscribe = async () => ({
+      text: 'O cliente precisa enviar a LI antes do embarque no Canal Amarelo.',
+      lang: 'pt',
+      usage: { inputTokens: 200, audioInputTokens: 150, outputTokens: 25 },
+    });
+
+    const dm = '5511999992222@s.whatsapp.net';
+    const dmSender = { jid: dm, phone: '5511999992222' };
+
+    // 1. DM: ICE forwards an audio -> ICEstente explains it in zh.
+    const rFwd = await engine.onMessage({
+      chatId: dm,
+      chatType: 'direct',
+      messageId: 'dm_aud_orig',
+      sender: dmSender,
+      senderName: 'ICE',
+      timestamp: clock.now(),
+      kind: 'audio',
+      audio: { seconds: 10, mimeType: 'audio/ogg', mediaRef: 'doubt_aud' },
+      mentions: [],
+      isForwarded: true,
+      fromMe: false,
+    });
+    assert.equal(rFwd.status, 'replied');
+    const callsAfterFirst = llm.respondCalls.length;
+
+    // 2. ICE expresses natural confusion WITHOUT quoting or using any command ("没听懂，能再说简单点吗？").
+    const rDoubtDm = await engine.onMessage({
+      chatId: dm,
+      chatType: 'direct',
+      messageId: 'dm_doubt_1',
+      sender: dmSender,
+      senderName: 'ICE',
+      timestamp: clock.now() + 5_000,
+      kind: 'text',
+      text: '没听懂，能再说简单点吗？',
+      mentions: [],
+      isForwarded: false,
+      fromMe: false,
+    });
+    assert.equal(rDoubtDm.status, 'replied');
+    if (rDoubtDm.status === 'replied') assert.equal(rDoubtDm.responseLang, 'zh');
+    assert.equal(llm.respondCalls.length, callsAfterFirst + 1, 'must resolve in a single Gemini respond call');
+    const dmDoubtCall = llm.respondCalls.at(-1)!;
+    assert.equal(dmDoubtCall.instruction, '没听懂，能再说简单点吗？');
+    assert.ok(dmDoubtCall.context.some((m) => m.waId === 'dm_aud_orig' && Boolean(m.transcript)), 'forwarded audio transcript must be in context');
+    assert.ok(dmDoubtCall.context.some((m) => m.isBot), 'previous bot explanation must be in context for simpler reformulation');
+
+    // 3. Group: bot explains an older message (outside recent window of 3), then user says "@ICEstente não entendi" WITHOUT quoting the bot!
+    await engine.onMessage(groupMsg(groupId, { messageId: 'old_term', text: '需要电放提单和原产地证', timestamp: clock.now() }));
+    for (let i = 0; i < 4; i++) {
+      clock.advance(1_000);
+      await engine.onMessage(groupMsg(groupId, { messageId: `pad_${i}`, text: `conversa paralela ${i}`, timestamp: clock.now() }));
+    }
+    clock.advance(5_000);
+    const rExplainOld = await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'ask_old',
+        sender: { jid: '5511999991111@s.whatsapp.net', phone: '5511999991111' },
+        senderName: 'Daniel',
+        text: '@ICEstente',
+        quoted: { messageId: 'old_term' },
+        timestamp: clock.now(),
+      }),
+    );
+    assert.equal(rExplainOld.status, 'replied');
+
+    clock.advance(5_000);
+    const rDoubtGroup = await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'grp_doubt',
+        sender: { jid: '5511999991111@s.whatsapp.net', phone: '5511999991111' },
+        senderName: 'Daniel',
+        text: '@ICEstente não entendi',
+        timestamp: clock.now(),
+      }),
+    );
+    assert.equal(rDoubtGroup.status, 'replied');
+    if (rDoubtGroup.status === 'replied') assert.equal(rDoubtGroup.responseLang, 'pt');
+    const grpDoubtCall = llm.respondCalls.at(-1)!;
+    assert.ok(grpDoubtCall.context.some((m) => m.waId === 'old_term'), 'original source from immediately preceding bot reply must be carried into context');
+    assert.ok(grpDoubtCall.context.some((m) => m.isBot), 'immediately preceding bot explanation must be in context');
+  });
 });
