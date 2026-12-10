@@ -52,8 +52,8 @@ function messageTokens(m: StoredMessage): number {
  * Selective context retrieval scoped to a single chat:
  * 1. Target message (highest priority, always included if present) + its immediate neighbors.
  * 2. Prior sources when continuing a bot response.
- * 3. Lexical FTS hits (supporting Portuguese + 1+ char Chinese + cross-language expanded terms).
- * 4. Recent chronological window before the trigger message.
+ * 3. Recent chronological window before the trigger message (newest first so current decisions survive trimming).
+ * 4. Lexical FTS hits filling remaining budget (Portuguese + 1+ char Chinese + cross-language expanded terms).
  * All candidates are deduplicated, strictly isolated to `chatId`, capped by `contextTokenBudget`,
  * and returned in chronological order with traceable `sourceIds`.
  */
@@ -99,7 +99,14 @@ export function retrieveContext(store: Store, cfg: RetrievalConfig, input: Retri
     }
   }
 
-  // 4. Lexical search across original messages & transcripts (for ask / explain / continue).
+  // 4. Recent chronological window first (newest first so recent state & revised decisions survive token trimming).
+  const recentLimit = intent === 'translate' || intent === 'transcribe' ? Math.min(cfg.recentMessages, 6) : cfg.recentMessages;
+  const recent = store.recentBefore(chatId, triggerMessage.id, recentLimit);
+  for (let i = recent.length - 1; i >= 0; i--) {
+    tryAdd(recent[i]);
+  }
+
+  // 5. Lexical search across older messages & transcripts within remaining budget (for ask / explain / continue).
   const maxRetrieved = cfg.maxRetrieved ?? 20;
   let ftsQuery: string | null = null;
   const wantsSearch = intent === 'ask' || intent === 'explain' || intent === 'continue';
@@ -116,20 +123,13 @@ export function retrieveContext(store: Store, cfg: RetrievalConfig, input: Retri
     if (ftsQuery) {
       for (const hit of store.search(chatId, ftsQuery, maxRetrieved)) {
         if (hit.message.id === triggerMessage.id) continue;
-        if (!tryAdd(hit.message)) break;
-        // Include 1 neighbor before/after top hits so answers have immediate conversational context.
+        if (!tryAdd(hit.message)) continue;
+        // Include 1 neighbor before/after hits so older matches retain immediate conversational context.
         for (const nb of store.neighbors(chatId, hit.message.id, 1)) {
           if (nb.id !== triggerMessage.id) tryAdd(nb);
         }
       }
     }
-  }
-
-  // 5. Recent chronological window (newest first while filling budget, then sorted chronologically).
-  const recentLimit = intent === 'translate' || intent === 'transcribe' ? Math.min(cfg.recentMessages, 6) : cfg.recentMessages;
-  const recent = store.recentBefore(chatId, triggerMessage.id, recentLimit);
-  for (let i = recent.length - 1; i >= 0; i--) {
-    tryAdd(recent[i]);
   }
 
   const messages = [...picked.values()].sort((a, b) => (a.timestamp - b.timestamp) || (a.id - b.id));

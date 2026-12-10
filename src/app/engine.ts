@@ -6,6 +6,7 @@ import { classifyInteraction, resolveResponseLang } from '../domain/interaction.
 import { detectLang, estimateTokens, truncate } from '../domain/text.ts';
 import type { AdminCommand, InboundCall, InboundMessage, Intent, Lang, StoredMessage, TargetRef, TranscriptStatus } from '../domain/types.ts';
 import { retrieveContext } from '../memory/retrieval.ts';
+import { extractTerms } from '../memory/search.ts';
 import type { RequestStatus, Store } from '../memory/store.ts';
 import { audioUnavailableReply, budgetExceededReply, errorReply, monthlyAlertMessage, statusReply, truncatedNotice } from '../ops/replies.ts';
 import { AuthService, type ParticipantChange } from './auth-service.ts';
@@ -36,6 +37,7 @@ const LLM_MAX_ATTEMPTS = 2;
 const MAX_BATCH_MESSAGES = 10;
 const MAX_BATCH_WAIT_MS = 12_000;
 const MAX_CONCURRENT_REQUESTS = 3;
+const FOLLOW_UP_WINDOW_MS = 5 * 60_000;
 
 interface PendingForwardBatch {
   chatId: string;
@@ -195,6 +197,29 @@ export class SinoBridgeEngine {
 
     if (msg.quoted?.sender) this.store.resolve(msg.quoted.sender, now);
 
+    const interaction = msg.offline
+      ? ({ type: 'none' } as const)
+      : classifyInteraction(msg, {
+          bot: this.wa.getBotIdentity(),
+          chatType: msg.chatType,
+          senderIsAdmin,
+        });
+
+    // Suppress redundant lone @mentions in DM while a forward batch or request is already processing.
+    const isDmLoneMention =
+      msg.chatType === 'direct' &&
+      !msg.quoted &&
+      !/(?:^|\s)[/／]/.test((msg.text ?? '').trim()) &&
+      interaction.type === 'request' &&
+      interaction.intent === 'explain' &&
+      interaction.instruction === '' &&
+      interaction.target.kind === 'previous';
+    if (isDmLoneMention && (this.pendingBatches.has(msg.chatId) || this.chatChains.has(msg.chatId))) {
+      if (this.pendingBatches.has(msg.chatId)) void this.flushChatBatch(msg.chatId);
+      this.log.debug('dm.mention_suppressed_while_processing', { chatId: msg.chatId, waId: msg.messageId });
+      return { status: 'ignored', reason: 'mention_while_processing' };
+    }
+
     const text = msg.text?.trim() ? msg.text : null;
     const lang = detectLang(text);
     const transcriptStatus = this.initialTranscriptStatus(msg);
@@ -220,15 +245,9 @@ export class SinoBridgeEngine {
     );
 
     if (!inserted.inserted) return { status: 'duplicate', messageId: inserted.id };
-    if (!msg.isForwarded && lang !== 'und') this.store.bumpLang(senderId, msg.senderName ?? null, lang, now);
-    if (msg.offline) return { status: 'stored_silent', messageId: inserted.id };
-
-    const interaction = classifyInteraction(msg, {
-      bot: this.wa.getBotIdentity(),
-      chatType: msg.chatType,
-      senderIsAdmin,
-      dmLang: this.config.dmLang,
-    });
+    if (!msg.isForwarded && lang !== 'und' && !(interaction.type === 'request' && interaction.instruction === '')) {
+      this.store.bumpLang(senderId, msg.senderName ?? null, lang, now);
+    }
     if (interaction.type === 'none') return { status: 'stored_silent', messageId: inserted.id };
 
     if (interaction.type === 'admin') {
@@ -338,12 +357,13 @@ export class SinoBridgeEngine {
 
     const now = this.clock.now();
     const triggerId = batch.messageIds[batch.messageIds.length - 1]!;
+    const intent: Intent = batch.messageIds.length === 1 && batch.lastMsg.kind === 'text' ? 'translate' : 'explain';
     const req = this.store.insertRequest(
       {
         chatId: batch.chatId,
         triggerMessageId: triggerId,
         requesterId: batch.senderId,
-        intent: 'explain',
+        intent,
         instruction: '',
         targetKind: batch.messageIds.length > 1 ? 'batch' : 'self',
       },
@@ -351,13 +371,13 @@ export class SinoBridgeEngine {
     );
     if (!req.inserted) return { status: 'duplicate', messageId: triggerId };
 
-    this.log.debug('batch.flushed', { chatId: batch.chatId, requestId: req.id, count: batch.messageIds.length });
+    this.log.debug('batch.flushed', { chatId: batch.chatId, requestId: req.id, intent, count: batch.messageIds.length });
     return this.executeRequest({
       requestId: req.id,
       triggerId,
       msg: batch.lastMsg,
       senderId: batch.senderId,
-      intent: 'explain',
+      intent,
       instruction: '',
       targetRef: { kind: 'self' },
       batchTargetIds: batch.messageIds,
@@ -432,11 +452,15 @@ export class SinoBridgeEngine {
         })();
 
     const targetUnavailable = !isBatch && (targetRef.kind === 'quoted' || targetRef.kind === 'previous') && targets.length === 0;
+    const isUnquotedAsk = intent === 'ask' && targets.length === 0;
+    const isUnquotedLoneExplain = intent === 'explain' && instruction === '' && !triggerMessage.quotedWaId;
     const referencedBotMsg =
       intent === 'continue' && triggerMessage.quotedWaId
         ? this.store.getMessageByWaId(msg.chatId, triggerMessage.quotedWaId)
-        : intent === 'ask' && targets.length === 0
-          ? this.store.recentBefore(msg.chatId, triggerMessage.id, 2).findLast((m) => m.isBot) ?? null
+        : isUnquotedAsk || isUnquotedLoneExplain
+          ? this.store
+              .recentBefore(msg.chatId, triggerMessage.id, isUnquotedAsk ? 2 : 1)
+              .findLast((m) => m.isBot && triggerMessage.timestamp - m.timestamp <= FOLLOW_UP_WINDOW_MS) ?? null
           : null;
     const priorReq = referencedBotMsg ? this.store.requestByResponseMessage(referencedBotMsg.id) : null;
     const priorSourceIds = referencedBotMsg
@@ -540,15 +564,17 @@ export class SinoBridgeEngine {
       });
     }
 
-    // 4. Optional cross-language query expansion (only when chat history exceeds the recent window).
+    // 4. Optional cross-language query expansion (only for open group history questions beyond the recent window).
     let expandedTerms: string[] = [];
     let totalCostMicros = 0;
-    const expandSeed = [instruction, ...targets.map((t) => t.text ?? t.transcript ?? '')].filter(Boolean).join(' ').trim();
     const needsExpansion =
-      expandSeed !== '' &&
+      msg.chatType === 'group' &&
+      intent === 'ask' &&
+      targets.length === 0 &&
+      referencedBotMsg === null &&
       this.config.llm.models.expand !== '' &&
-      (intent === 'ask' || intent === 'explain' || intent === 'continue') &&
-      this.store.countMessages(msg.chatId) > this.config.retrieval.recentMessages + targets.length;
+      extractTerms(instruction).length > 0 &&
+      this.store.countMessages(msg.chatId) > this.config.retrieval.recentMessages + 1;
     if (needsExpansion) {
       const expModel = this.config.llm.models.expand;
       const expandMaxOutput = effectiveMaxOutputTokens('expand', this.config.llm.maxOutputTokens, this.config.llm.thinkingLevel, { model: expModel });
@@ -559,11 +585,11 @@ export class SinoBridgeEngine {
           model: expModel,
           passive: false,
           continuation: requestAdmitted,
-          estimate: { inputTokens: estimateTokens(expandSeed) + 150, outputTokens: expandMaxOutput },
+          estimate: { inputTokens: estimateTokens(instruction) + 150, outputTokens: expandMaxOutput },
           ref: `exp:${requestId}`,
           now: this.clock.now(),
         },
-        () => this.llm.expandQuery({ text: expandSeed, lang: responseLang, model: expModel, maxOutputTokens: expandMaxOutput }),
+        () => this.llm.expandQuery({ text: instruction, lang: responseLang, model: expModel, maxOutputTokens: expandMaxOutput }),
       );
       if (!exp.ok && exp.kind === 'unauthorized') {
         return finish('denied', this.unauthorizedReason(), { targetMessageId: primaryTarget?.id ?? null, responseLang });

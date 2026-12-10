@@ -144,6 +144,82 @@ describe('memory, bilingual search & selective retrieval', () => {
     }
   });
 
+  it('prioritizes recent messages and updated decisions over older lexical FTS matches under a tight token budget', () => {
+    const db = openDatabase(':memory:');
+    const store = new Store(db);
+    store.ensureChat('g1@g.us', 'group', 'Comex', 1000);
+
+    // Several long older messages repeating "contrato" with superseded prices.
+    const oldIds: number[] = [];
+    for (let i = 0; i < 6; i++) {
+      const m = store.insertMessage(
+        {
+          chatId: 'g1@g.us', waId: `old_c_${i}`, senderId: 'u1', senderName: 'Ana', timestamp: 1000 + i * 100, kind: 'text',
+          text: `Proposta antiga ${i} do contrato de frete com valor inicial de 12万 e embarque na sexta-feira segundo minuta preliminar ${'detalhe '.repeat(18)}`,
+          lang: 'pt', quotedWaId: null, quotedText: null, isBot: false, isForwarded: false, audioSeconds: null, mediaRef: null, transcriptStatus: 'none',
+        },
+        1000 + i * 100,
+      );
+      oldIds.push(m.id);
+    }
+
+    // Newer superseding decision that does NOT even repeat the word "contrato".
+    const revised = store.insertMessage(
+      {
+        chatId: 'g1@g.us', waId: 'rev_1', senderId: 'u2', senderName: 'Wei', timestamp: 50_000, kind: 'text',
+        text: 'Atualização final: fechamos em 11.5万 e embarque mudou para terça-feira.',
+        lang: 'pt', quotedWaId: null, quotedText: null, isBot: false, isForwarded: false, audioSeconds: null, mediaRef: null, transcriptStatus: 'none',
+      },
+      50_000,
+    );
+    const trigger = store.insertMessage(
+      {
+        chatId: 'g1@g.us', waId: 'ask_c', senderId: 'u1', senderName: 'Ana', timestamp: 60_000, kind: 'text',
+        text: '@ICEstente qual é o valor do contrato?', lang: 'pt', quotedWaId: null, quotedText: null, isBot: false,
+        isForwarded: false, audioSeconds: null, mediaRef: null, transcriptStatus: 'none',
+      },
+      60_000,
+    );
+
+    // Tight budget (120 tokens) cannot hold all 6 long older FTS matches + recent decision -> recent decision MUST win!
+    const ctx = retrieveContext(
+      store,
+      { recentMessages: 4, maxRetrieved: 10, contextTokenBudget: 120 },
+      {
+        chatId: 'g1@g.us',
+        triggerMessage: store.getMessage(trigger.id)!,
+        intent: 'ask',
+        instruction: 'qual é o valor do contrato?',
+        target: null,
+      },
+    );
+
+    assert.ok(ctx.sourceIds.includes(revised.id), 'recent updated decision must survive tight budget ahead of older lexical hits');
+    assert.ok(ctx.estimatedTokens <= 120);
+
+    // Tied BM25 FTS matches must prefer the newer message first.
+    const oldTie = store.insertMessage(
+      {
+        chatId: 'g1@g.us', waId: 'tie_old', senderId: 'u1', senderName: 'Ana', timestamp: 70_000, kind: 'text',
+        text: 'prazo canal verde', lang: 'pt', quotedWaId: null, quotedText: null, isBot: false, isForwarded: false,
+        audioSeconds: null, mediaRef: null, transcriptStatus: 'none',
+      },
+      70_000,
+    );
+    const newTie = store.insertMessage(
+      {
+        chatId: 'g1@g.us', waId: 'tie_new', senderId: 'u1', senderName: 'Ana', timestamp: 80_000, kind: 'text',
+        text: 'prazo canal verde', lang: 'pt', quotedWaId: null, quotedText: null, isBot: false, isForwarded: false,
+        audioSeconds: null, mediaRef: null, transcriptStatus: 'none',
+      },
+      80_000,
+    );
+    const hits = store.search('g1@g.us', buildFtsQuery(['prazo', 'verde'])!, 2);
+    assert.equal(hits[0]?.message.id, newTie.id);
+    assert.equal(hits[1]?.message.id, oldTie.id);
+    db.close();
+  });
+
   it('migration v4 removes historical simulated shadow replies while preserving real messages, requests, ledger and FK integrity', () => {
     const db = new DatabaseSync(':memory:');
     db.exec('PRAGMA foreign_keys = ON');

@@ -25,7 +25,6 @@ export interface ClassifyOptions {
   bot: BotIdentity;
   chatType: ChatType;
   senderIsAdmin: boolean;
-  dmLang: Lang;
 }
 
 const COMMANDS: Record<string, Intent> = {
@@ -74,6 +73,12 @@ function targetFor(msg: InboundMessage, fallback: TargetRef): TargetRef {
   return msg.quoted ? { kind: 'quoted', waId: msg.quoted.messageId } : fallback;
 }
 
+function slashTarget(msg: InboundMessage, intent: Intent, rest: string): TargetRef {
+  const fallback: TargetRef =
+    intent === 'ask' ? { kind: 'none' } : intent === 'transcribe' || rest === '' ? { kind: 'previous' } : { kind: 'self' };
+  return targetFor(msg, fallback);
+}
+
 export function classifyInteraction(msg: InboundMessage, opts: ClassifyOptions): Interaction {
   if (msg.fromMe) return { type: 'none' };
   const { bot } = opts;
@@ -92,29 +97,27 @@ export function classifyInteraction(msg: InboundMessage, opts: ClassifyOptions):
   const slash = msg.isForwarded ? null : parseSlash(instruction);
 
   if (opts.chatType === 'direct') {
-    if (msg.isForwarded) return { type: 'request', intent: 'explain', instruction: '', target: { kind: 'self' } };
+    if (msg.isForwarded) {
+      return { type: 'request', intent: msg.kind === 'text' ? 'translate' : 'explain', instruction: '', target: { kind: 'self' } };
+    }
     if (slash && opts.senderIsAdmin && ADMIN_COMMANDS[slash.word]) {
       return { type: 'admin', command: ADMIN_COMMANDS[slash.word]! };
     }
     if (slash && COMMANDS[slash.word]) {
-      return { type: 'request', intent: COMMANDS[slash.word]!, instruction: slash.rest, target: targetFor(msg, { kind: 'self' }) };
+      const intent = COMMANDS[slash.word]!;
+      return { type: 'request', intent, instruction: slash.rest, target: slashTarget(msg, intent, slash.rest) };
     }
     if (replyToBot) return { type: 'request', intent: 'continue', instruction, target: targetFor(msg, { kind: 'none' }) };
     if (msg.quoted) return { type: 'request', intent: instruction ? 'ask' : 'explain', instruction, target: targetFor(msg, { kind: 'none' }) };
-
-    const lang = detectLang(raw);
-    if (msg.kind === 'audio' || raw === '' || (lang !== 'und' && lang !== opts.dmLang)) {
-      return { type: 'request', intent: 'explain', instruction: '', target: { kind: 'self' } };
-    }
+    if (mentioned && instruction === '') return { type: 'request', intent: 'explain', instruction: '', target: { kind: 'previous' } };
+    if (msg.kind === 'audio' || instruction === '') return { type: 'request', intent: 'explain', instruction: '', target: { kind: 'self' } };
     return { type: 'request', intent: 'ask', instruction, target: { kind: 'none' } };
   }
 
   // Group chat: silent unless explicitly invoked via slash command, @mention, or reply to bot.
   if (slash && COMMANDS[slash.word]) {
     const intent = COMMANDS[slash.word]!;
-    const fallback: TargetRef =
-      intent === 'ask' ? { kind: 'none' } : intent === 'transcribe' || slash.rest === '' ? { kind: 'previous' } : { kind: 'self' };
-    return { type: 'request', intent, instruction: slash.rest, target: targetFor(msg, fallback) };
+    return { type: 'request', intent, instruction: slash.rest, target: slashTarget(msg, intent, slash.rest) };
   }
   if (mentioned) {
     if (instruction === '') return { type: 'request', intent: 'explain', instruction: '', target: targetFor(msg, { kind: 'previous' }) };

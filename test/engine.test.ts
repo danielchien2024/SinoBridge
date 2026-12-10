@@ -629,11 +629,14 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
 
     const dm1Call = llm.respondCalls.find((c) => c.chatId === dm1)!;
     const dm2Call = llm.respondCalls.find((c) => c.chatId === dm2)!;
+    assert.equal(dm1Call.intent, 'explain', 'multi-item forward batch uses integrated explain');
     assert.equal(dm1Call.targets?.length, 4);
     assert.equal(dm1Call.responseLang, 'pt');
     assert.equal(dm1Call.context.every((m) => m.chatId === dm1), true);
+    assert.equal(dm2Call.intent, 'translate', 'single forwarded text uses direct translate');
     assert.equal(dm2Call.targets, undefined);
     assert.equal(dm2Call.target?.waId, 'other_dm');
+    assert.equal(dm2Call.responseLang, 'pt');
     assert.equal(dm2Call.context.every((m) => m.chatId === dm2), true);
     // Forwarded Chinese bursts must never bump zh on sender's language profile.
     assert.equal(store.getProfile(dm1)?.zh ?? 0, 0);
@@ -1288,8 +1291,134 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     );
     assert.equal(rDoubtGroup.status, 'replied');
     if (rDoubtGroup.status === 'replied') assert.equal(rDoubtGroup.responseLang, 'pt');
+    assert.equal(llm.expandCalls.length, 0, 'immediate unquoted follow-up doubt must NOT trigger an extra expandQuery call');
     const grpDoubtCall = llm.respondCalls.at(-1)!;
     assert.ok(grpDoubtCall.context.some((m) => m.waId === 'old_term'), 'original source from immediately preceding bot reply must be carried into context');
     assert.ok(grpDoubtCall.context.some((m) => m.isBot), 'immediately preceding bot explanation must be in context');
+  });
+
+  it('handles DM instructions in any language, suppresses redundant lone mentions during processing, expands context on post-reply mention, and avoids unnecessary expandQuery calls', async () => {
+    const { engine, wa, llm, clock, groupId } = setup({
+      BOT_NAME: 'ICEstente',
+      DM_DEFAULT_LANG: 'zh',
+      FORWARD_BATCH_WINDOW_MS: '60',
+      HISTORY_WINDOW_MESSAGES: '2',
+    });
+    wa.bot = { ids: wa.bot.ids, name: 'ICEstente' };
+    const dm = '5511999991111@s.whatsapp.net';
+    const daniel = { jid: dm, phone: '5511999991111' };
+
+    const dmMsg = (id: string, overrides: Partial<InboundMessage>): InboundMessage => ({
+      chatId: dm,
+      chatType: 'direct',
+      messageId: id,
+      sender: daniel,
+      senderName: 'Daniel',
+      timestamp: clock.now(),
+      kind: 'text',
+      mentions: [],
+      isForwarded: false,
+      fromMe: false,
+      ...overrides,
+    });
+
+    // 1. Single forwarded Portuguese text in DM -> direct translate to zh; lone @ICEstente while pending flushes immediately without duplicate reply!
+    let releaseFirstRespond!: () => void;
+    const firstRespondStarted = new Promise<void>((res) => {
+      llm.onRespond = async () => {
+        res();
+        await new Promise<void>((r) => {
+          releaseFirstRespond = r;
+        });
+        return { text: '集装箱已在绿色通道放行。', usage: { inputTokens: 200, outputTokens: 25 } };
+      };
+    });
+
+    assert.equal((await engine.onMessage(dmMsg('fwd_single_pt', { isForwarded: true, text: 'O contêiner foi liberado no Canal Verde.' }))).status, 'batched');
+    // Lone @ICEstente while batch is pending -> flushes batch immediately and is suppressed.
+    const duringPending = await engine.onMessage(dmMsg('mention_pending', { text: '@ICEstente', mentions: ['999000111@lid'] }));
+    assert.equal(duringPending.status, 'ignored');
+    if (duringPending.status === 'ignored') assert.equal(duringPending.reason, 'mention_while_processing');
+
+    await firstRespondStarted;
+    // Another lone @ICEstente while request is in-flight -> also suppressed!
+    const duringInFlight = await engine.onMessage(dmMsg('mention_inflight', { text: '@ICEstente', mentions: ['999000111@lid'] }));
+    assert.equal(duringInFlight.status, 'ignored');
+    if (duringInFlight.status === 'ignored') assert.equal(duringInFlight.reason, 'mention_while_processing');
+
+    releaseFirstRespond();
+    await engine.flushBatches();
+
+    assert.equal(llm.respondCalls.length, 1, 'redundant lone mentions during batch/in-flight must not generate extra replies');
+    assert.equal(llm.respondCalls[0]?.intent, 'translate');
+    assert.equal(llm.respondCalls[0]?.responseLang, 'zh');
+    assert.equal(llm.respondCalls[0]?.target?.waId, 'fwd_single_pt');
+
+    // 2. Lone @ICEstente AFTER the reply finishes -> processed as broader contextual explanation carrying prior reply + original message!
+    llm.onRespond = async () => ({ text: 'Explicação contextual ampliada.', usage: { inputTokens: 250, outputTokens: 40 } });
+    clock.advance(5_000);
+    const afterReply = await engine.onMessage(dmMsg('mention_after', { text: '@ICEstente', mentions: ['999000111@lid'] }));
+    assert.equal(afterReply.status, 'replied');
+    assert.equal(llm.respondCalls.length, 2);
+    const expandCtxCall = llm.respondCalls[1]!;
+    assert.equal(expandCtxCall.intent, 'explain');
+    assert.equal(expandCtxCall.target?.waId, 'fwd_single_pt');
+    assert.ok(expandCtxCall.context.some((m) => m.isBot), 'post-reply lone mention carries previous bot reply for broader explanation');
+
+    // 3. Explicit Portuguese instruction in DM when DM_DEFAULT_LANG=zh -> kept as ask with full instruction, replies in pt (never hijacked as explain target=self).
+    clock.advance(5_000);
+    const ptInstruction = await engine.onMessage(dmMsg('dm_pt_ins', { text: 'Explique em português o que significa Canal Verde.' }));
+    assert.equal(ptInstruction.status, 'replied');
+    if (ptInstruction.status === 'replied') assert.equal(ptInstruction.responseLang, 'pt');
+    const ptInsCall = llm.respondCalls.at(-1)!;
+    assert.equal(ptInsCall.intent, 'ask');
+    assert.equal(ptInsCall.instruction, 'Explique em português o que significa Canal Verde.');
+    assert.equal(ptInsCall.target, null);
+    // Even with > HISTORY_WINDOW_MESSAGES (2) in DM, 0 expandQuery calls were made!
+    assert.equal(llm.expandCalls.length, 0);
+
+    // 4. In a group with > HISTORY_WINDOW_MESSAGES (2), simple requests (lone mention, quoted instruction, reply to bot) skip expandQuery; open history question runs it.
+    for (let i = 0; i < 4; i++) {
+      clock.advance(1_000);
+      await engine.onMessage(groupMsg(groupId, { messageId: `lat_${i}`, text: `Mensagem histórica ${i}`, timestamp: clock.now() }));
+    }
+    clock.advance(1_000);
+    await engine.onMessage(groupMsg(groupId, { messageId: 'lat_lone', sender: daniel, text: '@ICEstente', mentions: ['999000111@lid'], timestamp: clock.now() }));
+    clock.advance(1_000);
+    await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'lat_quoted',
+        sender: daniel,
+        text: '@ICEstente traduza pro ICE',
+        quoted: { messageId: 'lat_0' },
+        mentions: ['999000111@lid'],
+        timestamp: clock.now(),
+      }),
+    );
+    const lastBotWaId = wa.sent.at(-1)!.waId;
+    clock.advance(1_000);
+    await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'lat_cont',
+        sender: daniel,
+        text: 'pode resumir mais?',
+        quoted: { messageId: lastBotWaId, sender: { jid: '999000111@lid' } },
+        timestamp: clock.now(),
+      }),
+    );
+    assert.equal(llm.expandCalls.length, 0, 'lone mention, quoted instruction and continue must NOT call expandQuery');
+
+    // Genuine open group history question after conversation moves on -> DOES call expandQuery once.
+    clock.advance(10 * 60_000);
+    await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'lat_open_q',
+        sender: daniel,
+        text: '@ICEstente qual foi o valor do frete combinado?',
+        mentions: ['999000111@lid'],
+        timestamp: clock.now(),
+      }),
+    );
+    assert.equal(llm.expandCalls.length, 1, 'open group history question beyond recent window still uses cross-language expandQuery');
   });
 });

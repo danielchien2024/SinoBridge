@@ -309,7 +309,7 @@ export class Store {
       `SELECT m.*, bm25(message_fts) AS rank FROM message_fts
        JOIN messages m ON m.id = message_fts.rowid
        WHERE message_fts MATCH ? AND m.chat_id = ?
-       ORDER BY rank LIMIT ?`,
+       ORDER BY rank, m.ts DESC, m.id DESC LIMIT ?`,
       ftsQuery, chatId, limit,
     ).map((r) => ({ message: toMessage(r), rank: Number(r['rank']) }));
   }
