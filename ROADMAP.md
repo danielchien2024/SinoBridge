@@ -58,27 +58,39 @@ Cada fase só começa após **aprovação explícita** do responsável pelo proj
 - [x] `BaileysAdapter` + `src/main.ts` (`npm run start:shadow`): modo silencioso (`WA_SHADOW_MODE=true`), QR no terminal ou código de 8 dígitos (`WA_PAIRING_NUMBER`), reconexão exponencial com guarda contra sockets concorrentes, coleta de `LID ↔ telefone`, recusa de chamadas e testes offline completos
 - [x] Ajustes pós-teste real e revisão: revogação imediata de autorização por presença (inclusive em reconexões e pedidos/transcrições em andamento, sem reativação por metadados obsoletos), remoção de cooldown/tetos horários com fila estável por chat e concorrência global limitada, agrupamento estrito de encaminhamentos no privado sem duplicação no prompt, modo sombra sem contaminar `messages`, recuperação de áudios após 503/orçamento/reinício via metadados temporários em `media_ref` + backoff (migração v3), fonte única de thinking/geração/reserva e remoção da equivalência de 9º dígito (preservando LID/PN nativo)
 - [x] Ajustes finais da Fase 3 pós-revisão: eliminação de loops na fila de transcrição (`evaluated_at IS NOT NULL`, cursor monotônico por dreno e parada imediata em erro de orçamento/configuração), autorização e conectividade centralizadas nos pontos comuns (`isChatAuthorized`, `callAuthorizedLlm`, `sendAndStoreReply`, `onDisconnect`), recuperação imediata no startup de instância única (reservas, transcrições e requests interrompidos), encerramento gracioso sem novas entradas com dreno limitado por timeout e tratamento de rejeições (`Promise.allSettled`), e limpeza pontual de respostas simuladas antigas do modo sombra (migração v4)
-- [ ] **Pendente (revalidação pontual no WhatsApp real):** confirmar interrupção imediata ao remover o último autorizador (inclusive em desconexão/reconexão), lote de encaminhamentos no privado sem misturar pedidos independentes, isolamento do modo sombra em `messages` após reinício e recuperação imediata de áudio pendente após 503/reinício
+- [x] Ajustes pós-revalidação real da Fase 3 e identidade: reativação imediata da autorização ao retorno do autorizador (mesmo com `groupMetadata` obsoleto ou evento `add` com LID puro, retomando atendimento a todos sem depender de mensagem dele), ciclo de vida `left` preservado na remoção do próprio bot sem consultar `groupMetadata` (`forbidden`), priorização do idioma oposto (`pt-BR ⇄ zh-Hans`) em traduções/compreensões de grupo sem indicação explícita (usando contexto quando bilíngue ou ambíguo), identidade visível `ICEstente` (`BOT_NAME`), preservação do nome `ICE` em caracteres latinos e configuração local dos usuários autorizados/admin
+- [ ] **Pendente (revalidação pontual final no WhatsApp real):** confirmar reativação imediata ao reincluir o autorizador (sem precisar enviar mensagem dele), permanência em `left` sem erro `forbidden` após `auth.group_left`, idioma oposto nos grupos (incluindo conteúdo bilíngue/ambíguo) e exibição da identidade `ICEstente` / preservação de `ICE`
 
 **Critérios de aceitação da Fase 3**
 - `npm run typecheck` e `npm test` passam 100% offline cobrindo `auth-store`, `normalize`, `media-cache`, `BaileysAdapter` e refinamentos de truncamento/orçamento.
 - Em teste real com a conta dedicada (`WA_SHADOW_MODE=true`): 0 mensagens enviadas indevidamente, 0 duplicatas, sessão restaurada após reinício sem novo pareamento, áudios transcritos uma vez com `media_ref=null`.
-- Grupo sem autorizador não armazena mensagens e entra em fluxo de saída confirmada; incerteza de LID suspende sem sair.
+- Grupo sem autorizador não armazena mensagens, entra em fluxo de saída confirmada, reativa imediatamente se o autorizador retornar e permanece em `left` após a saída do bot; incerteza de LID suspende sem sair.
 - Ligações 1:1, em grupo e de vídeo recusadas/ignoradas sem travar o processo.
 - Decisão explícita de manter Baileys v7 ou acionar Plano B (Whatsmeow) com base na estabilidade observada no teste real.
 
-## Fase 4 — Experiência completa em grupos/privado e memória de longo prazo (aguardando aprovação)
+## Fase 4 — Experiência completa em grupos/privado e memória de longo prazo (planejada, aguardando aprovação)
 
-- Ativação das respostas interativas (`WA_SHADOW_MODE=false`) em grupos autorizados e encaminhamentos no privado
-- Ajuste fino de prompts, formato adaptativo de resposta e citações de autor/data com tráfego real
-- Validação e implementação incremental da memória contextual de longo prazo (ADR-009: consolidação espaçada de decisões vigentes/substituídas, responsáveis, prazos e pendências com rastreabilidade e uso seletivo de `thinkingLevel=MEDIUM` apenas na consolidação)
+- Ativação das respostas interativas (`WA_SHADOW_MODE=false`) com identidade visível **`ICEstente`**
+- **Experiência no privado (DM, padrão `zh-Hans` para ICE):**
+  - Texto encaminhado isoladamente → tradução direta
+  - Áudio encaminhado isoladamente → explicação breve e direta no idioma preferencial do usuário (com transcrição integral disponível sob demanda)
+  - Múltiplos textos e áudios encaminhados simultaneamente → compreensão integrada com baixa latência (agrupamento natural sem esperas artificiais, preservando solicitações independentes)
+  - Menção isolada durante processamento → evitar resposta redundante; após a resposta → compreensão contextual mais ampla
+  - Instruções explícitas em linguagem natural (pt/zh) prevalecem sobre qualquer comportamento padrão
+- **Experiência nos grupos:**
+  - Manter silêncio absoluto padrão; menções isoladas compreendendo o conjunto relevante de mensagens do contexto do grupo, com prioridade explícita a citações
+  - Não atribuir ao remetente de um encaminhamento a autoria do conteúdo original sem evidência; preservar `ICE` em caracteres latinos
+- **Memória contextual de longo prazo (evolução da ADR-009):**
+  - Perfil contextual persistente de **ICE** (sem memória pessoal consolidada para o administrador/testes) + memória consolidada individual e isolada por grupo (`group_memory_notes`), atualizadas incrementalmente e de forma espaçada em segundo plano sobre o delta
+  - Preservação integral do histórico primário, rastreabilidade (`source_message_ids`) e isolamento entre conversas; padrão `thinkingLevel=LOW` com avaliação empírica seletiva de `MEDIUM` na consolidação (qualidade × latência × tokens sob o `BudgetLedger`)
 - Avaliação empírica da recuperação (decisão baseada em dados sobre necessidade ou não de busca semântica/embeddings)
 
 **Critérios de aceitação**
-- Menção isolada explica contextualmente a mensagem citada ou anterior; continuidade por resposta ao bot mantém contexto anterior.
-- Encaminhamentos e áudios no privado por autorizados respondidos em pt-BR por padrão.
-- Em ≥ 20 perguntas com histórico conhecido (incluindo buscas entre idiomas e termos chineses curtos), ≥ 85% corretas e rastreáveis; 0 alucinações quando o contexto não existe.
-- Idioma da resposta corresponde ao solicitante (ou instrução explícita) em ≥ 98% dos casos.
+- Privado: texto encaminhado isolado traduzido diretamente; áudio encaminhado isolado explicado de forma breve/direta em `zh-Hans` (com transcrição sob demanda); rajadas de encaminhamentos compreendidas em conjunto com baixa latência; menção em voo sem duplicidade e pós-resposta ampliando o contexto.
+- Grupos: silêncio padrão mantido; menção isolada interpreta o conjunto relevante (priorizando citação explícita) no idioma oposto ao conteúdo discutido; zero atribuição indevida de autoria em encaminhamentos; `ICE` preservado em caracteres latinos.
+- Memória contextual: perfil de ICE e notas consolidadas por grupo atualizam incrementalmente sem degradar latência interativa, com isolamento entre grupos e rastreabilidade a `messages`.
+- Em ≥ 20 perguntas com histórico conhecido (incluindo decisões revisadas, buscas entre idiomas e termos chineses curtos), ≥ 85% corretas e rastreáveis; 0 alucinações quando o contexto não existe.
+- Idioma da resposta corresponde às regras de grupo/privado (ou instrução explícita) em ≥ 98% dos casos.
 
 ## Fase 5 — Operação contínua no Google Cloud (aguardando aprovação)
 

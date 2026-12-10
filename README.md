@@ -1,17 +1,17 @@
 # SinoBridge
 
-**Intérprete conversacional bilíngue com memória contextual** (**português brasileiro ⇄ chinês simplificado**) para grupos comuns do WhatsApp. Ferramenta privada e de pequena escala voltada a comunicação objetiva e sem ruídos em grupos profissionais (despachantes aduaneiros, advogados, contadores, responsáveis técnicos) e grupos de amigos.
+**Intérprete conversacional bilíngue com memória contextual** (**português brasileiro ⇄ chinês simplificado**) para grupos comuns do WhatsApp (nome visível do assistente no WhatsApp: **`ICEstente`**). Ferramenta privada e de pequena escala voltada a comunicação objetiva e sem ruídos em grupos profissionais (despachantes aduaneiros, advogados, contadores, responsáveis técnicos) e grupos de amigos.
 
 > [!IMPORTANT]
-> Status: **Fase 3 (adaptador WhatsApp Baileys v7 em modo silencioso) validada em teste real e ajustada em `feat/phase-3-whatsapp`**, aguardando revalidação pontual antes do merge e da Fase 4. Google Cloud segue bloqueado até aprovação da Fase 5. Veja [ROADMAP.md](ROADMAP.md) e [ARCHITECTURE.md](ARCHITECTURE.md).
+> Status: **Fase 3 (adaptador WhatsApp Baileys v7 em modo silencioso) revalidada em teste real e com ajustes finais aplicados em `feat/phase-3-whatsapp`**, aguardando revalidação pontual e aprovação para merge e início da Fase 4. Google Cloud segue bloqueado até aprovação da Fase 5. Veja [ROADMAP.md](ROADMAP.md) e [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Como funciona
 
-- **Compreensão contextualizada por padrão:** ao mencionar o bot isoladamente (`@SinoBridge`), ele explica a mensagem citada ou a mensagem relevante anterior considerando o histórico, nuances culturais e referências implícitas.
+- **Compreensão contextualizada por padrão:** ao mencionar o assistente isoladamente (`@ICEstente`), ele explica a mensagem citada ou a mensagem relevante anterior no idioma oposto ao conteúdo discutido (`pt-BR ⇄ zh-Hans`), considerando o histórico, nuances culturais e referências implícitas.
 - **Tradução e transcrição integrais sob demanda:** `/t`, `/翻译`, `/transcrever` ou instruções explícitas em linguagem natural.
 - **Perguntas sobre o histórico:** responde no idioma de quem perguntou, citando o contexto recuperado, sem inventar informações.
 - **Continuidade natural:** responder a uma mensagem do próprio bot continua o assunto com o contexto anterior.
-- **Encaminhamentos no privado (inclusive em lote):** mensagens e áudios encaminhados simultaneamente no privado por pessoas autorizadas são agrupados em janela curta (`FORWARD_BATCH_WINDOW_MS`) e explicados em conjunto em português brasileiro (configurável via `DM_DEFAULT_LANG`).
+- **Encaminhamentos no privado (inclusive em lote):** mensagens e áudios encaminhados simultaneamente no privado por pessoas autorizadas são agrupados em janela curta (`FORWARD_BATCH_WINDOW_MS`) e explicados no idioma preferencial configurado (`DM_DEFAULT_LANG`, ex.: `zh` para o cliente principal).
 - **Áudios passivos:** compreende também áudios não direcionados ao bot, transcrevendo uma única vez e reutilizando o texto sem acumular arquivos de mídia.
 - **Silêncio padrão e recusa de chamadas:** nunca fala sem ser chamado (0 tokens interativos) e recusa/ignora ligações e videochamadas.
 - **Autorização por presença:** qualquer grupo com pelo menos uma pessoa autorizadora fica ativo para todos os membros; sem autorizador, o serviço é interrompido e o grupo é abandonado após confirmação.
