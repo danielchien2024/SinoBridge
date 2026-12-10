@@ -1113,4 +1113,112 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
       process.off('unhandledRejection', onUnhandled);
     }
   });
+
+  it('prioritizes opposite language in group translate/explain, uses context when bilingual, and respects ICEstente identity', async () => {
+    const { engine, wa, llm, clock, groupId } = setup({ BOT_NAME: 'ICEstente', DM_DEFAULT_LANG: 'zh' });
+    wa.bot = { ids: wa.bot.ids, name: 'ICEstente' };
+
+    const daniel = { jid: '5511999991111@s.whatsapp.net', phone: '5511999991111' };
+    const ice = { jid: '5511999992222@s.whatsapp.net', phone: '5511999992222' };
+
+    // Build strong profiles: Daniel = pt, ICE = zh.
+    for (let i = 0; i < 4; i++) {
+      await engine.onMessage(groupMsg(groupId, { messageId: `dp_${i}`, sender: daniel, senderName: 'Daniel', text: `Mensagem em português número ${i}`, timestamp: clock.now() + i * 1000 }));
+      await engine.onMessage(groupMsg(groupId, { messageId: `ip_${i}`, sender: ice, senderName: 'ICE', text: `第${i}条中文消息，确认一下`, timestamp: clock.now() + 10_000 + i * 1000 }));
+    }
+
+    // 1. Daniel (pt speaker) quotes a Portuguese message and calls @ICEstente / @ICEstente traduz -> replies in zh!
+    const ptMsg = 'O despachante confirmou que o contêiner foi liberado no Canal Verde.';
+    await engine.onMessage(groupMsg(groupId, { messageId: 'pt_target', sender: daniel, senderName: 'Daniel', text: ptMsg, timestamp: clock.now() + 20_000 }));
+    const rPtToZh = await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'ask_pt_to_zh',
+        sender: daniel,
+        senderName: 'Daniel',
+        text: '@ICEstente traduz',
+        quoted: { messageId: 'pt_target' },
+        timestamp: clock.now() + 21_000,
+      }),
+    );
+    assert.equal(rPtToZh.status, 'replied');
+    if (rPtToZh.status === 'replied') assert.equal(rPtToZh.responseLang, 'zh');
+
+    // 2. ICE (zh speaker) quotes a Chinese message and calls @ICEstente -> replies in pt!
+    await engine.onMessage(groupMsg(groupId, { messageId: 'zh_target', sender: ice, senderName: 'ICE', text: '这批货明天上午装柜，需要确认提单', timestamp: clock.now() + 22_000 }));
+    const rZhToPt = await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'ask_zh_to_pt',
+        sender: ice,
+        senderName: 'ICE',
+        text: '@ICEstente',
+        quoted: { messageId: 'zh_target' },
+        timestamp: clock.now() + 23_000,
+      }),
+    );
+    assert.equal(rZhToPt.status, 'replied');
+    if (rZhToPt.status === 'replied') assert.equal(rZhToPt.responseLang, 'pt');
+
+    // 3. Inline `/traduzir 明天开会` strips command prefix so content is pure zh -> replies in pt!
+    const rInline = await engine.onMessage(
+      groupMsg(groupId, { messageId: 'inline_tr', sender: daniel, senderName: 'Daniel', text: '/traduzir 明天下午三点开会', timestamp: clock.now() + 24_000 }),
+    );
+    assert.equal(rInline.status, 'replied');
+    if (rInline.status === 'replied') assert.equal(rInline.responseLang, 'pt');
+
+    // 4. Bilingual target uses requester context: ICE gets zh, Daniel gets pt.
+    await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'bi_target',
+        sender: { jid: '8613800138000@s.whatsapp.net', phone: '8613800138000' },
+        senderName: 'Wei',
+        text: 'O frete subiu 200 USD，周五前要确认提单',
+        timestamp: clock.now() + 25_000,
+      }),
+    );
+    const rBiIce = await engine.onMessage(
+      groupMsg(groupId, { messageId: 'bi_ice', sender: ice, senderName: 'ICE', text: '@ICEstente', quoted: { messageId: 'bi_target' }, timestamp: clock.now() + 26_000 }),
+    );
+    const rBiDaniel = await engine.onMessage(
+      groupMsg(groupId, { messageId: 'bi_dan', sender: daniel, senderName: 'Daniel', text: '@ICEstente', quoted: { messageId: 'bi_target' }, timestamp: clock.now() + 27_000 }),
+    );
+    assert.equal(rBiIce.status, 'replied');
+    assert.equal(rBiDaniel.status, 'replied');
+    if (rBiIce.status === 'replied') assert.equal(rBiIce.responseLang, 'zh');
+    if (rBiDaniel.status === 'replied') assert.equal(rBiDaniel.responseLang, 'pt');
+
+    // 5. Explicit directive overrides opposite-language default.
+    const rExplicit = await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'exp_pt',
+        sender: daniel,
+        senderName: 'Daniel',
+        text: '@ICEstente explica em português',
+        quoted: { messageId: 'pt_target' },
+        timestamp: clock.now() + 28_000,
+      }),
+    );
+    assert.equal(rExplicit.status, 'replied');
+    if (rExplicit.status === 'replied') assert.equal(rExplicit.responseLang, 'pt');
+
+    // 6. Visible name ICEstente appears in admin /status, /pausar, /retomar replies.
+    const adminDm = (id: string, text: string): InboundMessage => ({
+      chatId: daniel.jid,
+      chatType: 'direct',
+      messageId: id,
+      sender: daniel,
+      timestamp: clock.now() + 30_000,
+      kind: 'text',
+      text,
+      mentions: [],
+      isForwarded: false,
+      fromMe: false,
+    });
+    await engine.onMessage(adminDm('ice_st', '/status'));
+    assert.ok(wa.sent.at(-1)?.text.startsWith('ICEstente — ATIVO'));
+    await engine.onMessage(adminDm('ice_pa', '/pausar'));
+    assert.ok(wa.sent.at(-1)?.text.startsWith('ICEstente pausado.'));
+    await engine.onMessage(adminDm('ice_re', '/retomar'));
+    assert.ok(wa.sent.at(-1)?.text.startsWith('ICEstente retomado.'));
+    assert.ok(llm.respondCalls.length >= 5);
+  });
 });

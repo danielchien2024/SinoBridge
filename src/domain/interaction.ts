@@ -1,4 +1,4 @@
-import { detectLang, fold, hasHan } from './text.ts';
+import { detectLang, fold, hasHan, otherLang } from './text.ts';
 import { jidUser, normalizeJid, refIds } from './identity.ts';
 import type { AdminCommand, ChatType, InboundMessage, Intent, Lang, TargetRef } from './types.ts';
 
@@ -166,11 +166,16 @@ export interface LangProfile {
 }
 
 export interface ResponseLangInput {
+  intent?: Intent;
   instruction: string;
   chatType: ChatType;
   dmLang: Lang;
   requesterProfile: LangProfile | null;
   targetLang: Lang | 'und' | null;
+  /** True when the target content mixes pt and zh substantially or spans bilingual messages. */
+  targetBilingual?: boolean;
+  /** Dominant language of recent conversation context (fallback for bilingual/ambiguous group targets). */
+  contextLang?: Lang | 'und' | null;
 }
 
 const PT_REPORTED_SPEECH = /\b(disse|falou|escreveu|mandou|enviou|como\s+(se\s+)?diz)\b[^.?!]{0,30}\b(em|no)\s+(chines|mandarim|portugues|pt(?:-br)?|zh)\b/u;
@@ -178,9 +183,11 @@ const EXPLICIT_ZH_PT = /\b(respond\w*|explic\w*|traduz\w*|fal\w*|escrev\w*|resum
 const EXPLICIT_PT_PT = /\b(respond\w*|explic\w*|traduz\w*|fal\w*|escrev\w*|resum\w*|diz|diga|pode\s+\w+)?\s*(em|para|pro|pra)\s+(portugues|pt(?:-br)?)\b/u;
 const EXPLICIT_ZH_CN = /(?:用|以|翻成|翻译成|换成|改为|转成)(?:简体)?(?:中文|汉语|普通话)/u;
 const EXPLICIT_PT_CN = /(?:用|以|翻成|翻译成|换成|改为|转成)(?:巴西)?(?:葡语|葡萄牙语|葡文)/u;
+const BARE_ZH_DIRECTIVE = /^(?:em\s+|para\s+|pro\s+|pra\s+|in\s+|to\s+)?(?:zh(?:-cn|-hans)?|chines|mandarim|中文|汉语|普通话)$/u;
+const BARE_PT_DIRECTIVE = /^(?:em\s+|para\s+|pro\s+|pra\s+|in\s+|to\s+)?(?:pt(?:-br)?|portugues|葡语|葡萄牙语|葡文)$/u;
 
 /**
- * Detects explicit output-language instructions (e.g. "responda em chinês", "用葡语解释"),
+ * Detects explicit output-language instructions (e.g. "responda em chinês", "/t pt", "用葡语解释"),
  * ignoring reported-speech mentions like "o que ele falou em chinês?".
  */
 export function explicitResponseLang(instruction: string): Lang | null {
@@ -189,6 +196,8 @@ export function explicitResponseLang(instruction: string): Lang | null {
   if (EXPLICIT_PT_CN.test(raw)) return 'pt';
   if (EXPLICIT_ZH_CN.test(raw)) return 'zh';
   const f = fold(raw);
+  if (BARE_PT_DIRECTIVE.test(f)) return 'pt';
+  if (BARE_ZH_DIRECTIVE.test(f)) return 'zh';
   if (PT_REPORTED_SPEECH.test(f)) return null;
   const zhMatch = EXPLICIT_ZH_PT.exec(f);
   const ptMatch = EXPLICIT_PT_PT.exec(f);
@@ -198,28 +207,54 @@ export function explicitResponseLang(instruction: string): Lang | null {
   return null;
 }
 
+function dominantProfileLang(p: LangProfile | null): Lang | null {
+  if (!p || p.pt + p.zh < 3) return null;
+  if (p.zh / (p.pt + p.zh) >= 0.6) return 'zh';
+  if (p.pt / (p.pt + p.zh) >= 0.6) return 'pt';
+  return null;
+}
+
 /**
  * Response language priority:
- * 1. Explicit output-language directive ("responda em chinês", "用葡语解释")
- * 2. Language of the instruction itself
- * 3. DM default (`dmLang`) or requester's habitual language (groups)
- * 4. Opposite of target message language
- * 5. Default `pt`
+ * 1. Explicit output-language directive ("responda em chinês", "/t pt", "用葡语解释") — always wins.
+ * 2. Group translation/comprehension (`translate` | `explain`):
+ *    - Prioritize the opposite of the discussed content (`pt` ⇄ `zh`) when unambiguous.
+ *    - When bilingual or ambiguous, use context (instruction language → requester profile → opposite of recent context → `dmLang`).
+ * 3. Questions, continuations, verbatim transcriptions, and direct chats:
+ *    - Instruction language (flipping inline DM `/t <text>` to the opposite language) → `dmLang` (DM) / requester profile (groups) → opposite of target → `pt`.
  */
 export function resolveResponseLang(input: ResponseLangInput): Lang {
   const text = input.instruction.trim();
   const explicit = explicitResponseLang(text);
   if (explicit) return explicit;
+
   const instructionLang = detectLang(text);
   const meaningful = hasHan(text) || text.replace(/[^\p{L}]/gu, '').length >= 3;
-  if (meaningful && instructionLang !== 'und') return instructionLang;
-  if (input.chatType === 'direct') return input.dmLang;
-  const p = input.requesterProfile;
-  if (p && p.pt + p.zh >= 3) {
-    if (p.zh / (p.pt + p.zh) >= 0.6) return 'zh';
-    if (p.pt / (p.pt + p.zh) >= 0.6) return 'pt';
+  const profileLang = dominantProfileLang(input.requesterProfile);
+
+  if (input.chatType === 'group' && (input.intent === 'translate' || input.intent === 'explain')) {
+    if (!input.targetBilingual && (input.targetLang === 'pt' || input.targetLang === 'zh')) {
+      return otherLang(input.targetLang);
+    }
+    if (meaningful && instructionLang !== 'und') return instructionLang;
+    if (profileLang) return profileLang;
+    if (input.contextLang === 'pt' || input.contextLang === 'zh') return otherLang(input.contextLang);
+    return input.dmLang;
   }
-  if (input.targetLang === 'pt') return 'zh';
-  if (input.targetLang === 'zh') return 'pt';
+
+  if (meaningful && instructionLang !== 'und') {
+    if (
+      input.chatType === 'direct' &&
+      input.intent === 'translate' &&
+      !input.targetBilingual &&
+      (input.targetLang === 'pt' || input.targetLang === 'zh')
+    ) {
+      return otherLang(input.targetLang);
+    }
+    return instructionLang;
+  }
+  if (input.chatType === 'direct') return input.dmLang;
+  if (profileLang) return profileLang;
+  if (input.targetLang === 'pt' || input.targetLang === 'zh') return otherLang(input.targetLang);
   return 'pt';
 }

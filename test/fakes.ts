@@ -148,6 +148,7 @@ export function makeTestConfig(envOverrides: Record<string, string | undefined> 
   return loadConfig(
     {
       NODE_ENV: 'test',
+      BOT_NAME: 'SinoBridge',
       AUTHORIZED_NUMBERS: '5511999991111,5511999992222',
       ADMIN_NUMBERS: '5511999991111',
       GEMINI_MODEL_FAST: 'fast-model',

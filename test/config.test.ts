@@ -5,6 +5,7 @@ import { ConfigError, defaultDataDir, loadConfig } from '../src/config.ts';
 describe('config', () => {
   it('applies consolidated defaults (budget $2/$15/$20, dmLang pt, leave, rejectCalls)', () => {
     const cfg = loadConfig({}, 'linux', '/home/alice');
+    assert.equal(cfg.botName, 'ICEstente');
     assert.equal(cfg.dmLang, 'pt');
     assert.equal(cfg.unauthorizedGroupAction, 'leave');
     assert.equal(cfg.rejectCalls, true);

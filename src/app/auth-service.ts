@@ -42,6 +42,7 @@ export class AuthService {
   private readonly log: Logger;
   private readonly inFlightEval = new Map<string, Promise<ChatStatus>>();
   private readonly recentlyRemoved = new Map<string, Map<string, number>>();
+  private readonly recentlyAdded = new Map<string, Map<string, { ref: PersonRef; expiresAt: number }>>();
   private evalGeneration = 0;
 
   constructor(deps: { store: Store; wa: WhatsAppPort; config: Config; clock: Clock; log: Logger }) {
@@ -123,12 +124,14 @@ export class AuthService {
     chatId: string,
     chatName?: string,
     provided?: readonly PersonRef[] | null,
-    opts: { ignoreRecentlyRemoved?: boolean; trigger?: string } = {},
+    opts: { ignoreTransientOverrides?: boolean; trigger?: string } = {},
   ): Promise<ChatStatus> {
+    return this.enqueueEval(chatId, () => this.runEvaluateGroup(chatId, chatName, provided, opts));
+  }
+
+  private async enqueueEval(chatId: string, fn: () => Promise<ChatStatus>): Promise<ChatStatus> {
     const prev = this.inFlightEval.get(chatId);
-    const run = (prev ? prev.catch(() => undefined) : Promise.resolve()).then(() =>
-      this.runEvaluateGroup(chatId, chatName, provided, opts),
-    );
+    const run = (prev ? prev.catch(() => undefined) : Promise.resolve()).then(fn);
     this.inFlightEval.set(chatId, run);
     try {
       return await run;
@@ -141,8 +144,11 @@ export class AuthService {
 
   /**
    * Re-evaluates a group immediately when membership changes (`remove`, `add`, `modify`).
-   * On `remove`, records removed participants and invalidates cached active freshness synchronously
-   * so in-flight work and concurrent messages stop immediately.
+   * - If the bot itself left/was removed (or the group is already `left`), marks/preserves `left`
+   *   without issuing a `groupMetadata` query that would fail with `forbidden`.
+   * - On `remove`, records removed participants and invalidates cached active freshness synchronously.
+   * - On `add`, clears removal filter and records added participants briefly so stale `groupMetadata`
+   *   never delays reactivation after an authorizer rejoins.
    */
   async onParticipantsChanged(
     chatId: string,
@@ -151,10 +157,27 @@ export class AuthService {
     const now = this.clock.now();
     if (change && !Array.isArray(change) && 'action' in change) {
       if (change.action === 'remove') {
+        if (this.includesBot(change.participants, now)) {
+          this.recentlyRemoved.delete(chatId);
+          this.recentlyAdded.delete(chatId);
+          return this.enqueueEval(chatId, async () => {
+            const existing = this.store.ensureChat(chatId, 'group', null, now);
+            if (existing.status !== 'left') {
+              this.store.setChatStatus(chatId, 'left', 'bot_removed', null, this.clock.now());
+              this.log.info('auth.group_bot_removed', { chatId, prevStatus: existing.status });
+            }
+            return 'left';
+          });
+        }
+        if (this.store.getChat(chatId)?.status === 'left') return 'left';
+        this.clearAdded(chatId, change.participants);
         this.recordRemoved(chatId, change.participants, now);
         this.store.invalidateActiveGroups(chatId);
       } else if (change.action === 'add') {
         this.clearRemoved(chatId, change.participants);
+        this.recordAdded(chatId, change.participants, now);
+      } else if (this.store.getChat(chatId)?.status === 'left') {
+        return 'left';
       }
       return this.evaluateGroup(chatId, undefined, undefined, { trigger: `participants_${change.action}` });
     }
@@ -169,6 +192,7 @@ export class AuthService {
    */
   onDisconnect(): void {
     this.evalGeneration++;
+    this.recentlyAdded.clear();
     this.store.invalidateActiveGroups();
   }
 
@@ -177,6 +201,7 @@ export class AuthService {
    * tracked group, so inbound messages arriving mid-reconnect cannot run on stale status.
    */
   async onReconnect(): Promise<void> {
+    this.recentlyAdded.clear();
     this.store.invalidateActiveGroups();
     const groups = this.store.listChats(['active', 'suspended', 'pending_leave', 'unknown'], 'group');
     for (const g of groups) {
@@ -198,12 +223,14 @@ export class AuthService {
     for (const g of pending) {
       if (g.leaveAfter === null || g.leaveAfter > now) continue;
       const rechecked = await this.evaluateGroup(g.id, undefined, undefined, {
-        ignoreRecentlyRemoved: true,
+        ignoreTransientOverrides: true,
         trigger: 'pending_leave_confirm',
       });
       if (rechecked !== 'pending_leave') continue;
       try {
         await this.wa.leaveGroup(g.id);
+        this.recentlyRemoved.delete(g.id);
+        this.recentlyAdded.delete(g.id);
         this.store.setChatStatus(g.id, 'left', 'confirmed_unauthorized', null, this.clock.now());
         this.log.info('auth.group_left', { chatId: g.id });
         left.push(g.id);
@@ -218,7 +245,7 @@ export class AuthService {
     chatId: string,
     chatName: string | undefined,
     provided: readonly PersonRef[] | null | undefined,
-    opts: { ignoreRecentlyRemoved?: boolean; trigger?: string },
+    opts: { ignoreTransientOverrides?: boolean; trigger?: string },
   ): Promise<ChatStatus> {
     const now = this.clock.now();
     const gen = this.evalGeneration;
@@ -242,17 +269,18 @@ export class AuthService {
       }
     }
 
-    const { access, participantCount, staleRemovedFiltered } = this.evaluateParticipants(
+    const { access, participantCount, staleRemovedFiltered, staleAddedMerged } = this.evaluateParticipants(
       chatId,
       rawParticipants,
       now,
-      opts.ignoreRecentlyRemoved === true,
+      opts.ignoreTransientOverrides === true,
     );
 
-    if (staleRemovedFiltered > 0) {
-      this.log.warn('auth.group_stale_metadata_filtered', {
+    if (staleRemovedFiltered > 0 || staleAddedMerged > 0) {
+      this.log.warn('auth.group_stale_metadata_adjusted', {
         chatId,
         staleRemovedFiltered,
+        staleAddedMerged,
         trigger: opts.trigger ?? 'evaluate',
       });
     }
@@ -310,15 +338,22 @@ export class AuthService {
     chatId: string,
     raw: readonly PersonRef[] | null,
     now: number,
-    ignoreRecentlyRemoved: boolean,
+    ignoreTransientOverrides: boolean,
   ) {
-    if (raw === null) return { access: evaluateGroupAccess(null, this.config.authorizers), participantCount: 0, staleRemovedFiltered: 0 };
-    if (raw.length === 0) return { access: evaluateGroupAccess([], this.config.authorizers), participantCount: 0, staleRemovedFiltered: 0 };
+    if (raw === null) {
+      return { access: evaluateGroupAccess(null, this.config.authorizers), participantCount: 0, staleRemovedFiltered: 0, staleAddedMerged: 0 };
+    }
+    const addedRefs = ignoreTransientOverrides ? [] : this.activeAddedRefs(chatId, now);
+    if (raw.length === 0 && addedRefs.length === 0) {
+      return { access: evaluateGroupAccess([], this.config.authorizers), participantCount: 0, staleRemovedFiltered: 0, staleAddedMerged: 0 };
+    }
 
     const botIds = this.wa.getBotIdentity().ids;
-    const removedSet = ignoreRecentlyRemoved ? null : this.activeRemovedKeys(chatId, now);
+    const removedSet = ignoreTransientOverrides ? null : this.activeRemovedKeys(chatId, now);
     const others: ResolvedPerson[] = [];
+    const seenKeys = new Set<string>();
     let staleRemovedFiltered = 0;
+    let staleAddedMerged = 0;
 
     for (const p of raw) {
       const resolved = this.store.resolve(p, now);
@@ -328,16 +363,39 @@ export class AuthService {
         staleRemovedFiltered++;
         continue;
       }
+      for (const k of keys) seenKeys.add(k);
       others.push({ jid: resolved.jid, phone: resolved.phone });
     }
+
+    // Merge recently added participants omitted by eventually-consistent groupMetadata.
+    for (const p of addedRefs) {
+      const resolved = this.store.resolve(p, now);
+      const keys = this.identityKeys(p, resolved);
+      if (keys.some((k) => botIds.has(k) || seenKeys.has(k))) continue;
+      if (removedSet && keys.some((k) => removedSet.has(k))) continue;
+      for (const k of keys) seenKeys.add(k);
+      others.push({ jid: resolved.jid, phone: resolved.phone });
+      staleAddedMerged++;
+    }
+
     if (others.length === 0) {
-      return { access: { status: 'unauthorized' as const }, participantCount: 0, staleRemovedFiltered };
+      return { access: { status: 'unauthorized' as const }, participantCount: 0, staleRemovedFiltered, staleAddedMerged };
     }
     return {
       access: evaluateGroupAccess(others, this.config.authorizers),
       participantCount: others.length,
       staleRemovedFiltered,
+      staleAddedMerged,
     };
+  }
+
+  private includesBot(refs: readonly PersonRef[], now: number): boolean {
+    const botIds = this.wa.getBotIdentity().ids;
+    if (botIds.size === 0) return false;
+    return refs.some((ref) => {
+      const resolved = this.store.resolve(ref, now);
+      return this.identityKeys(ref, resolved).some((k) => botIds.has(k));
+    });
   }
 
   private identityKeys(ref: PersonRef, resolved: ResolvedIdentity): string[] {
@@ -387,5 +445,49 @@ export class AuthService {
     }
     if (map.size === 0) this.recentlyRemoved.delete(chatId);
     return active.size > 0 ? active : null;
+  }
+
+  private recordAdded(chatId: string, refs: readonly PersonRef[], now: number): void {
+    if (refs.length === 0) return;
+    let map = this.recentlyAdded.get(chatId);
+    if (!map) {
+      map = new Map();
+      this.recentlyAdded.set(chatId, map);
+    }
+    const expiresAt = now + RECENTLY_REMOVED_TTL_MS;
+    for (const ref of refs) {
+      const resolved = this.store.resolve(ref, now);
+      map.set(resolved.personId, { ref, expiresAt });
+    }
+  }
+
+  private clearAdded(chatId: string, refs: readonly PersonRef[]): void {
+    const map = this.recentlyAdded.get(chatId);
+    if (!map || refs.length === 0) return;
+    const now = this.clock.now();
+    const removeKeys = new Set<string>();
+    for (const ref of refs) {
+      const resolved = this.store.resolve(ref, now);
+      for (const k of this.identityKeys(ref, resolved)) removeKeys.add(k);
+    }
+    for (const [personId, entry] of map) {
+      const resolved = this.store.resolve(entry.ref, now);
+      if (this.identityKeys(entry.ref, resolved).some((k) => removeKeys.has(k))) {
+        map.delete(personId);
+      }
+    }
+    if (map.size === 0) this.recentlyAdded.delete(chatId);
+  }
+
+  private activeAddedRefs(chatId: string, now: number): PersonRef[] {
+    const map = this.recentlyAdded.get(chatId);
+    if (!map) return [];
+    const active: PersonRef[] = [];
+    for (const [personId, entry] of map) {
+      if (entry.expiresAt > now) active.push(entry.ref);
+      else map.delete(personId);
+    }
+    if (map.size === 0) this.recentlyAdded.delete(chatId);
+    return active;
   }
 }

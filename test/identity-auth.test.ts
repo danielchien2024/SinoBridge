@@ -232,4 +232,67 @@ describe('identity & presence-based authorization', () => {
     assert.equal(store.getChat(groupId)?.evaluatedAt, null);
     assert.equal(await auth.isGroupActive(groupId), false);
   });
+
+  it('immediately reactivates group on authorizer add even under stale groupMetadata, and never queries metadata after bot leaves', async () => {
+    const db = openDatabase(':memory:');
+    const store = new Store(db);
+    const clock = new FakeClock();
+    const wa = new FakeWhatsApp();
+    const log = new FakeLogSink({ clock }).logger;
+    const config = makeTestConfig({ LEAVE_CONFIRM_DELAY_MS: '600000' });
+    const auth = new AuthService({ store, wa, config, clock, log });
+
+    const groupId = '1203630008@g.us';
+    const botRef = { jid: '999000111@lid' };
+    const authRef = { jid: 'auth_lid@lid', lid: 'auth_lid@lid', phone: '5511999991111' };
+    const friendRef = { jid: '8613800138000@s.whatsapp.net', phone: '8613800138000' };
+
+    wa.groups.set(groupId, [botRef, authRef, friendRef]);
+    assert.equal(await auth.checkGroupForMessage(groupId, 'Grupo Reativação'), 'active');
+
+    // 1. Authorizer leaves -> pending_leave (with stale metadata still echoing authorizer).
+    assert.equal(await auth.onParticipantsChanged(groupId, { action: 'remove', participants: [authRef] }), 'pending_leave');
+    assert.equal(await auth.isGroupActive(groupId), false);
+
+    // 2. Authorizer rejoins while WhatsApp groupMetadata is STILL stale (missing the re-added authorizer!).
+    wa.groups.set(groupId, [botRef, friendRef]);
+    assert.equal(
+      await auth.onParticipantsChanged(groupId, { action: 'add', participants: [{ jid: 'auth_lid@lid', lid: 'auth_lid@lid' }] }),
+      'active',
+      're-adding authorizer must restore active immediately even when groupMetadata lags behind',
+    );
+    assert.equal(store.getChat(groupId)?.leaveAfter, null);
+    assert.equal(await auth.isGroupActive(groupId), true);
+
+    // 3. Authorizer leaves again, confirmation delay elapses -> bot leaves group (`left`).
+    assert.equal(await auth.onParticipantsChanged(groupId, { action: 'remove', participants: [authRef] }), 'pending_leave');
+    clock.advance(601_000);
+    assert.deepEqual(await auth.processPendingLeaves(), [groupId]);
+    assert.equal(store.getChat(groupId)?.status, 'left');
+
+    // 4. WhatsApp delivers the bot's own removal event after leaveGroup:
+    //    MUST NOT call getGroupParticipants (would fail with forbidden) and MUST preserve `left`!
+    let metadataCallsAfterLeave = 0;
+    const origGet = wa.getGroupParticipants.bind(wa);
+    wa.getGroupParticipants = async (id: string) => {
+      metadataCallsAfterLeave++;
+      return origGet(id);
+    };
+    wa.metadataErrorChats.add(groupId);
+
+    assert.equal(await auth.onParticipantsChanged(groupId, { action: 'remove', participants: [botRef] }), 'left');
+    assert.equal(metadataCallsAfterLeave, 0, 'must not query metadata for an already-left group');
+    assert.equal(store.getChat(groupId)?.status, 'left');
+    assert.equal(store.getChat(groupId)?.statusReason, 'confirmed_unauthorized');
+
+    // 5. Bot kicked directly from an active group by an admin -> marks `left` directly with 0 metadata calls.
+    const kickedGroup = '1203630009@g.us';
+    wa.groups.set(kickedGroup, [botRef, authRef]);
+    assert.equal(await auth.evaluateGroup(kickedGroup), 'active');
+    metadataCallsAfterLeave = 0;
+    assert.equal(await auth.onParticipantsChanged(kickedGroup, { action: 'remove', participants: [botRef] }), 'left');
+    assert.equal(metadataCallsAfterLeave, 0, 'bot self-removal must not query metadata');
+    assert.equal(store.getChat(kickedGroup)?.status, 'left');
+    assert.equal(store.getChat(kickedGroup)?.statusReason, 'bot_removed');
+  });
 });

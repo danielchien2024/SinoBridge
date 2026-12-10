@@ -17,7 +17,7 @@ export type {
   TargetRef,
   TranscriptStatus,
 } from './domain/types.ts';
-export { detectLang, hasHan, countHan, otherLang, estimateTokens, fold, truncate } from './domain/text.ts';
+export { detectLang, isBilingual, hasHan, countHan, otherLang, estimateTokens, fold, truncate } from './domain/text.ts';
 export { normalizeJid, isGroupJid, isLidJid, isPhoneJid, normalizePhone, phoneFromJid, phoneJid, jidUser, refIds } from './domain/identity.ts';
 export { evaluateGroupAccess, isAuthorizer } from './domain/authorization.ts';
 export type { GroupAccess, ResolvedPerson } from './domain/authorization.ts';
@@ -53,7 +53,7 @@ export { GeminiLlmAdapter, extractUsage, mapGeminiError, listAvailableGeminiMode
 export type { GeminiAdapterOptions, GeminiModelsClient } from './ai/gemini.ts';
 export { DEFAULT_GEMINI_PRICING, STEADY_STATE_2027_PRICING, resolvePricingTable, thinkingConfigFor } from './ai/models.ts';
 export type { GeminiThinkingLevel } from './ai/models.ts';
-export { PROMPT_VERSION, RESPOND_SYSTEM_PROMPT, TRANSCRIBE_SYSTEM_PROMPT, EXPAND_QUERY_SYSTEM_PROMPT, buildRespondUserPrompt } from './ai/prompts.ts';
+export { PROMPT_VERSION, buildRespondSystemPrompt, RESPOND_SYSTEM_PROMPT, TRANSCRIBE_SYSTEM_PROMPT, EXPAND_QUERY_SYSTEM_PROMPT, buildRespondUserPrompt } from './ai/prompts.ts';
 
 export { createSqliteAuthState } from './whatsapp/auth-store.ts';
 export type { SqliteAuthHandle } from './whatsapp/auth-store.ts';

@@ -214,7 +214,7 @@ export function loadConfig(env: Env = process.env, platform: NodeJS.Platform = p
     dataDir,
     dbPath: pathApi.join(dataDir, 'sinobridge.db'),
     timeZone: tz('TIMEZONE', 'America/Sao_Paulo'),
-    botName: str('BOT_NAME', 'SinoBridge'),
+    botName: str('BOT_NAME', 'ICEstente'),
     authorizers,
     admins,
     dmLang: oneOf('DM_DEFAULT_LANG', ['pt', 'zh'] as const, 'pt'),

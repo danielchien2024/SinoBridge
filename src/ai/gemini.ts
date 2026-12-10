@@ -15,10 +15,10 @@ import type { DetectedLang } from '../domain/types.ts';
 import { thinkingConfigFor, type GeminiThinkingLevel } from './models.ts';
 import {
   buildExpandUserPrompt,
+  buildRespondSystemPrompt,
   buildRespondUserPrompt,
   EXPAND_QUERY_JSON_SCHEMA,
   EXPAND_QUERY_SYSTEM_PROMPT,
-  RESPOND_SYSTEM_PROMPT,
   TRANSCRIBE_JSON_SCHEMA,
   TRANSCRIBE_SYSTEM_PROMPT,
 } from './prompts.ts';
@@ -31,6 +31,7 @@ export interface GeminiModelsClient {
 export interface GeminiAdapterOptions {
   apiKey?: string;
   client?: GeminiModelsClient;
+  botName?: string;
   timeZone?: string;
   timeoutMs?: number;
   /** Optional default reasoning level for `respond` (LOW | MEDIUM | HIGH | MINIMAL). Transcribe/expand stay lean unless explicitly overridden. */
@@ -120,6 +121,8 @@ function parseJsonObject(raw: string | undefined, task: string): Record<string, 
 
 export class GeminiLlmAdapter implements LlmPort {
   private readonly models: GeminiModelsClient;
+  private readonly botName: string;
+  private readonly respondSystemPrompt: string;
   private readonly timeZone: string;
   private readonly timeoutMs: number;
   private readonly thinkingLevel: GeminiThinkingLevel | null;
@@ -133,6 +136,8 @@ export class GeminiLlmAdapter implements LlmPort {
       const ai = new GoogleGenAI({ apiKey });
       this.models = ai.models as unknown as GeminiModelsClient;
     }
+    this.botName = opts.botName ?? 'ICEstente';
+    this.respondSystemPrompt = buildRespondSystemPrompt(this.botName);
     this.timeZone = opts.timeZone ?? 'America/Sao_Paulo';
     this.timeoutMs = opts.timeoutMs ?? 60_000;
     this.thinkingLevel = opts.thinkingLevel ?? null;
@@ -217,13 +222,13 @@ export class GeminiLlmAdapter implements LlmPort {
 
   async respond(input: RespondInput): Promise<RespondOutput> {
     const thinking = thinkingConfigFor(input.model, 'respond', this.thinkingLevel);
-    const userPrompt = buildRespondUserPrompt(input, this.timeZone);
+    const userPrompt = buildRespondUserPrompt(input, this.timeZone, this.botName);
 
     const res = await this.call({
       model: input.model,
       contents: [{ text: userPrompt }],
       config: {
-        systemInstruction: RESPOND_SYSTEM_PROMPT,
+        systemInstruction: this.respondSystemPrompt,
         maxOutputTokens: input.maxOutputTokens,
         temperature: input.intent === 'translate' ? 0.15 : 0.35,
         ...(thinking ? { thinkingConfig: thinking as GenerateContentConfig['thinkingConfig'] } : {}),
@@ -235,7 +240,7 @@ export class GeminiLlmAdapter implements LlmPort {
     const truncated = finishReasonOf(res) === 'MAX_TOKENS';
 
     const { usage, estimated } = extractUsage(res, {
-      inputTokens: estimateTokens(RESPOND_SYSTEM_PROMPT) + estimateTokens(userPrompt),
+      inputTokens: estimateTokens(this.respondSystemPrompt) + estimateTokens(userPrompt),
       outputTokens: Math.max(64, estimateTokens(text)),
     });
 

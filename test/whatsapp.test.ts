@@ -730,4 +730,152 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
     authHandle.close();
     db.close();
   });
+
+  it('reactivates group immediately when authorizer rejoins (even with stale metadata & LID-only add) and ignores post-leave bot removal', async () => {
+    const clock = new FakeClock('2026-12-09T18:00:00Z');
+    const db = openDatabase(':memory:');
+    const store = new Store(db);
+    const config = makeTestConfig({ BOT_NAME: 'ICEstente', WA_SHADOW_MODE: 'true', LEAVE_CONFIRM_DELAY_MS: '600000' });
+    const sink = new FakeLogSink({ clock });
+    const budget = new BudgetLedger(store, config.budget, config.llm.pricing);
+    const llm = new FakeLlm();
+    const authHandle = createSqliteAuthState(':memory:');
+    const groupId = '1203630999@g.us';
+
+    const sockets: FakeBaileysSocket[] = [];
+    let metadataCalls = 0;
+    const wa = new BaileysAdapter({
+      config,
+      store,
+      log: sink.logger,
+      clock,
+      authHandle,
+      fetchVersion: async () => [2, 3000, 1],
+      socketFactory: () => {
+        const s = new FakeBaileysSocket();
+        s.lidPnMap.set('rejoin_auth@lid', '5511999991111:0@s.whatsapp.net');
+        s.groups.set(groupId, {
+          id: groupId,
+          subject: 'Grupo Reingresso',
+          owner: undefined,
+          participants: [
+            { id: '999000111@lid' },
+            { id: 'rejoin_auth@lid' },
+            { id: '8613800138000@s.whatsapp.net' },
+          ],
+        });
+        const origMeta = s.groupMetadata.bind(s);
+        s.groupMetadata = async (jid: string) => {
+          metadataCalls++;
+          return origMeta(jid);
+        };
+        sockets.push(s);
+        return s;
+      },
+    });
+
+    const engine = new SinoBridgeEngine({ store, wa, llm, budget, config, clock, log: sink.logger });
+    wa.bindHooks({
+      onMessage: (m) => engine.onMessage(m),
+      onCall: (c) => engine.onCall(c),
+      onParticipantsChanged: (id, change) => engine.onParticipantsChanged(id, change),
+      onDisconnect: () => engine.onDisconnect(),
+      onReconnect: () => engine.onReconnect(),
+      registerIdentities: (refs) => engine.auth.registerIdentities(refs),
+      processPendingLeaves: () => engine.processPendingLeaves(),
+      drainTranscriptions: () => engine.drainTranscriptions(),
+    });
+
+    await wa.start();
+    const sock = sockets[0]!;
+    sock.emit('connection.update', { connection: 'open' });
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Initial message activates the group.
+    const tsSec = Math.floor(clock.now() / 1000) + 1;
+    sock.emit('messages.upsert', {
+      type: 'notify',
+      messages: [
+        {
+          key: { remoteJid: groupId, id: 'm_init', fromMe: false, participant: '8613800138000@s.whatsapp.net' },
+          pushName: 'Wei',
+          messageTimestamp: tsSec,
+          message: { conversation: '大家好' },
+        } as WAMessage,
+      ],
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(store.getChat(groupId)?.status, 'active');
+
+    // Authorizer leaves -> pending_leave.
+    sock.groups.set(groupId, {
+      id: groupId,
+      subject: 'Grupo Reingresso',
+      owner: undefined,
+      participants: [{ id: '999000111@lid' }, { id: '8613800138000@s.whatsapp.net' }],
+    });
+    sock.emit('group-participants.update', {
+      id: groupId,
+      author: 'rejoin_auth@lid',
+      participants: [{ id: 'rejoin_auth@lid' }],
+      action: 'remove',
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(store.getChat(groupId)?.status, 'pending_leave');
+
+    // Authorizer rejoins while sock.groupMetadata is STILL stale (does NOT list rejoin_auth@lid yet!).
+    sock.emit('group-participants.update', {
+      id: groupId,
+      author: '8613800138000@s.whatsapp.net',
+      participants: [{ id: 'rejoin_auth@lid' }],
+      action: 'add',
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(store.getChat(groupId)?.status, 'active', 're-adding authorizer must restore active immediately');
+
+    // Non-authorizer participant immediately gets a response WITHOUT any message from the authorizer!
+    sock.emit('messages.upsert', {
+      type: 'notify',
+      messages: [
+        {
+          key: { remoteJid: groupId, id: 'm_after_rejoin', fromMe: false, participant: '8613800138000@s.whatsapp.net' },
+          pushName: 'Wei',
+          messageTimestamp: tsSec + 5,
+          message: { extendedTextMessage: { text: '@ICEstente 解释一下', contextInfo: { mentionedJid: ['999000111@lid'] } } },
+        } as WAMessage,
+      ],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(llm.respondCalls.length, 1, 'non-authorizer must resume getting service immediately after authorizer rejoins');
+
+    // Authorizer leaves again, 10 minutes pass -> bot leaves group (`left`).
+    sock.emit('group-participants.update', {
+      id: groupId,
+      author: 'rejoin_auth@lid',
+      participants: [{ id: 'rejoin_auth@lid' }],
+      action: 'remove',
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    clock.advance(601_000);
+    await engine.processPendingLeaves();
+    assert.equal(store.getChat(groupId)?.status, 'left');
+    assert.deepEqual(sock.left, [groupId]);
+
+    // WhatsApp emits the bot's own removal after leaveGroup (and groupMetadata would throw forbidden).
+    sock.groups.delete(groupId);
+    const callsBeforeBotRemove = metadataCalls;
+    sock.emit('group-participants.update', {
+      id: groupId,
+      author: '999000111@lid',
+      participants: [{ id: '999000111@lid' }],
+      action: 'remove',
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(metadataCalls, callsBeforeBotRemove, 'must not call groupMetadata after bot left');
+    assert.equal(store.getChat(groupId)?.status, 'left', 'status must remain left, never flip to suspended');
+
+    await wa.stop();
+    authHandle.close();
+    db.close();
+  });
 });

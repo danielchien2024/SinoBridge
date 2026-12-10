@@ -15,9 +15,9 @@ export function budgetExceededReply(lang: Lang, reason: BudgetDenyReason): strin
     : 'O limite diário de uso da API foi atingido. Volto a responder amanhã.';
 }
 
-export function monthlyAlertMessage(snap: BudgetSnapshot): string {
+export function monthlyAlertMessage(snap: BudgetSnapshot, botName = 'ICEstente'): string {
   return (
-    `[SinoBridge] Alerta de orçamento (${snap.month}): consumo acumulado atingiu ${usd(snap.monthSpentMicros)} ` +
+    `[${botName}] Alerta de orçamento (${snap.month}): consumo acumulado atingiu ${usd(snap.monthSpentMicros)} ` +
     `(alerta: ${usd(snap.monthlyAlertMicros)} | limite mensal: ${usd(snap.monthlyLimitMicros)}).`
   );
 }
@@ -46,6 +46,7 @@ export function truncatedNotice(lang: Lang): string {
 }
 
 export function statusReply(input: {
+  botName?: string;
   paused: boolean;
   budget: BudgetSnapshot;
   activeGroups: number;
@@ -54,8 +55,9 @@ export function statusReply(input: {
   pendingTranscripts: number;
 }): string {
   const { paused, budget } = input;
+  const botName = input.botName ?? 'ICEstente';
   return [
-    `SinoBridge — ${paused ? 'PAUSADO' : 'ATIVO'}`,
+    `${botName} — ${paused ? 'PAUSADO' : 'ATIVO'}`,
     `Orçamento (${budget.day}): ${usd(budget.daySpentMicros)} / ${usd(budget.dailyLimitMicros)} (restante efetivo: ${usd(budget.effectiveDailyRemainingMicros)})`,
     `Mês (${budget.month}): ${usd(budget.monthSpentMicros)} / ${usd(budget.monthlyLimitMicros)} (alerta: ${usd(budget.monthlyAlertMicros)})`,
     `Grupos: ${input.activeGroups} ativos · ${input.suspendedGroups} suspensos · ${input.pendingLeaveGroups} aguardando saída`,

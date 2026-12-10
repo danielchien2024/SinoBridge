@@ -39,6 +39,7 @@ async function main(): Promise<void> {
   const pricing = resolvePricingTable(cfg.llm.pricing);
   const budget = new BudgetLedger(store, cfg.budget, pricing);
   const llm = new GeminiLlmAdapter({
+    botName: cfg.botName,
     timeZone: cfg.timeZone,
     thinkingLevel: cfg.llm.thinkingLevel ? (cfg.llm.thinkingLevel.toUpperCase() as 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH') : null,
   });

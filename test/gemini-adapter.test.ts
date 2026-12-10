@@ -3,7 +3,7 @@ import { describe, it } from 'node:test';
 import { ApiError, type GenerateContentResponse } from '@google/genai';
 import { extractUsage, GeminiLlmAdapter, mapGeminiError, type GeminiModelsClient } from '../src/ai/gemini.ts';
 import { resolvePricingTable, thinkingConfigFor } from '../src/ai/models.ts';
-import { buildRespondUserPrompt, RESPOND_SYSTEM_PROMPT } from '../src/ai/prompts.ts';
+import { buildRespondSystemPrompt, buildRespondUserPrompt, RESPOND_SYSTEM_PROMPT, TRANSCRIBE_SYSTEM_PROMPT } from '../src/ai/prompts.ts';
 import { LlmError } from '../src/app/ports.ts';
 import { effectiveMaxOutputTokens, resolveEffectiveThinkingLevel } from '../src/budget/pricing.ts';
 import { buildBusinessEvalCases, buildRespondEvalCases, buildRetrievalEvalCases } from '../src/cli/eval-suite.ts';
@@ -146,6 +146,9 @@ describe('Phase 2 Gemini adapter & prompts (offline)', () => {
   it('builds structured contextual prompts, pricing catalog, thinking configs, and eval cases', () => {
     assert.ok(RESPOND_SYSTEM_PROMPT.includes('intérprete conversacional bilíngue'));
     assert.ok(RESPOND_SYSTEM_PROMPT.includes('NÃO é um tradutor literal'));
+    assert.ok(buildRespondSystemPrompt('ICEstente').includes('Você é o ICEstente'));
+    assert.ok(buildRespondSystemPrompt('ICEstente').includes('"ICE"'));
+    assert.ok(TRANSCRIBE_SYSTEM_PROMPT.includes('"ICE"'));
 
     const cases = buildRespondEvalCases();
     assert.ok(cases.length >= 9);

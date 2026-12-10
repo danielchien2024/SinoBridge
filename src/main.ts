@@ -64,7 +64,7 @@ async function main(): Promise<void> {
     ? (config.llm.thinkingLevel.toUpperCase() as GeminiThinkingLevel)
     : null;
   const llm: LlmPort = config.llm.hasApiKey
-    ? new GeminiLlmAdapter({ timeZone: config.timeZone, thinkingLevel })
+    ? new GeminiLlmAdapter({ botName: config.botName, timeZone: config.timeZone, thinkingLevel })
     : createDisabledLlm();
 
   if (!config.llm.hasApiKey) {

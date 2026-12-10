@@ -57,6 +57,13 @@ describe('domain/interaction', () => {
       bot, chatType: 'group', senderIsAdmin: false, dmLang: 'pt',
     });
     assert.deepEqual(prev, { type: 'request', intent: 'explain', instruction: '', target: { kind: 'previous' } });
+
+    // Recognizes custom visible name ICEstente via @ICEstente mention.
+    const icestente: BotIdentity = { ids: bot.ids, name: 'ICEstente' };
+    const iceMention = classifyInteraction(msg({ text: '@ICEstente explica isso' }), {
+      bot: icestente, chatType: 'group', senderIsAdmin: false, dmLang: 'zh',
+    });
+    assert.deepEqual(iceMention, { type: 'request', intent: 'explain', instruction: 'explica isso', target: { kind: 'previous' } });
   });
 
   it('respects explicit commands, keywords and continuation replies in groups', () => {
@@ -140,41 +147,68 @@ describe('domain/interaction', () => {
     assert.equal(explicitResponseLang('用葡语解释一下'), 'pt');
     assert.equal(explicitResponseLang('翻译成葡萄牙语'), 'pt');
     assert.equal(explicitResponseLang('请用中文回答'), 'zh');
+    // Bare short directives (/t pt, /t zh, /t 中文, /t 葡语) are recognized as explicit directives.
+    assert.equal(explicitResponseLang('pt'), 'pt');
+    assert.equal(explicitResponseLang('zh'), 'zh');
+    assert.equal(explicitResponseLang('中文'), 'zh');
+    assert.equal(explicitResponseLang('葡语'), 'pt');
+
     // Reported speech / metalinguistic questions must NOT override requester language.
     assert.equal(explicitResponseLang('o que ele falou em chinês ontem?'), null);
     assert.equal(explicitResponseLang('como se diz obrigado em chinês?'), null);
 
     assert.equal(
-      resolveResponseLang({ instruction: 'responda em chinês', chatType: 'group', dmLang: 'pt', requesterProfile: { pt: 20, zh: 0 }, targetLang: 'pt' }),
+      resolveResponseLang({ intent: 'explain', instruction: 'responda em chinês', chatType: 'group', dmLang: 'pt', requesterProfile: { pt: 20, zh: 0 }, targetLang: 'zh' }),
       'zh',
     );
     assert.equal(
-      resolveResponseLang({ instruction: '请用葡语解释', chatType: 'group', dmLang: 'pt', requesterProfile: { pt: 0, zh: 20 }, targetLang: 'zh' }),
+      resolveResponseLang({ intent: 'explain', instruction: '请用葡语解释', chatType: 'group', dmLang: 'pt', requesterProfile: { pt: 0, zh: 20 }, targetLang: 'pt' }),
       'pt',
     );
     assert.equal(
-      resolveResponseLang({ instruction: 'o que ele falou em chinês?', chatType: 'group', dmLang: 'pt', requesterProfile: { pt: 10, zh: 0 }, targetLang: 'zh' }),
+      resolveResponseLang({ intent: 'ask', instruction: 'o que ele falou em chinês?', chatType: 'group', dmLang: 'pt', requesterProfile: { pt: 10, zh: 0 }, targetLang: 'zh' }),
       'pt',
     );
     assert.equal(
-      resolveResponseLang({ instruction: 'o que é 发票?', chatType: 'group', dmLang: 'pt', requesterProfile: { pt: 0, zh: 10 }, targetLang: 'zh' }),
+      resolveResponseLang({ intent: 'ask', instruction: 'o que é 发票?', chatType: 'group', dmLang: 'pt', requesterProfile: { pt: 0, zh: 10 }, targetLang: 'zh' }),
       'pt',
     );
     assert.equal(
-      resolveResponseLang({ instruction: '', chatType: 'direct', dmLang: 'pt', requesterProfile: { pt: 0, zh: 10 }, targetLang: 'pt' }),
+      resolveResponseLang({ intent: 'explain', instruction: '', chatType: 'direct', dmLang: 'zh', requesterProfile: { pt: 10, zh: 0 }, targetLang: 'zh' }),
+      'zh',
+    );
+
+    // Group translate/explain without explicit directive prioritizes the OPPOSITE of target content (pt ⇄ zh),
+    // even if requester's habitual language or short command verb ("traduz", "翻译一下") matches the target!
+    assert.equal(
+      resolveResponseLang({ intent: 'explain', instruction: '', chatType: 'group', dmLang: 'zh', requesterProfile: { pt: 1, zh: 9 }, targetLang: 'zh' }),
       'pt',
     );
     assert.equal(
-      resolveResponseLang({ instruction: '', chatType: 'group', dmLang: 'pt', requesterProfile: { pt: 1, zh: 9 }, targetLang: 'zh' }),
+      resolveResponseLang({ intent: 'explain', instruction: '', chatType: 'group', dmLang: 'pt', requesterProfile: { pt: 9, zh: 1 }, targetLang: 'pt' }),
       'zh',
     );
     assert.equal(
-      resolveResponseLang({ instruction: '', chatType: 'group', dmLang: 'pt', requesterProfile: null, targetLang: 'zh' }),
-      'pt',
+      resolveResponseLang({ intent: 'translate', instruction: 'traduz isso', chatType: 'group', dmLang: 'pt', requesterProfile: { pt: 9, zh: 0 }, targetLang: 'pt' }),
+      'zh',
     );
     assert.equal(
-      resolveResponseLang({ instruction: '', chatType: 'group', dmLang: 'pt', requesterProfile: null, targetLang: 'pt' }),
+      resolveResponseLang({ intent: 'translate', instruction: '翻译一下', chatType: 'group', dmLang: 'zh', requesterProfile: { pt: 0, zh: 9 }, targetLang: 'zh' }),
+      'pt',
+    );
+
+    // Bilingual or ambiguous group target falls back to context (instruction -> profile -> opposite of contextLang -> dmLang).
+    assert.equal(
+      resolveResponseLang({ intent: 'explain', instruction: '', chatType: 'group', dmLang: 'pt', requesterProfile: { pt: 1, zh: 9 }, targetLang: 'zh', targetBilingual: true }),
       'zh',
+    );
+    assert.equal(
+      resolveResponseLang({ intent: 'explain', instruction: '', chatType: 'group', dmLang: 'pt', requesterProfile: null, targetLang: 'und', contextLang: 'pt' }),
+      'zh',
+    );
+    assert.equal(
+      resolveResponseLang({ intent: 'explain', instruction: 'explica isso', chatType: 'group', dmLang: 'zh', requesterProfile: null, targetLang: 'zh', targetBilingual: true }),
+      'pt',
     );
   });
 });

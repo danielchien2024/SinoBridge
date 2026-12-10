@@ -91,8 +91,6 @@ export interface BaileysAdapterOptions {
   onPairingCode?: (code: string) => void;
 }
 
-const DEFAULT_BROWSER: [string, string, string] = ['SinoBridge', 'Chrome', '130.0.0'];
-
 /**
  * Baileys v7 adapter implementing `WhatsAppPort`.
  * - Persists auth & Signal keys in an isolated `node:sqlite` DB (`wa-session.db`).
@@ -333,7 +331,7 @@ export class BaileysAdapter implements WhatsAppPort {
         auth: { creds: this.auth.state.creds, keys: cacheableKeys },
         ...(version ? { version } : {}),
         logger: baileysLogger,
-        browser: DEFAULT_BROWSER,
+        browser: [this.config.botName, 'Chrome', '130.0.0'],
         markOnlineOnConnect: this.config.wa.markOnline,
         syncFullHistory: false,
         generateHighQualityLinkPreview: false,
@@ -445,10 +443,21 @@ export class BaileysAdapter implements WhatsAppPort {
       this.log.info('wa.group_participants_changed', { chatId, action: ev.action, count: changedRefs.length });
       // Admin role changes (promote/demote) do not change membership and must not trigger redundant metadata races.
       if (ev.action === 'promote' || ev.action === 'demote') return;
+      const action = ev.action;
       if (this.hooks) {
+        const hooks = this.hooks;
+        const needsEnrich = changedRefs.some((r) => !r.phone && r.lid);
+        const task = needsEnrich
+          ? this.enrichFromLidMapping(changedRefs).then((enriched) => {
+              if (enriched.length > 0) hooks.registerIdentities(enriched);
+              return hooks.onParticipantsChanged(chatId, { action, participants: enriched });
+            })
+          : hooks.onParticipantsChanged(chatId, { action, participants: changedRefs });
         this.trackTask(
-          this.hooks
-            .onParticipantsChanged(chatId, { action: ev.action, participants: changedRefs })
+          task
+            .then((status) => {
+              if (action === 'add' && status === 'active') this.triggerDrain();
+            })
             .catch((err) => {
               this.log.error('wa.participants_eval_failed', { chatId, error: err instanceof Error ? err.message : String(err) });
             }),

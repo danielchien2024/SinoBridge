@@ -3,7 +3,7 @@ import { effectiveMaxOutputTokens, type TokenUsage } from '../budget/pricing.ts'
 import type { Config } from '../config.ts';
 import { phoneJid } from '../domain/identity.ts';
 import { classifyInteraction, resolveResponseLang } from '../domain/interaction.ts';
-import { detectLang, estimateTokens, truncate } from '../domain/text.ts';
+import { detectLang, estimateTokens, isBilingual, truncate } from '../domain/text.ts';
 import type { AdminCommand, InboundCall, InboundMessage, Intent, Lang, PersonRef, StoredMessage, TargetRef, TranscriptStatus } from '../domain/types.ts';
 import { retrieveContext } from '../memory/retrieval.ts';
 import type { Store } from '../memory/store.ts';
@@ -417,12 +417,13 @@ export class SinoBridgeEngine {
     let reply: string;
     if (command === 'pause') {
       this.store.setKv(PAUSED_KV_KEY, '1', now);
-      reply = 'SinoBridge pausado. Envie /retomar para reativar.';
+      reply = `${this.config.botName} pausado. Envie /retomar para reativar.`;
     } else if (command === 'resume') {
       this.store.deleteKv(PAUSED_KV_KEY);
-      reply = 'SinoBridge retomado.';
+      reply = `${this.config.botName} retomado.`;
     } else {
       reply = statusReply({
+        botName: this.config.botName,
         paused: this.isPaused(),
         budget: this.budget.snapshot(now),
         activeGroups: this.store.listChats(['active']).length,
@@ -528,6 +529,7 @@ export class SinoBridgeEngine {
           const explicitlyTargeted = targetRef.kind !== 'previous' || intent === 'transcribe' || instruction === '';
           if (explicitlyTargeted) {
             const lang = resolveResponseLang({
+              intent,
               instruction,
               chatType: msg.chatType,
               dmLang: this.config.dmLang,
@@ -564,6 +566,7 @@ export class SinoBridgeEngine {
       if (tr.status === 'done') requestAdmitted = true;
       if (tr.status === 'deferred_budget' && tr.budgetReason) {
         const lang = resolveResponseLang({
+          intent,
           instruction,
           chatType: msg.chatType,
           dmLang: this.config.dmLang,
@@ -581,14 +584,50 @@ export class SinoBridgeEngine {
 
     const primaryTarget = targets[0] ?? null;
     const extraTargets = targets.slice(1);
-    const detectedTargetLang = targets.map((t) => t.transcriptLang ?? t.lang).find((l) => l === 'pt' || l === 'zh') ?? null;
-    const targetLang = primaryTarget ? (detectedTargetLang ?? primaryTarget.lang) : detectLang(triggerMessage.quotedText);
+    const isSelfInline = targetRef.kind === 'self' && instruction !== '';
+    const targetTexts = targets.map((t) =>
+      isSelfInline && t.id === triggerMessage.id ? instruction : (t.transcript ?? t.text ?? ''),
+    );
+    const targetLangs = targets.map((t) =>
+      isSelfInline && t.id === triggerMessage.id ? detectLang(instruction) : (t.transcriptLang ?? t.lang),
+    );
+    const hasPtTarget = targetLangs.includes('pt');
+    const hasZhTarget = targetLangs.includes('zh');
+    const detectedTargetLang = targetLangs.find((l) => l === 'pt' || l === 'zh') ?? null;
+    const fallbackQuotedText = primaryTarget === null ? triggerMessage.quotedText : null;
+    const targetLang = primaryTarget ? (detectedTargetLang ?? primaryTarget.lang) : detectLang(fallbackQuotedText);
+    let targetBilingual =
+      (hasPtTarget && hasZhTarget) ||
+      targetTexts.some((txt) => isBilingual(txt)) ||
+      (fallbackQuotedText ? isBilingual(fallbackQuotedText) : false);
+
+    let contextLang: Lang | 'und' | null = null;
+    if (msg.chatType === 'group' && (targetBilingual || ambiguousTarget || targetLang === 'und' || !targetLang)) {
+      const recent = this.store.recentBefore(msg.chatId, triggerMessage.id, 6).filter((m) => !m.isBot);
+      const recentScope = ambiguousTarget
+        ? recent.filter((m) => m.senderId !== senderId && m.timestamp >= triggerMessage.timestamp - 120_000)
+        : recent;
+      let ptCount = 0;
+      let zhCount = 0;
+      for (const m of recentScope) {
+        const l = m.transcriptLang ?? m.lang;
+        if (l === 'pt') ptCount++;
+        else if (l === 'zh') zhCount++;
+      }
+      if (ambiguousTarget && ptCount > 0 && zhCount > 0) targetBilingual = true;
+      if (ptCount > zhCount) contextLang = 'pt';
+      else if (zhCount > ptCount) contextLang = 'zh';
+    }
+
     const responseLang = resolveResponseLang({
+      intent,
       instruction,
       chatType: msg.chatType,
       dmLang: this.config.dmLang,
       requesterProfile: this.store.getProfile(senderId),
       targetLang,
+      targetBilingual,
+      contextLang,
     });
 
     // If a batch consisted exclusively of skipped audios (and no explicit text instruction), inform user at 0 cost.
@@ -1076,7 +1115,7 @@ export class SinoBridgeEngine {
   }
 
   private async notifyAdminsMonthlyAlert(snap: BudgetSnapshot): Promise<void> {
-    const msg = monthlyAlertMessage(snap);
+    const msg = monthlyAlertMessage(snap, this.config.botName);
     this.log.warn('budget.monthly_alert', { month: snap.month, monthSpentMicros: snap.monthSpentMicros });
     if (!this.auth.isConnected()) return;
     for (const admin of this.config.admins) {
