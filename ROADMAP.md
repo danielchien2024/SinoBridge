@@ -21,7 +21,7 @@ Cada fase só começa após **aprovação explícita** do responsável pelo proj
 - [x] Inventário de ferramentas instaladas
 - [x] Documentação base, atribuições MIT ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)) e vínculo ao remoto `origin` (sem push)
 
-## Fase 1 — Núcleo offline ✅ (implementada, aguardando aprovação)
+## Fase 1 — Núcleo offline ✅ (aprovada e integrada em `main`)
 
 - [x] Reavaliação de Baileys v7 × Whatsmeow × WAHA × whatsapp-web.js e hospedagem GCP ([ARCHITECTURE.md](ARCHITECTURE.md))
 - [x] Instalação das dependências de desenvolvimento (`typescript@7.0.2`, `@types/node@26.6.11`)
@@ -48,7 +48,7 @@ Cada fase só começa após **aprovação explícita** do responsável pelo proj
 - [x] Validação ponta a ponta (`SinoBridgeEngine` + SQLite + `GeminiLlmAdapter`) com 2 áudios reais do WhatsApp (pt-BR e zh-Hans)
 - [x] Relatório consolidado em [docs/FASE2_AVALIACAO.md](docs/FASE2_AVALIACAO.md) integrado em `main` (`64547b4`)
 
-## Fase 3 — Adaptador WhatsApp em modo silencioso ✅ (concluída em `feat/phase-3-whatsapp`, aguardando aprovação para merge)
+## Fase 3 — Adaptador WhatsApp em modo silencioso ✅ (aprovada e integrada em `main`)
 
 - [x] Refinamentos pós-revisão da Fase 2: tratamento de respostas truncadas (`MAX_TOKENS` com retry + aviso localizado), coerência única `effectiveMaxOutputTokens()` entre reserva e geração, e documentação de `GEMINI_THINKING_LEVEL` por operação
 - [x] Estratégia de memória contextual de longo prazo documentada (ADR-009, para validação na Fase 4)

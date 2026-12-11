@@ -1,6 +1,6 @@
 # Arquitetura do SinoBridge
 
-> As Fases 0, 1 e 2 estão integradas em `main`. **A Fase 3 está concluída em `feat/phase-3-whatsapp` após a revalidação do Baileys v7 no WhatsApp real e o refinamento de identidade contextual.** O merge e o início da Fase 4 aguardam aprovação. O uso do Google Cloud depende da aprovação da Fase 5.
+> **As Fases 0 a 3 estão aprovadas e integradas à `main`.** A Fase 3 inclui a revalidação do Baileys v7 no WhatsApp real e o refinamento de identidade contextual. A implementação da Fase 4 aguarda aprovação do planejamento. O uso do Google Cloud depende da aprovação da Fase 5.
 
 ## 1. Visão do produto e requisitos consolidados
 

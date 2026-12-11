@@ -3,7 +3,7 @@
 **Intérprete conversacional bilíngue com memória contextual** (**português brasileiro ⇄ chinês simplificado**) para grupos comuns do WhatsApp (nome visível do assistente no WhatsApp: **`ICEstente`**). Ferramenta privada e de pequena escala voltada a comunicação objetiva e sem ruídos em grupos profissionais (despachantes aduaneiros, advogados, contadores, responsáveis técnicos) e grupos de amigos.
 
 > [!IMPORTANT]
-> **A Fase 3 está concluída em `feat/phase-3-whatsapp`.** O adaptador Baileys v7 foi revalidado no WhatsApp em modo silencioso. O merge e o início da Fase 4 aguardam aprovação. O uso do Google Cloud depende da aprovação da Fase 5. [Roadmap](ROADMAP.md) · [Arquitetura](ARCHITECTURE.md)
+> **A Fase 3 foi aprovada e integrada à `main`.** O adaptador Baileys v7 foi revalidado no WhatsApp em modo silencioso. A Fase 4 está em planejamento e sua implementação aguarda aprovação. O uso do Google Cloud depende da aprovação da Fase 5. [Roadmap](ROADMAP.md) · [Arquitetura](ARCHITECTURE.md)
 
 ## Como funciona
 
