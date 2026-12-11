@@ -71,30 +71,20 @@ Cada fase só começa após **aprovação explícita** do responsável pelo proj
 - Ligações 1:1, em grupo e de vídeo recusadas/ignoradas sem travar o processo.
 - Decisão explícita de manter Baileys v7 ou acionar Plano B (Whatsmeow) com base na estabilidade observada no teste real.
 
-## Fase 4 — Experiência completa em grupos/privado e memória de longo prazo (planejada, aguardando aprovação)
+## Fase 4 — Experiência interativa e memória contextual (proposta para aprovação)
 
-- Ativação das respostas interativas (`WA_SHADOW_MODE=false`) com identidade visível **`ICEstente`**
-- **Experiência no privado (DM, padrão `zh-Hans` para ICE):**
-  - Texto encaminhado isoladamente → tradução direta
-  - Áudio encaminhado isoladamente → explicação breve e direta no idioma preferencial do usuário (com transcrição integral disponível sob demanda)
-  - Múltiplos textos e áudios encaminhados simultaneamente → compreensão integrada com baixa latência (agrupamento natural sem esperas artificiais, preservando solicitações independentes)
-  - Menção isolada durante processamento → evitar resposta redundante; após a resposta → compreensão contextual mais ampla
-  - Manifestações naturais de dúvida ou dificuldade de compreensão (pt/zh, sem comandos ou citações) → interpretadas pelo Gemini sobre o contexto recente (mensagens, encaminhamentos, áudios e respostas anteriores), reformulando explicações insuficientes de forma mais simples em vez de repeti-las, sem ampliar o classificador determinístico nem adicionar chamadas de IA
-  - Instruções explícitas em linguagem natural (pt/zh) prevalecem sobre qualquer comportamento padrão
-- **Experiência nos grupos:**
-  - Manter silêncio absoluto padrão; menções isoladas compreendendo o conjunto relevante de mensagens do contexto do grupo, com prioridade explícita a citações
-  - Não atribuir ao remetente de um encaminhamento a autoria do conteúdo original sem evidência; preservar `ICE` em caracteres latinos
-- **Memória contextual de longo prazo (evolução da ADR-009):**
-  - Perfil contextual persistente de **ICE** (sem memória pessoal consolidada para o administrador/testes) + memória consolidada individual e isolada por grupo (`group_memory_notes`), atualizadas incrementalmente e de forma espaçada em segundo plano sobre o delta
-  - Preservação integral do histórico primário, rastreabilidade (`source_message_ids`) e isolamento entre conversas; padrão `thinkingLevel=LOW` com avaliação empírica seletiva de `MEDIUM` na consolidação (qualidade × latência × tokens sob o `BudgetLedger`)
-- Avaliação empírica da recuperação (decisão baseada em dados sobre necessidade ou não de busca semântica/embeddings)
+**Objetivo.** Responder com naturalidade em grupos e no privado de ICE, recuperar decisões antigas com suas revisões e manter o tempo de resposta e o gasto proporcionais ao pedido. A Fase 3 já entrega a maior parte da experiência em modo sombra. O desenvolvimento proposto começa pela medição desse comportamento.
 
-**Critérios de aceitação**
-- Privado: texto encaminhado isolado traduzido diretamente; áudio encaminhado isolado explicado de forma breve/direta em `zh-Hans` (com transcrição sob demanda); rajadas de encaminhamentos compreendidas em conjunto com baixa latência; menção em voo sem duplicidade e pós-resposta ampliando o contexto.
-- Grupos: silêncio padrão mantido; menção isolada interpreta o conjunto relevante (priorizando citação explícita) no idioma oposto ao conteúdo discutido; zero atribuição indevida de autoria em encaminhamentos; `ICE` preservado em caracteres latinos.
-- Memória contextual: perfil de ICE e notas consolidadas por grupo atualizam incrementalmente sem degradar latência interativa, com isolamento entre grupos e rastreabilidade a `messages`.
-- Em ≥ 20 perguntas com histórico conhecido (incluindo decisões revisadas, buscas entre idiomas e termos chineses curtos), ≥ 85% corretas e rastreáveis; 0 alucinações quando o contexto não existe.
-- Idioma da resposta corresponde às regras de grupo/privado (ou instrução explícita) em ≥ 98% dos casos.
+1. **Estabelecer a referência.** Preparar pelo menos 20 perguntas com gabarito e IDs das mensagens que sustentam cada resposta. Incluir decisões substituídas fora da janela recente, prazos concorrentes de dois lotes, busca pt-BR ⇄ zh-Hans, termos chineses curtos, encaminhamentos e perguntas sem resposta. Reproduzir cada pedido apenas com o histórico disponível naquele instante. Usar conversas sintéticas para os testes offline. Verificar separadamente se a fonte certa entrou no contexto e se a resposta do Gemini foi fiel a ela.
+2. **Corrigir a recuperação onde ela falha.** Começar pelo caso da revisão que cita uma proposta antiga. Comparar a busca atual com a inclusão limitada de citações descrita na ADR-009. Reaproveitar o Gemini em `LOW` para interpretar o material selecionado e conservar a expansão bilíngue nos pedidos que já a utilizam. Se as metas forem atingidas, a entrega de memória termina aqui. [ADR-009](ARCHITECTURE.md#adr-009--memória-de-longo-prazo-na-fase-4-proposta-para-aprovação)
+3. **Validar a experiência interativa.** Após aprovação, usar o modo sombra como referência e combinar uma janela de piloto para respostas reais. `WA_SHADOW_MODE` vale para toda a instância. No privado, verificar tradução direta de texto, explicação breve de áudio, lote misto em ordem, pedido independente durante o lote e reformulação após uma dúvida. Testar também a menção isolada durante o processamento e após a resposta, além da prioridade de instruções explícitas. Nos grupos, verificar silêncio sem gatilho, prioridade da citação, continuidade, idioma solicitado e distinção entre ICE como interlocutor, pessoa citada e remetente de um encaminhamento. A transcrição salva deve continuar reutilizável. O modo sombra permite encerrar o piloto preservando a sessão.
+
+**Critérios para encerrar a fase**
+
+- Pelo menos 85% de respostas corretas e rastreáveis no conjunto de histórico (17 de 20 se houver 20 perguntas). Conferir valores, condições, prazo vigente e autoria nas mensagens do gabarito. `requests.sources` registra as fontes enviadas e permite verificar a seleção. A revisão da resposta verifica se elas realmente sustentam a conclusão.
+- Nenhum fato inventado nos casos sem evidência, nenhuma fonte de outro chat e nenhuma atribuição indevida de autoria nos encaminhamentos avaliados. Pelo menos 98% de acerto no idioma entre as respostas avaliadas, com a contagem absoluta registrada.
+- Comparar antes e depois nos mesmos pedidos e modelo. Registrar chamadas, tokens de entrada e saída, custo por pedido e latência de ponta a ponta (mediana e p95). Distinguir texto, áudio novo, áudio já transcrito e lote, incluindo a espera do agrupamento. Usar os fakes para validar seleção e contagens. Medir tempo e consumo do Gemini no piloto autorizado, sob o `BudgetLedger`.
+- Manter uma geração no caminho habitual de resposta, zero retranscrições de áudio já concluído e zero resposta duplicada em lotes. Adotar o ajuste se recuperar as fontes ausentes e preservar os casos já corretos. Uma piora repetível de custo ou latência deve ser explicitada com o ganho de precisão antes de adotar a variante.
 
 ## Fase 5 — Operação contínua no Google Cloud (aguardando aprovação)
 
