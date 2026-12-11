@@ -473,15 +473,7 @@ export class SinoBridgeEngine {
     let requestAdmitted = false;
     let skippedAudioCount = 0;
     let failedAudioCount = 0;
-    const langFor = (targetLang: Lang | 'und' | null) =>
-      resolveResponseLang({
-        intent,
-        instruction,
-        chatType: msg.chatType,
-        dmLang: this.config.dmLang,
-        requesterProfile: this.store.getProfile(senderId),
-        targetLang,
-      });
+    const langInput = { intent, instruction, chatType: msg.chatType, dmLang: this.config.dmLang };
 
     for (let i = 0; i < targets.length; i++) {
       const item = targets[i]!;
@@ -503,7 +495,7 @@ export class SinoBridgeEngine {
       targets[i] = tr.message ?? item;
       if (tr.status === 'done') requestAdmitted = true;
       else if (tr.status === 'deferred_budget' && tr.budgetReason) {
-        const responseLang = langFor(null);
+        const responseLang = resolveResponseLang({ ...langInput, requesterProfile: this.store.getProfile(senderId), targetLang: null });
         await this.maybeSendBudgetNotice(msg.chatId, responseLang, tr.budgetReason, msg.messageId);
         return finish('denied', tr.budgetReason, { targetMessageId: targets[i]!.id, responseLang });
       } else {
@@ -518,7 +510,8 @@ export class SinoBridgeEngine {
       : primaryTarget
         ? (targets.map((t) => t.transcriptLang ?? t.lang).find((l) => l === 'pt' || l === 'zh') ?? primaryTarget.lang)
         : detectLang(triggerMessage.quotedText);
-    const responseLang = langFor(targetLang);
+    const requesterProfile = this.store.getProfile(senderId);
+    const responseLang = resolveResponseLang({ ...langInput, requesterProfile, targetLang });
 
     // 3. Zero-token short circuits: all-skipped audios, all-failed pure-audio targets, or pure /transcrever reuse.
     if (targets.length > 0 && skippedAudioCount === targets.length && (instruction === '' || intent === 'transcribe' || targetRef.kind !== 'previous')) {
@@ -615,6 +608,11 @@ export class SinoBridgeEngine {
       priorSourceIds,
       expandedTerms,
     });
+    const requesterName =
+      msg.senderName ??
+      requesterProfile?.displayName ??
+      ctx.messages.findLast((m) => m.senderId === senderId && m.senderName)?.senderName ??
+      null;
 
     // 6. Generate response through centralized auth + budget boundary with bounded retries and truncation recovery.
     const model = this.config.llm.models.respond;
@@ -646,7 +644,7 @@ export class SinoBridgeEngine {
             intent,
             instruction,
             responseLang,
-            requesterName: msg.senderName ?? null,
+            requesterName,
             target: primaryTarget,
             ...(targets.length > 1 ? { targets } : {}),
             quotedFallbackText: primaryTarget === null ? triggerMessage.quotedText : null,

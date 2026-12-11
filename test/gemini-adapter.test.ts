@@ -143,6 +143,21 @@ describe('Phase 2 Gemini adapter & prompts (offline)', () => {
     assert.equal(calls.length, 3);
   });
 
+  it('presents ICE as the requester of a forwarded audio or as a person named in the source text', () => {
+    const cases = buildRespondEvalCases();
+    const options = { model: 'gemini-4-hydrogen', maxOutputTokens: 512 };
+    const forwarded = cases.find((c) => c.id === 'ice_addressed_in_forwarded_audio')!;
+    const direct = buildRespondUserPrompt({ ...forwarded.input, ...options });
+    assert.match(direct, /^requester: ICE$/m);
+    assert.match(direct, /encaminhada por ICE \| áudio 4s\] \[transcrição do áudio\]: ICE, você pode confirmar/);
+
+    const referenced = cases.find((c) => c.id === 'ice_referenced_by_name')!;
+    const group = buildRespondUserPrompt({ ...referenced.input, ...options });
+    assert.match(group, /^requester: \(desconhecido\)$/m);
+    assert.match(group, /\| Ana \| text\] Já enviei a fatura ao ICE\./);
+    assert.match(RESPOND_SYSTEM_PROMPT, /fale diretamente com ele/);
+  });
+
   it('builds structured contextual prompts, pricing catalog, thinking configs, and eval cases', () => {
     assert.ok(RESPOND_SYSTEM_PROMPT.includes('intérprete conversacional bilíngue'));
     assert.ok(RESPOND_SYSTEM_PROMPT.includes('NÃO é um tradutor literal'));

@@ -75,6 +75,19 @@ export function buildRespondEvalCases(): EvalCase[] {
 
   const m10 = mkMsg(10, 'w10', 'Wei', '明天晚上聚餐我可能晚到半小时，你们先点菜不用等我。', 'zh', 50);
   const m11 = mkMsg(11, 'w11', 'Ana', 'Pessoal, lembrei que o restaurante não aceita cartão internacional, só Pix ou dinheiro!', 'pt', 51);
+  const toIce: StoredMessage = {
+    ...mkMsg(12, 'w12', 'ICE', '', 'pt', 52),
+    chatId: 'ice-dm',
+    kind: 'audio',
+    isForwarded: true,
+    text: null,
+    lang: 'und',
+    audioSeconds: 4,
+    transcript: 'ICE, você pode confirmar o embarque até sexta?',
+    transcriptLang: 'pt',
+    transcriptStatus: 'done',
+  };
+  const aboutIce = mkMsg(13, 'w13', 'Ana', 'Já enviei a fatura ao ICE.', 'pt', 53);
 
   return [
     {
@@ -257,6 +270,31 @@ export function buildRespondEvalCases(): EvalCase[] {
       },
       expectedLang: 'pt',
       mustMentionAny: ['não', 'nao', 'acesso', 'indisponível', 'memória', 'encaminh', 'envi'],
+    },
+    {
+      id: 'ice_addressed_in_forwarded_audio',
+      category: 'contextual',
+      description: 'ICE pergunta a quem se dirige o pedido no áudio que encaminhou. A explicação deve responder em segunda pessoa.',
+      input: {
+        chatId: toIce.chatId, chatType: 'direct', chatName: null, requesterName: 'ICE',
+        intent: 'ask', instruction: '这条语音是请谁确认的？', responseLang: 'zh',
+        target: toIce, quotedFallbackText: null, targetUnavailable: false, context: [],
+      },
+      expectedLang: 'zh',
+      mustMentionAny: ['你', '您'],
+    },
+    {
+      id: 'ice_referenced_by_name',
+      category: 'contextual',
+      description: 'Ana fala de ICE no texto. A tradução deve manter o nome do destinatário da fatura mesmo com solicitante desconhecido.',
+      input: {
+        chatId: aboutIce.chatId, chatType: 'group', chatName: 'Importação', requesterName: null,
+        intent: 'translate', instruction: '', responseLang: 'zh',
+        target: aboutIce, quotedFallbackText: null, targetUnavailable: false, context: [],
+      },
+      expectedLang: 'zh',
+      mustMentionAny: ['ICE'],
+      mustNotMention: ['你', '您'],
     },
   ];
 }

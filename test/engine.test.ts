@@ -1204,6 +1204,41 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.ok(wa.sent.at(-1)?.text.startsWith('ICEstente retomado.'));
   });
 
+  it('grounds the requester in their WhatsApp identity when group messages address or refer to ICE without a mention', async () => {
+    const { engine, llm, wa, groupId } = setup({ DM_DEFAULT_LANG: 'zh' });
+    const ice = { jid: '7100@lid', phone: '5511999992222' };
+    const earlierGroup = 'earlier@g.us';
+    wa.groups.set(earlierGroup, [ice]);
+    await engine.onMessage(groupMsg(earlierGroup, { sender: ice, senderName: 'ICE', text: '我收到了发票。' }));
+
+    const toIce = 'ICE, você consegue confirmar a fatura até sexta?';
+    const aboutIce = 'Ana, avise o ICE que a fatura chegou.';
+    await engine.onMessage(groupMsg(groupId, { messageId: 'to_ice', text: toIce }));
+    await engine.onMessage(groupMsg(groupId, { messageId: 'about_ice', text: aboutIce, isForwarded: true }));
+    assert.equal(llm.respondCalls.length, 0);
+
+    // The request has only a LID. The same participant previously supplied a display name.
+    await engine.onMessage(groupMsg(groupId, {
+      sender: { jid: ice.jid }, senderName: undefined, text: '/e', quoted: { messageId: 'to_ice' },
+    }));
+    const [first] = llm.respondCalls;
+    assert.equal(first?.requesterName, 'ICE');
+    assert.equal(first.target?.text, toIce);
+    assert.equal(first.target.senderName, 'Wei');
+    assert.ok(first.context.every((m) => m.chatId === groupId));
+
+    // Another authorized participant requests the forwarded text, with no known name.
+    await engine.onMessage(groupMsg(groupId, {
+      sender: { jid: '5511999991111@s.whatsapp.net' }, senderName: undefined, text: '/e', quoted: { messageId: 'about_ice' },
+    }));
+    const second = llm.respondCalls[1]!;
+    assert.equal(second.requesterName, null);
+    assert.equal(second.target?.text, aboutIce);
+    assert.equal(second.target.isForwarded, true);
+    assert.equal(llm.respondCalls.length, 2);
+    assert.equal(llm.expandCalls.length, 0);
+  });
+
   it('passes recent context, forwards, audio transcripts, and prior bot reply sources to Gemini on unquoted natural doubt expressions without extra AI calls', async () => {
     const { engine, wa, llm, clock, groupId } = setup({
       BOT_NAME: 'ICEstente',
@@ -1212,8 +1247,9 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     });
     wa.bot = { ids: wa.bot.ids, name: 'ICEstente' };
     wa.audios.set('doubt_aud', { bytes: new Uint8Array([7, 8, 9]), mimeType: 'audio/ogg' });
+    const transcript = 'ICE, você precisa enviar a LI antes do embarque no Canal Amarelo.';
     llm.onTranscribe = async () => ({
-      text: 'O cliente precisa enviar a LI antes do embarque no Canal Amarelo.',
+      text: transcript,
       lang: 'pt',
       usage: { inputTokens: 200, audioInputTokens: 150, outputTokens: 25 },
     });
@@ -1236,6 +1272,10 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
       fromMe: false,
     });
     assert.equal(rFwd.status, 'replied');
+    const forwarded = llm.respondCalls.at(-1)!;
+    assert.equal(forwarded.requesterName, 'ICE');
+    assert.equal(forwarded.target?.transcript, transcript);
+    assert.equal(forwarded.target.isForwarded, true);
     const callsAfterFirst = llm.respondCalls.length;
 
     // 2. ICE expresses natural confusion WITHOUT quoting or using any command ("没听懂，能再说简单点吗？").
@@ -1244,7 +1284,6 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
       chatType: 'direct',
       messageId: 'dm_doubt_1',
       sender: dmSender,
-      senderName: 'ICE',
       timestamp: clock.now() + 5_000,
       kind: 'text',
       text: '没听懂，能再说简单点吗？',
@@ -1256,6 +1295,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     if (rDoubtDm.status === 'replied') assert.equal(rDoubtDm.responseLang, 'zh');
     assert.equal(llm.respondCalls.length, callsAfterFirst + 1, 'must resolve in a single Gemini respond call');
     const dmDoubtCall = llm.respondCalls.at(-1)!;
+    assert.equal(dmDoubtCall.requesterName, 'ICE', 'the earlier forward identifies the same WhatsApp sender');
     assert.equal(dmDoubtCall.instruction, '没听懂，能再说简单点吗？');
     assert.ok(dmDoubtCall.context.some((m) => m.waId === 'dm_aud_orig' && Boolean(m.transcript)), 'forwarded audio transcript must be in context');
     assert.ok(dmDoubtCall.context.some((m) => m.isBot), 'previous bot explanation must be in context for simpler reformulation');

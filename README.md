@@ -3,11 +3,12 @@
 **Intérprete conversacional bilíngue com memória contextual** (**português brasileiro ⇄ chinês simplificado**) para grupos comuns do WhatsApp (nome visível do assistente no WhatsApp: **`ICEstente`**). Ferramenta privada e de pequena escala voltada a comunicação objetiva e sem ruídos em grupos profissionais (despachantes aduaneiros, advogados, contadores, responsáveis técnicos) e grupos de amigos.
 
 > [!IMPORTANT]
-> Status: **Fase 3 (adaptador WhatsApp Baileys v7 em modo silencioso) revalidada em teste real e com ajustes finais aplicados em `feat/phase-3-whatsapp`**, aguardando revalidação pontual e aprovação para merge e início da Fase 4. Google Cloud segue bloqueado até aprovação da Fase 5. Veja [ROADMAP.md](ROADMAP.md) e [ARCHITECTURE.md](ARCHITECTURE.md).
+> **A Fase 3 está concluída em `feat/phase-3-whatsapp`.** O adaptador Baileys v7 foi revalidado no WhatsApp em modo silencioso. O merge e o início da Fase 4 aguardam aprovação. O uso do Google Cloud depende da aprovação da Fase 5. [Roadmap](ROADMAP.md) · [Arquitetura](ARCHITECTURE.md)
 
 ## Como funciona
 
 - **Compreensão contextualizada por padrão:** ao mencionar o assistente isoladamente (`@ICEstente`), ele explica a mensagem citada ou a mensagem relevante anterior no idioma oposto ao conteúdo discutido (`pt-BR ⇄ zh-Hans`), considerando o histórico, nuances culturais e referências implícitas.
+- Quando ICE pede uma explicação de um recado dirigido a ele, o assistente fala diretamente com ele. Textos, áudios e encaminhamentos também podem citar ICE pelo nome, em caracteres latinos, sem uma @menção.
 - **Tradução e transcrição integrais sob demanda:** `/t`, `/翻译`, `/transcrever` ou instruções explícitas em linguagem natural.
 - **Perguntas sobre o histórico:** responde no idioma de quem perguntou, citando o contexto recuperado, sem inventar informações.
 - **Continuidade natural:** responder a uma mensagem do próprio bot continua o assunto com o contexto anterior.
@@ -21,7 +22,7 @@
 | Camada | Escolha |
 |---|---|
 | Runtime | Node.js 26 LTS + TypeScript executado nativamente (sem build) |
-| WhatsApp (Fase 3) | Baileys v7 (preferencial, atrás de `WhatsAppPort`; Whatsmeow como Plano B) |
+| WhatsApp (Fase 3) | Baileys v7 via `WhatsAppPort`, com Whatsmeow como Plano B |
 | IA (Fase 2) | Gemini API via `@google/genai` (`gemini-4-hydrogen`, `thinkingLevel=LOW`, configurável) |
 | Memória e busca | SQLite nativo (`node:sqlite`) + FTS5 bilíngue (suporte a termos chineses de 1+ caracteres) |
 | Orçamento | Controle preventivo e persistente em SQLite (diário US\$ 2 · alerta US\$ 15 · limite mensal US\$ 20) |

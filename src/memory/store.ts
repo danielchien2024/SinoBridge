@@ -240,9 +240,9 @@ export class Store {
     );
   }
 
-  getProfile(personId: string): { pt: number; zh: number } | null {
-    const r = this.get('SELECT pt_count, zh_count FROM participant_profiles WHERE person_id = ?', personId);
-    return r ? { pt: Number(r['pt_count']), zh: Number(r['zh_count']) } : null;
+  getProfile(personId: string): { displayName: string | null; pt: number; zh: number } | null {
+    const r = this.get('SELECT display_name, pt_count, zh_count FROM participant_profiles WHERE person_id = ?', personId);
+    return r ? { displayName: s(r['display_name']), pt: Number(r['pt_count']), zh: Number(r['zh_count']) } : null;
   }
 
   // ---------------------------------------------------------------- messages

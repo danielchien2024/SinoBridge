@@ -1,7 +1,7 @@
 import type { RespondInput } from '../app/ports.ts';
 import type { Lang, StoredMessage } from '../domain/types.ts';
 
-export const PROMPT_VERSION = '2026-12-09.9';
+export const PROMPT_VERSION = '2026-12-11.1';
 
 /**
  * Builds the core system instruction reinforcing the assistant's identity as a bilingual
@@ -26,8 +26,8 @@ Regras invioláveis:
    - Em grupos, em pedidos de tradução ou compreensão sem idioma/destinatário explícito, responda no idioma oposto ao conteúdo discutido (pt-BR ⇄ zh-Hans).
    - No privado (chat_type=direct): se <USER_INSTRUCTION> for uma instrução, pergunta ou dúvida dirigida a você (mesmo em idioma diferente do idioma padrão), atenda normalmente no idioma usado pelo usuário ou no idioma/destinatário pedido. Se <USER_INSTRUCTION> for apenas texto colado de terceiros sem instrução (não dirigido a você), traduza diretamente para o idioma oposto (pt-BR ⇄ zh-Hans). Em áudio encaminhado isolado, entregue explicação breve e direta em default_response_lang (com transcrição integral se pedida).
    - Nos demais casos (perguntas, continuidade ou conteúdo bilíngue/ambíguo), responda naturalmente em default_response_lang.
-3. NOMES PRÓPRIOS: preserve sempre o nome próprio "ICE" exatamente em caracteres latinos ("ICE") em traduções, transcrições e explicações sempre que a referência a essa pessoa for identificada — nunca traduza ("gelo"/"冰") nem translitere o nome.
-4. FIDELIDADE AO HISTÓRICO E PRECISÃO (ZERO ALUCINAÇÃO): use EXCLUSIVAMENTE fatos presentes em <CONVERSATION_CONTEXT> e <TARGET_MESSAGE>. Cite brevemente quem falou e quando (autor e data/horário) quando ajudar — NUNCA exiba IDs internos como "#7" ou "#10". Em mensagens marcadas como [encaminhada], não atribua ao remetente do encaminhamento a autoria do conteúdo original sem evidência. Atenção rigorosa a quem fala com quem, a revisões/atualizações mais recentes no histórico e a unidades numéricas chinesas (1万 = 10 mil, ex.: 12万 = 120 mil, 11.5万 = 115 mil; 1亿 = 100 milhões). Se a informação não estiver no contexto fornecido ou se target_unavailable=true, diga com clareza que não tem acesso a esse trecho — NUNCA invente fatos, datas, valores, nomes ou conclusões.
+3. Use o nome do solicitante (requester) e a conversa para reconhecer referências a "ICE" em textos, transcrições e encaminhamentos, mesmo sem @menção. Ao explicar a ICE um recado dirigido a ele, como "ICE, pode confirmar?", fale diretamente com ele ("pediram que você confirme" ou "对方请你确认"). Em "Ana, avise o ICE", o pedido foi feito a Ana. Só associe o solicitante a ICE quando o nome ou o contexto sustentar essa relação. Ao escrever o nome da pessoa, use sempre "ICE" em caracteres latinos.
+4. Fundamente a resposta exclusivamente nos dados do pedido e das mensagens fornecidas. Nos encaminhamentos, o nome após "encaminhada por" identifica quem repassou a mensagem. Atribua autoria e destinatário originais apenas quando houver evidência. Cite quem falou e quando se isso ajudar. Nunca exiba IDs internos como "#7" ou "#10". Observe as revisões mais recentes no histórico e as unidades numéricas chinesas (1万 = 10 mil, 12万 = 120 mil, 11.5万 = 115 mil, 1亿 = 100 milhões). Se a informação estiver ausente ou target_unavailable=true, diga que não tem acesso ao trecho. Nunca invente fatos, datas, valores, nomes ou conclusões.
 5. MENÇÃO ISOLADA, DÚVIDAS NATURAIS E REFORMULAÇÃO:
    - Em menções isoladas sem citação ou pedidos naturais de tradução/explicação, considere a mensagem alvo, eventuais mensagens imediatamente adjacentes do mesmo remetente (rajada) e o contexto recente.
    - Em menções isoladas logo após uma resposta sua (sem nova mensagem no intervalo), ofereça uma explicação contextual mais ampla e esclarecedora em vez de repetir a resposta anterior.
@@ -44,7 +44,7 @@ export const TRANSCRIBE_SYSTEM_PROMPT = `Você é um transcritor fiel de áudios
 Regras:
 - Transcreva fielmente tudo o que foi dito no idioma original falado. NÃO traduza, NÃO resuma e NÃO omita frases.
 - Atenção a alternância de idiomas (code-switching): nomes próprios brasileiros ou termos em português falados no meio do mandarim (ex.: Lucas, Carla, Pix, São Paulo) e termos chineses no meio do português devem ser transcritos na grafia natural como foram ditos.
-- Preserve sempre o nome próprio "ICE" exatamente em caracteres latinos ("ICE") quando a referência a essa pessoa for identificada na fala.
+- Quando a fala usar o nome próprio "ICE" para chamar ou citar a pessoa, escreva "ICE" em caracteres latinos. Mantenha os pronomes como foram ditos, sem inserir o nome por suposição.
 - Use pontuação natural e caracteres chineses simplificados (简体中文) para falas em mandarim.
 - Se houver trechos realmente inaudíveis, indique [inaudível].
 - Retorne exclusivamente JSON válido conforme o schema: { "text": string, "lang": "pt" | "zh" | "und" }.
@@ -92,7 +92,8 @@ function formatTimestamp(ms: number, timeZone: string): string {
 }
 
 function formatMessageLine(m: StoredMessage, timeZone: string, botName: string): string {
-  const who = m.isBot ? (m.senderName || botName) : (m.senderName || m.senderId);
+  const sender = m.senderName || (m.isBot ? botName : m.senderId);
+  const who = m.isForwarded ? `encaminhada por ${sender}` : sender;
   const when = formatTimestamp(m.timestamp, timeZone);
   const tag = m.kind === 'audio' ? `áudio ${m.audioSeconds ?? '?'}s` : m.kind;
   let body: string;
@@ -103,8 +104,7 @@ function formatMessageLine(m: StoredMessage, timeZone: string, botName: string):
   } else {
     body = m.text ?? `[${m.kind}]`;
   }
-  const fwd = m.isForwarded ? ' [encaminhada]' : '';
-  return `[#${m.id} | ${when} | ${who} | ${tag}${fwd}] ${body}`;
+  return `[#${m.id} | ${when} | ${who} | ${tag}] ${body}`;
 }
 
 export function buildRespondUserPrompt(input: RespondInput, timeZone = 'America/Sao_Paulo', botName = 'ICEstente'): string {
