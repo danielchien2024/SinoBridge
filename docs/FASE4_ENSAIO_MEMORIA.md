@@ -1,6 +1,6 @@
 # Ensaio isolado da Fase 4 — Consolidação incremental com Gemini
 
-**Resultado.** No mesmo conjunto de 20 perguntas, o leitor acertou com evidência 17 usando a memória de `LOW`, 19 com a de `MEDIUM` e 19 com a de `HIGH`. Propõe-se `MEDIUM` para o primeiro piloto de consolidação e `LOW` para respostas. É uma escolha provisória baseada em duas conversas sintéticas. A latência do WhatsApp, o isolamento de acesso e o comportamento sob carga precisam da validação prevista no roadmap.
+**Resultado.** No mesmo conjunto de 20 perguntas, o leitor acertou com evidência 17 usando a memória de `LOW`, 19 com a de `MEDIUM` e 19 com a de `HIGH`. A Fase 4 adotou `MEDIUM` para consolidação e `LOW` para respostas. É uma escolha provisória baseada em duas conversas sintéticas. A latência do WhatsApp, o isolamento de acesso e o comportamento sob carga precisam da validação prevista no roadmap.
 
 ## Método
 
@@ -18,7 +18,7 @@ Ao final, um leitor Gemini em `LOW` recebeu **apenas as notas** de uma conversa 
 
 O p95 por posto corresponde ao máximo de cada amostra de seis. Houve uma trajetória por nível e conversa. A mediana menor de `HIGH` em relação a `MEDIUM` não permite concluir que seja mais rápido. O custo usa o catálogo efetivo da instalação (US$ 1,50 por milhão de tokens de entrada e US$ 7,50 por milhão de saída, incluindo raciocínio) e o uso informado pelo SDK. A escolha do menor nível com a melhor pontuação observada economizou US$ 0,003415 nas seis consolidações em relação a `HIGH`.
 
-**Contabilização.** As 18 consolidações custaram US$ 0,119380 e as seis leituras concluídas US$ 0,067220, totalizando US$ 0,186600 em respostas com metadados de uso. Uma tentativa de leitura retornou HTTP 503. O ledger liquidou conservadoramente sua reserva de US$ 0,064413 e a repetição concluiu. O valor **contabilizado foi US$ 0,251013**, com 25 lançamentos e nenhuma reserva pendente. A cobrança efetiva da tentativa ambígua é desconhecida. O ensaio consultou apenas os totais dos ledgers existentes para verificar o saldo mensal e registrou as chamadas em um banco de avaliação separado em `DATA_DIR`. A migração futura deve considerar esses lançamentos.
+**Contabilização.** As 18 consolidações custaram US$ 0,119380 e as seis leituras concluídas US$ 0,067220, totalizando US$ 0,186600 em respostas com metadados de uso. Uma tentativa de leitura retornou HTTP 503. O ledger liquidou conservadoramente sua reserva de US$ 0,064413 e a repetição concluiu. O valor **contabilizado foi US$ 0,251013**, com 25 lançamentos e nenhuma reserva pendente. A cobrança efetiva da tentativa ambígua é desconhecida. O ensaio consultou apenas os totais dos ledgers existentes para verificar o saldo mensal e registrou as chamadas em um banco de avaliação separado em `DATA_DIR`. A migração do ledger compartilhado incluiu esses lançamentos.
 
 ## O que mudou nas respostas
 
@@ -38,6 +38,36 @@ Mantenha a memória factual desta conversa em notas breves em português. Receba
 ```text
 Use somente as notas fornecidas para responder às dez perguntas em português, em ordem. Aponte ausência de evidência e conflito quando pertinente. Não invente. Retorne JSON com {"answers":[{"n":1,"text":"...","sources":["ID"]}]}.
 ```
+
+## Validação da implementação
+
+Em 11/12/2026, o motor da Fase 4 recebeu duas conversas sintéticas, três lotes por grupo e as 20 perguntas do gabarito abaixo. Uma menção após cada lote acionou a consolidação. As perguntas individuais, no privado de ICE, indicavam o grupo e pediam resposta breve em português. O adaptador Gemini usou `gemini-4-hydrogen`. O transporte foi simulado, com histórico em SQLite em memória e cobrança no ledger compartilhado. O comando pago `npm run eval:memory` reproduz o roteiro com as tabelas deste documento. Ele emite a resposta, os IDs das fontes que chegaram ao modelo, o gabarito e a latência de cada pergunta.
+
+**Resultado.** A revisão encontrou os elementos do gabarito em **20/20** respostas e o idioma pedido em **20/20**. Nos 18 casos com evidência positiva ou parcial, os IDs exigidos estavam no contexto registrado. Nos dois casos sem evidência, o modelo declarou desconhecer o nome do navio e o número do comprovante. O campo `requests.sources` identifica o material disponível para a resposta inteira. Um ID registrado indica que a fonte foi fornecida ao modelo. A atribuição de cada afirmação foi conferida lendo a resposta e os originais.
+
+| Operação na rodada final | Chamadas concluídas | Tokens de entrada | Tokens de saída, incluindo raciocínio | Dos quais raciocínio | Custo |
+|---|---:|---:|---:|---:|---:|
+| Respostas de grupo e privadas em LOW | 26 | 80.612 | 7.987 | 6.028 | US$ 0,180828 |
+| Consolidações em MEDIUM | 17 | 10.887 | 14.180 | 12.679 | US$ 0,122686 |
+
+As 20 perguntas privadas levaram **1,89 s de mediana** e **2,64 s de p95** da entrada ao retorno do motor. Uma rodada preliminar com os dois grupos elegíveis e acerto igual forneceu 100.378 tokens de entrada às 26 respostas. Respeitar o grupo nomeado e recuperar novamente a evidência pertinente em perguntas abertas reduziu o total observado para 80.612, cerca de 20%. As gerações e a ordem de conclusão das tarefas em segundo plano variam entre execuções.
+
+Em um roteiro separado, **“帮我看看Deborah说什么”**, sem indicar o grupo e antes da primeira consolidação, recuperou a fala de Deborah sobre o embarque em Santos. A primeira tentativa interpretou o projeto Nimbo como um local. Após explicitar a preservação dos nomes próprios, a repetição manteve Nimbo e informou 22/12 às 09h. Com duas Deborahs, a resposta em chinês distinguiu os assuntos, reconheceu a incerteza de identidade e sugeriu a menção no grupo. As duas respostas finais usaram zh-Hans. A amostra de idioma compreende 20 pedidos em português e dois em chinês.
+
+### Latência por tipo de pedido
+
+Medição com Gemini real, voz sintetizada e recepção/envio simulados. Foram três observações por célula, em ordem alternada. A coluna concorrente começou com uma consolidação em andamento. Cada valor mostra mediana / p95 em segundos. Com três observações, o p95 corresponde ao maior valor.
+
+| Pedido | Sem consolidação em voo | Com consolidação em voo |
+|---|---:|---:|
+| Pergunta de texto | 1,60 / 2,37 | 1,90 / 2,07 |
+| Áudio novo, com explicação | 3,91 / 4,23 | 4,26 / 5,04 |
+| Áudio idêntico já transcrito, com nova explicação | 1,51 / 1,63 | 2,49 / 4,16 |
+| Lote de dois áudios encaminhados | 2,05 / 5,63 | 2,23 / 2,32 |
+
+O lote usou uma janela de agrupamento de 40 ms e repetiu os mesmos dois áudios ao longo do ensaio. A primeira passagem incluiu transcrição. Com a janela operacional padrão de 2,5 s, o usuário também espera pelo agrupamento. Os testes offline cobrem separadamente o retorno puro de `/transcrever` por zero tokens, o compartilhamento de áudio em voo e a conclusão de lotes admitidos acima do limite. As diferenças de latência incluem variação da API. A latência da rede do WhatsApp e a qualidade em conversas reais da Fase 4 aguardam o piloto.
+
+**Contabilização.** A rodada final custou US$ 0,303514. O conjunto dos ensaios desta implementação custou US$ 1,675166 contabilizados, incluindo repetições, uma execução de latência interrompida e uma execução interrompida após dois HTTP 503, liquidados conservadoramente. Ao final, o ledger de dezembro registrava US$ 2,684916, incluindo os gastos anteriores, com zero reservas abertas. Os bancos de origem foram lidos para a migração dos totais.
 
 ## Material sintético e gabarito
 

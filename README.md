@@ -3,7 +3,7 @@
 **Intérprete conversacional bilíngue com memória contextual** (**português brasileiro ⇄ chinês simplificado**) para grupos comuns do WhatsApp (nome visível do assistente no WhatsApp: **`ICEstente`**). Ferramenta privada e de pequena escala voltada a comunicação objetiva e sem ruídos em grupos profissionais (despachantes aduaneiros, advogados, contadores, responsáveis técnicos) e grupos de amigos.
 
 > [!IMPORTANT]
-> **A Fase 3 foi aprovada e integrada à `main`.** O adaptador Baileys v7 foi revalidado no WhatsApp em modo silencioso. A Fase 4 está em planejamento e sua implementação aguarda aprovação. O uso do Google Cloud depende da aprovação da Fase 5. [Roadmap](ROADMAP.md) · [Arquitetura](ARCHITECTURE.md)
+> **A Fase 3 foi aprovada e integrada à `main`.** O adaptador Baileys v7 foi revalidado no WhatsApp em modo silencioso. A Fase 4 está implementada na branch de desenvolvimento, com validação offline e ensaios sintéticos no Gemini. O uso do Google Cloud depende da aprovação da Fase 5. [Roadmap](ROADMAP.md) · [Arquitetura](ARCHITECTURE.md)
 
 ## Como funciona
 
@@ -23,18 +23,24 @@
 |---|---|
 | Runtime | Node.js 26 LTS + TypeScript executado nativamente (sem build) |
 | WhatsApp (Fase 3) | Baileys v7 via `WhatsAppPort`, com Whatsmeow como Plano B |
-| IA (Fase 2) | Gemini API via `@google/genai` (`gemini-4-hydrogen`, `thinkingLevel=LOW`, configurável) |
+| IA (Fase 2) | Gemini API via `@google/genai` (`gemini-4-hydrogen`, respostas em LOW e consolidação em MEDIUM) |
 | Memória e busca | SQLite nativo (`node:sqlite`) + FTS5 bilíngue (suporte a termos chineses de 1+ caracteres) |
-| Orçamento | Controle preventivo e persistente em SQLite (diário US\$ 2 · alerta US\$ 15 · limite mensal US\$ 20) |
+| Orçamento | Uma reserva por chamada, sob um limite mensal compartilhado de US$ 10 para novos trabalhos |
 | Testes | `node:test` (100% offline com adaptadores simulados) |
 | Hospedagem (Fase 5) | Google Cloud (`e2-micro` Always Free em Linux) |
 
 Detalhes em [ARCHITECTURE.md](ARCHITECTURE.md) e auditoria do projeto de referência em [docs/AUDITORIA_WISPBOT.md](docs/AUDITORIA_WISPBOT.md).
 
+## Memória pessoal de ICE
+
+A configuração opcional `ICE_ID` identifica ICE por um telefone ou LID já presente em `AUTHORIZED_NUMBERS`. Com esse vínculo, “帮我看看Deborah说什么” pode recuperar no privado a fala de Deborah, com autoria e data, em qualquer grupo autorizado com participação confirmada de ICE. O nome exibido serve para interpretar mensagens. A autorização exige a identidade resolvida. Com o campo vazio, cada conversa usa seu próprio contexto.
+
+A menção em grupo e a interação privada de ICE acionam a consolidação depois da resposta. O SQLite registra a origem de cada nota. Mensagens anteriores à primeira presença verificável continuam disponíveis no grupo de origem. O bot, o sandbox e a avaliação usam um único `budget.db` em `DATA_DIR`. Execute um desses processos pagos por vez. O primeiro uso importa os gastos do mês dos bancos anteriores e mantém seus registros originais. O ensaio pago `npm run eval:memory` usa apenas conversas sintéticas. [Método e medições](docs/FASE4_ENSAIO_MEMORIA.md)
+
 ## Desenvolvimento local
 
 ```powershell
-Copy-Item .env.example .env   # preencha localmente; nunca versione o .env
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
 npm install
 npm run typecheck
 npm test

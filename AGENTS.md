@@ -29,7 +29,7 @@ npm run typecheck     # tsc --noEmit
 
 ## Economia de tokens e segurança
 - Autorização por presença e detecção de gatilhos são 100% determinísticas (0 chamadas de IA).
-- Toda chamada de IA passa pelo `BudgetLedger` com reserva preventiva (limite mensal prevalece sobre o diário).
+- Toda chamada de IA passa pelo `BudgetLedger` com reserva preventiva. A primeira chamada deve caber no saldo mensal de US$ 10. Cada consolidação requer admissão própria.
 - Áudios são transcritos uma única vez e reutilizados; `media_ref` é descartado após concluir.
 - Envie ao modelo apenas o contexto recuperado seletivamente sob orçamento de tokens, nunca o histórico inteiro.
 - Agentes: leia arquivos de forma direcionada e evite reler documentos grandes sem necessidade.

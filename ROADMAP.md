@@ -8,7 +8,7 @@ Cada fase só começa após **aprovação explícita** do responsável pelo proj
 | 1 | Núcleo offline (domínio, autorização, memória, busca, orçamento, engine) | Nenhum (apenas `typescript` e `@types/node`) |
 | 2 | Adaptador Gemini (prompts bilíngues, transcrição, expansão de busca, CLI de teste) | Gemini API (somente após aprovação) |
 | 3 | Adaptador WhatsApp (Baileys v7) em modo silencioso + gestão de presença/chamadas | Número dedicado (somente após aprovação) |
-| 4 | Operação interativa em grupos e privado (compreensão contextual, tradução, histórico) | Fases 2 e 3 |
+| 4 | Assistente pessoal de ICE e memória incremental por grupo | Fases 2 e 3 |
 | 5 | Implantação 24/7 no Google Cloud (`e2-micro` Always Free) e operação contínua | GCP (somente após aprovação) |
 | 6 | Melhorias opcionais (avaliação semântica, imagens, glossário, comando esquecer) | A definir |
 
@@ -71,14 +71,16 @@ Cada fase só começa após **aprovação explícita** do responsável pelo proj
 - Ligações 1:1, em grupo e de vídeo recusadas/ignoradas sem travar o processo.
 - Decisão explícita de manter Baileys v7 ou acionar Plano B (Whatsmeow) com base na estabilidade observada no teste real.
 
-## Fase 4 — Assistente pessoal de ICE e memória dos grupos (direção aprovada, plano final para aprovação)
+## Fase 4 — Assistente pessoal de ICE e memória dos grupos
 
-**Entrega.** ICE pode perguntar no privado o que uma pessoa disse ou como ficou uma decisão de qualquer grupo autorizado do qual participe. O assistente usa conhecimento persistente e confere a fonte quando precisa atribuir uma fala. A memória e as mensagens de cada grupo permanecem isoladas nas respostas públicas. [ADR-009](ARCHITECTURE.md#adr-009--memória-pessoal-de-ice-e-memória-de-cada-grupo-plano-final-para-aprovação)
+**Implementada na branch de desenvolvimento.** O ensaio com Gemini usou conversas sintéticas, transporte simulado e contabilização persistente. A integração à `main` e o piloto no WhatsApp real dependem da aprovação do responsável. [ADR-009](ARCHITECTURE.md#adr-009--memória-pessoal-de-ice-e-memória-de-cada-grupo) · [Resultados](docs/FASE4_ENSAIO_MEMORIA.md)
 
-1. **Unificar a admissão mensal.** Um único ledger e limite de US$ 10 para todo o trabalho pago. Remover ramificações de dia, fração passiva e alerta, simplificar `/status`, CLI, documentação operacional e testes de configuração. Preservar lançamentos e reservas existentes. Cobrir admissão concorrente no último saldo, trabalho que termina acima do limite, consolidação que precisa de admissão nova, áudio em cache, erro não cobrado, timeout, reinício e virada do mês.
-2. **Derivar o escopo no mesmo fluxo de presença.** Confirmar a identidade de ICE e sua participação, incluindo quando outro autorizador mantém o grupo ativo. Habilitar automaticamente os grupos elegíveis no privado. Revalidar remoção em voo, reconexão, reingresso e fontes já usadas em respostas privadas. Nenhuma lista por grupo ou personalização para o administrador.
-3. **Consolidar após responder.** Usar notas livres com IDs de origem e uma migração SQLite aditiva. Registrar a pendência ao finalizar o atendimento e processá-la fora do caminho da resposta. Em grupo, a menção habilita incluir mensagens comuns acumuladas. No privado de ICE, a interação habilita o perfil. Agrupar pendências do mesmo escopo, aproveitar transcrições e gravar atomicamente notas e cursor inclusive em “sem mudança”. Testar silêncio, duplicatas, transcrição tardia, processamento em voo e recuperação. O Gemini decide relevância sem uma chamada prévia de classificação.
-4. **Usar e medir.** No caso “DEBORAH 说什么”, comparar falas e menções, atividade nas últimas 24 horas e evidência anterior ao período, aplicando o escopo antes da consulta. Diante de ambiguidade persistente, sugerir uma menção junto à mensagem no grupo. Começar pela seleção SQLite/FTS5 existente e acrescentar recuperação por citações só se um erro persistir. Preservar tradução direta, lotes, transcrição única e continuidade da Fase 3. O ensaio isolado favoreceu `MEDIUM` para o primeiro piloto de memória (19/20, ante 17/20 em `LOW` e 19/20 em `HIGH`). Manter as respostas em `LOW`. Exercitar o fluxo completo em sombra antes do piloto interativo autorizado.
+- [x] Memória pessoal e de grupo com fontes verificáveis, resposta em LOW e atualização incremental em MEDIUM após a interação.
+- [x] Consulta privada automática aos grupos com ICE, incluindo mensagens ainda não consolidadas, com revogação nas citações e respostas anteriores.
+- [x] Recuperação de deltas após falhas e transcrições tardias, incluindo conclusão durante uma consolidação.
+- [x] Orçamento mensal único, admissão por trabalho e recuperação das reservas. Custos pagos dos CLIs entram no mesmo ledger.
+- [x] Testes offline de integração e ensaios isolados da precisão, tokens e latência com o Gemini.
+- [ ] Revalidar a Fase 4 no WhatsApp real em sombra antes de habilitar o piloto interativo.
 
 ### Critérios de aceitação
 
