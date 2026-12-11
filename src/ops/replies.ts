@@ -1,25 +1,11 @@
-import type { BudgetDenyReason, BudgetSnapshot } from '../budget/ledger.ts';
+import type { BudgetSnapshot } from '../budget/ledger.ts';
 import { microsToUsd } from '../budget/pricing.ts';
 import type { Lang } from '../domain/types.ts';
 
 const usd = (micros: number): string => `US$ ${microsToUsd(micros).toFixed(2)}`;
 
-export function budgetExceededReply(lang: Lang, reason: BudgetDenyReason): string {
-  if (lang === 'zh') {
-    return reason === 'monthly_limit'
-      ? '本月的 API 预算上限已达到，我暂时无法回答。下个月或调整预算后会自动恢复。'
-      : '今天的 API 预算上限已达到，我暂时无法回答。明天会自动恢复。';
-  }
-  return reason === 'monthly_limit'
-    ? 'O limite mensal de uso da API foi atingido. Volto a responder no próximo mês ou se o orçamento for ajustado.'
-    : 'O limite diário de uso da API foi atingido. Volto a responder amanhã.';
-}
-
-export function monthlyAlertMessage(snap: BudgetSnapshot, botName = 'ICEstente'): string {
-  return (
-    `[${botName}] Alerta de orçamento (${snap.month}): consumo acumulado atingiu ${usd(snap.monthSpentMicros)} ` +
-    `(alerta: ${usd(snap.monthlyAlertMicros)} | limite mensal: ${usd(snap.monthlyLimitMicros)}).`
-  );
+export function budgetExceededReply(lang: Lang): string {
+  return lang === 'zh' ? '本月 API 预算余额不足，无法开始新的请求。' : 'O saldo mensal da API é insuficiente para iniciar este pedido.';
 }
 
 export function audioUnavailableReply(lang: Lang, reason: 'too_long' | 'failed' | 'disabled' | 'unavailable'): string {
@@ -58,8 +44,7 @@ export function statusReply(input: {
   const botName = input.botName ?? 'ICEstente';
   return [
     `${botName} — ${paused ? 'PAUSADO' : 'ATIVO'}`,
-    `Orçamento (${budget.day}): ${usd(budget.daySpentMicros)} / ${usd(budget.dailyLimitMicros)} (restante efetivo: ${usd(budget.effectiveDailyRemainingMicros)})`,
-    `Mês (${budget.month}): ${usd(budget.monthSpentMicros)} / ${usd(budget.monthlyLimitMicros)} (alerta: ${usd(budget.monthlyAlertMicros)})`,
+    `Mês (${budget.month}): ${usd(budget.monthSpentMicros)} / ${usd(budget.monthlyLimitMicros)} · saldo ${usd(budget.monthlyRemainingMicros)}`,
     `Grupos: ${input.activeGroups} ativos · ${input.suspendedGroups} suspensos · ${input.pendingLeaveGroups} aguardando saída`,
     `Transcrições pendentes: ${input.pendingTranscripts}`,
   ].join('\n');

@@ -57,7 +57,23 @@ export interface ExpandQueryOutput {
   usageEstimated?: boolean;
 }
 
+export interface MemoryNote {
+  text: string;
+  sources: number[];
+}
+
+export interface ConsolidateInput {
+  scope: 'private' | 'group';
+  notes: MemoryNote[];
+  messages: readonly StoredMessage[];
+  model: string;
+  maxOutputTokens: number;
+}
+
 export interface RespondInput {
+  memory?: readonly string[];
+  groupNames?: Readonly<Record<string, string>>;
+  icePrivate?: boolean;
   chatId: string;
   chatType: ChatType;
   chatName: string | null;
@@ -104,6 +120,7 @@ export class LlmError extends Error {
 
 /** AI provider port: decouples the core from @google/genai (implemented in Phase 2). */
 export interface LlmPort {
+  consolidate(input: ConsolidateInput): Promise<{ notes: MemoryNote[] | null; usage: TokenUsage }>;
   transcribe(input: TranscribeInput): Promise<TranscribeOutput>;
   expandQuery(input: ExpandQueryInput): Promise<ExpandQueryOutput>;
   respond(input: RespondInput): Promise<RespondOutput>;

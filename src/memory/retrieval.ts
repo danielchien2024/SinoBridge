@@ -18,6 +18,10 @@ export interface RetrievalInput {
   /** Additional target messages when a forwarded burst is interpreted jointly. */
   extraTargets?: readonly StoredMessage[];
   /** Prior source message ids when continuing a previous bot reply. */
+  memoryScope?: string;
+  groupIds?: readonly string[];
+  iceId?: string | null;
+  readable?: (m: StoredMessage) => boolean;
   priorSourceIds?: readonly number[];
   /** Extra bilingual search terms (e.g., from query expansion) for cross-language recall. */
   expandedTerms?: readonly string[];
@@ -30,6 +34,8 @@ export interface RetrievedContext {
   messages: StoredMessage[];
   /** Traceable IDs of all stored messages included in the context (including target). */
   sourceIds: number[];
+  memory: string[];
+  groupNames: Record<string, string>;
   /** Estimated tokens consumed by the retrieved messages. */
   estimatedTokens: number;
   /** FTS query executed, if any (useful for observability/tests). */
@@ -65,10 +71,15 @@ export function retrieveContext(store: Store, cfg: RetrievalConfig, input: Retri
   const picked = new Map<number, StoredMessage>();
   let usedTokens = 0;
 
+  const groups = new Set(input.groupIds);
+  const readable = input.readable ?? ((m: StoredMessage) => m.chatId === chatId);
+  const memory: string[] = [];
+  const groupNames: Record<string, string> = {};
+  const noteSources = new Set<number>();
   const tryAdd = (m: StoredMessage | null | undefined, force = false): boolean => {
     if (!m) return false;
     // Strict chat isolation invariant.
-    if (m.chatId !== chatId) return false;
+    if (!readable(m)) return false;
     if (picked.has(m.id)) return true;
     const cost = messageTokens(m);
     if (!force && usedTokens + cost > maxTokens) return false;
@@ -95,8 +106,39 @@ export function retrieveContext(store: Store, cfg: RetrievalConfig, input: Retri
   if (input.priorSourceIds) {
     for (const id of input.priorSourceIds) {
       const m = store.getMessage(id);
-      if (m && m.chatId === chatId) tryAdd(m);
+      tryAdd(m);
     }
+  }
+
+  const terms = extractTerms(instruction);
+  const match = (body: string) => terms.filter(t => body.toLowerCase().includes(t.toLowerCase())).length;
+  const localScope = input.memoryScope ?? (store.getChat(chatId)?.type === 'group' ? chatId : null);
+  const scopes = localScope ? [localScope, ...groups] : [...groups];
+  const namedGroups = new Set([...groups].filter(id => {
+    const name = store.getChat(id)?.name;
+    return name && instruction.toLowerCase().includes(name.toLowerCase());
+  }));
+  const notes = scopes.flatMap(scope => (store.memory(scope)?.notes ?? []).map(note => ({ scope, note })));
+  notes.sort((a,b) => match(b.note.text) - match(a.note.text));
+  for (const { scope, note } of notes) {
+    if (groups.has(scope) && (note.audience !== input.iceId || !['ask','explain','continue'].includes(intent) ||
+      (!namedGroups.has(scope) && !match(note.text)))) continue;
+    if (!note.sources.every(id => { const m = store.getMessage(id); return m && readable(m); })) continue;
+    const origin = groups.has(scope) ? store.getChat(scope)?.name ?? scope : 'conversa';
+    const line = '[' + origin + ' #' + note.sources.join(',#') + '] ' + note.text;
+    const cost = estimateTokens(line);
+    if (usedTokens + cost > maxTokens) continue;
+    memory.push(line);
+    usedTokens += cost;
+    for (const id of note.sources) noteSources.add(id);
+  }
+
+  const query = buildFtsQuery(terms);
+  if (query && input.iceId && groups.size && ['ask', 'continue', 'explain'].includes(intent)) {
+    const hits = store.search([...groups], query, cfg.maxRetrieved ?? 20, {
+      audience: input.iceId, terms, since: triggerMessage.timestamp - 86_400_000,
+    });
+    for (const hit of hits) tryAdd(hit.message);
   }
 
   // 4. Recent chronological window first (newest first so recent state & revised decisions survive token trimming).
@@ -133,11 +175,20 @@ export function retrieveContext(store: Store, cfg: RetrievalConfig, input: Retri
   }
 
   const messages = [...picked.values()].sort((a, b) => (a.timestamp - b.timestamp) || (a.id - b.id));
-  const sourceIds = messages.map((m) => m.id);
+  const evidenceIds = new Set([...messages.map(m => m.id), ...noteSources]);
+  // Keep transitive group origins on private answers without accumulating the entire private history.
+  for (const m of messages) {
+    if (!m.isBot || !input.iceId || store.getChat(chatId)?.type !== 'direct') continue;
+    for (const id of store.requestByResponseMessage(m.id)?.sources ?? []) {
+      if (store.getMessage(id)?.chatId !== chatId) evidenceIds.add(id);
+    }
+  }
+  const sourceIds = [...evidenceIds];
+  for (const m of messages) if (groups.has(m.chatId)) groupNames[m.chatId] = store.getChat(m.chatId)?.name ?? m.chatId;
 
   return {
     target,
-    messages,
+    messages, memory, groupNames,
     sourceIds,
     estimatedTokens: usedTokens,
     ftsQuery,

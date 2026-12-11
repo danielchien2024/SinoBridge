@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
-import type { BudgetDenyReason, BudgetLedger, BudgetSnapshot } from '../budget/ledger.ts';
+import type { BudgetDenyReason, BudgetLedger } from '../budget/ledger.ts';
 import { effectiveMaxOutputTokens } from '../budget/pricing.ts';
 import type { Config } from '../config.ts';
 import { detectLang } from '../domain/text.ts';
 import type { StoredMessage } from '../domain/types.ts';
 import type { Store } from '../memory/store.ts';
-import { LlmError, type Clock, type LlmPort, type Logger, type WhatsAppPort } from './ports.ts';
+import { callPaid, type PaidWork } from './paid-call.ts';
+import { type Clock, type LlmPort, type Logger, type WhatsAppPort } from './ports.ts';
 
 export interface TranscribeAttemptResult {
   message: StoredMessage | null;
@@ -35,9 +36,10 @@ export class Transcriber {
   private readonly config: Config;
   private readonly clock: Clock;
   private readonly log: Logger;
-  private readonly onMonthlyAlert: (snap: BudgetSnapshot) => Promise<void>;
+  private readonly onCompleted: (msg: StoredMessage) => void;
   private readonly isPaused: () => boolean;
   private readonly isChatActive: (chatId: string) => Promise<boolean>;
+  private readonly byHash = new Map<string, Promise<TranscribeAttemptResult>>();
   private readonly inFlight = new Map<number, Promise<TranscribeAttemptResult>>();
 
   constructor(deps: {
@@ -49,9 +51,10 @@ export class Transcriber {
     clock: Clock;
     log: Logger;
     isPaused: () => boolean;
+    onCompleted: (msg: StoredMessage) => void;
     isChatActive?: (chatId: string) => Promise<boolean>;
-    onMonthlyAlert: (snap: BudgetSnapshot) => Promise<void>;
   }) {
+    this.onCompleted = deps.onCompleted;
     this.store = deps.store;
     this.wa = deps.wa;
     this.llm = deps.llm;
@@ -61,17 +64,15 @@ export class Transcriber {
     this.log = deps.log;
     this.isPaused = deps.isPaused;
     this.isChatActive = deps.isChatActive ?? (async () => true);
-    this.onMonthlyAlert = deps.onMonthlyAlert;
   }
 
   /** Ensures a specific audio message is transcribed once (interactive priority). */
-  async ensureTranscribed(messageId: number): Promise<TranscribeAttemptResult> {
+  async ensureTranscribed(messageId: number, work = { admitted: false, costMicros: 0 }): Promise<TranscribeAttemptResult> {
     const existing = this.inFlight.get(messageId);
     if (existing) {
-      const res = await existing;
-      if (res.budgetReason !== 'passive_daily_limit') return res;
+      const result = await existing;
+      if (result.status !== 'deferred_budget' || !work.admitted) return result;
     }
-
     const msg = this.store.getMessage(messageId);
     if (!msg) return { message: null, status: 'unavailable' };
     if (msg.transcriptStatus === 'done') return { message: msg, status: 'done' };
@@ -84,7 +85,7 @@ export class Transcriber {
       return { message: fresh, status: fresh?.transcriptStatus === 'done' ? 'done' : 'failed' };
     }
     const fresh = this.store.getMessage(messageId);
-    return fresh ? this.track(fresh, false) : { message: null, status: 'unavailable' };
+    return fresh ? this.track(fresh, false, work) : { message: null, status: 'unavailable' };
   }
 
   /** Sequentially drains pending passive audio transcriptions with monotonic cursor (never loops). */
@@ -111,48 +112,17 @@ export class Transcriber {
     }
   }
 
-  private track(msg: StoredMessage, passive: boolean): Promise<TranscribeAttemptResult> {
-    const p = this.runClaimed(msg, passive).finally(() => this.inFlight.delete(msg.id));
+  private track(msg: StoredMessage, passive: boolean, work = { admitted: false, costMicros: 0 }): Promise<TranscribeAttemptResult> {
+    const p = this.runClaimed(msg, passive, work).finally(() => this.inFlight.delete(msg.id));
     this.inFlight.set(msg.id, p);
     return p;
   }
 
-  private async runClaimed(msg: StoredMessage, passive: boolean): Promise<TranscribeAttemptResult> {
+  private async runClaimed(msg: StoredMessage, passive: boolean, work: PaidWork): Promise<TranscribeAttemptResult> {
     const fallbackStatus = this.config.audio.mode === 'eager' ? 'pending' : 'none';
     if (!(await this.isChatActive(msg.chatId))) {
       this.store.releaseTranscript(msg.id, fallbackStatus);
       return { message: this.store.getMessage(msg.id), status: 'unauthorized' };
-    }
-
-    const now = this.clock.now();
-    const model = this.config.llm.models.transcribe;
-    const seconds = Math.max(1, msg.audioSeconds ?? 30);
-    const audioInputTokens = Math.ceil(seconds * AUDIO_TOKENS_PER_SECOND);
-    const maxOutputTokens = effectiveMaxOutputTokens('transcribe', this.config.llm.maxOutputTokens, this.config.llm.thinkingLevel, {
-      model,
-      audioSeconds: seconds,
-    });
-
-    let reservation;
-    try {
-      reservation = this.budget.reserve({
-        task: 'transcribe',
-        model,
-        passive,
-        estimate: { inputTokens: audioInputTokens + 200, audioInputTokens, outputTokens: maxOutputTokens },
-        ref: `msg:${msg.id}`,
-        now,
-      });
-    } catch (err) {
-      this.store.releaseTranscript(msg.id, fallbackStatus);
-      this.log.error('transcribe.budget_config_error', { messageId: msg.id, error: err instanceof Error ? err.message : String(err) });
-      return { message: this.store.getMessage(msg.id), status: 'failed', stopQueue: true };
-    }
-
-    if (!reservation.ok) {
-      this.store.releaseTranscript(msg.id, fallbackStatus);
-      this.log.warn('transcribe.deferred_budget', { messageId: msg.id, passive, reason: reservation.reason });
-      return { message: this.store.getMessage(msg.id), status: 'deferred_budget', budgetReason: reservation.reason };
     }
 
     let payload: { bytes: Uint8Array; mimeType: string } | null = null;
@@ -165,13 +135,11 @@ export class Transcriber {
     }
 
     if (!(await this.isChatActive(msg.chatId))) {
-      this.budget.release(reservation.id, this.clock.now());
       this.store.releaseTranscript(msg.id, fallbackStatus);
       return { message: this.store.getMessage(msg.id), status: 'unauthorized' };
     }
 
     if (!payload) {
-      this.budget.release(reservation.id, this.clock.now());
       const terminal = !downloadFailed;
       const nextRetryAt = terminal ? null : this.clock.now() + retryDelayMs(msg.transcriptAttempts + 1);
       this.store.failTranscript(msg.id, AUDIO_MAX_ATTEMPTS, terminal, nextRetryAt);
@@ -180,20 +148,51 @@ export class Transcriber {
 
     // Content-hash deduplication: reuse prior transcript for identical audio bytes at 0 cost.
     const audioSha256 = createHash('sha256').update(payload.bytes).digest('hex');
+    while (this.byHash.has(audioSha256)) {
+      await this.byHash.get(audioSha256);
+      if (!await this.isChatActive(msg.chatId)) {
+        this.store.releaseTranscript(msg.id, fallbackStatus);
+        return { message: msg, status: 'unauthorized' };
+      }
+    }
     const cached = this.store.findTranscriptByAudioHash(audioSha256);
     if (cached) {
-      this.budget.release(reservation.id, this.clock.now());
       this.store.completeTranscript(msg.id, cached.transcript, cached.lang, cached.model, audioSha256);
+      this.onCompleted(msg);
       if (!msg.isForwarded && cached.lang !== 'und') this.store.bumpLang(msg.senderId, msg.senderName, cached.lang, this.clock.now());
       this.log.info('transcribe.reused_hash', { messageId: msg.id, chatId: msg.chatId, lang: cached.lang });
       return { message: this.store.getMessage(msg.id), status: 'done' };
     }
 
+    const pending = this.transcribeBytes(msg, payload, audioSha256, passive, work);
+    this.byHash.set(audioSha256, pending);
     try {
-      const out = await this.llm.transcribe({ audio: payload.bytes, mimeType: payload.mimeType, model, maxOutputTokens });
-      const settled = this.budget.settle(reservation.id, model, out.usage, this.clock.now());
+      return await pending;
+    } finally {
+      this.byHash.delete(audioSha256);
+    }
+  }
+
+  private async transcribeBytes(msg: StoredMessage, payload: { bytes: Uint8Array; mimeType: string },
+    audioSha256: string, passive: boolean, work: PaidWork): Promise<TranscribeAttemptResult> {
+    const model = this.config.llm.models.transcribe;
+    const seconds = Math.max(1, msg.audioSeconds ?? 30);
+    const audioInputTokens = Math.ceil(seconds * AUDIO_TOKENS_PER_SECOND);
+    const maxOutputTokens = effectiveMaxOutputTokens('transcribe', this.config.llm.maxOutputTokens, null, {
+      model,
+      audioSeconds: seconds,
+    });
+
+    const step = await callPaid(this.budget, this.clock, () => this.isChatActive(msg.chatId), work, {
+      task: 'transcribe', model, passive,
+      estimate: { inputTokens: audioInputTokens + 200, audioInputTokens, outputTokens: maxOutputTokens },
+      ref: 'msg:' + msg.id,
+    }, () => this.llm.transcribe({ audio: payload.bytes, mimeType: payload.mimeType, model, maxOutputTokens }));
+    if (step.ok) {
+      const out = step.output;
       const lang = out.lang === 'und' ? detectLang(out.text) : out.lang;
       this.store.completeTranscript(msg.id, out.text, lang, model, audioSha256);
+      this.onCompleted(msg);
       if (!msg.isForwarded && lang !== 'und') this.store.bumpLang(msg.senderId, msg.senderName, lang, this.clock.now());
       this.log.info('transcribe.done', {
         messageId: msg.id,
@@ -201,35 +200,29 @@ export class Transcriber {
         lang,
         attempt: msg.transcriptAttempts + 1,
         recovered: msg.transcriptAttempts > 0,
-        costMicros: settled.actualMicros,
+        costMicros: step.costMicros,
         transcript: out.text,
       });
-      if (settled.monthlyAlertTriggered) await this.onMonthlyAlert(settled.snapshot);
       return { message: this.store.getMessage(msg.id), status: 'done' };
-    } catch (err) {
-      const llmErr = err instanceof LlmError ? err : null;
-      const possiblyBilled = llmErr ? llmErr.possiblyBilled : true;
-      const terminal = llmErr ? !llmErr.retryable : false;
-
-      if (possiblyBilled) {
-        const settled = this.budget.settleUnknown(reservation.id, this.clock.now());
-        if (settled.monthlyAlertTriggered) await this.onMonthlyAlert(settled.snapshot);
-      } else {
-        this.budget.release(reservation.id, this.clock.now());
-      }
-
-      const attempt = msg.transcriptAttempts + 1;
-      const nextRetryAt = terminal ? null : this.clock.now() + retryDelayMs(attempt);
-      const nextStatus = this.store.failTranscript(msg.id, AUDIO_MAX_ATTEMPTS, terminal, nextRetryAt);
-      this.log.warn('transcribe.failed', {
-        messageId: msg.id,
-        attempt,
-        nextStatus,
-        nextRetryAt: nextStatus === 'pending' ? nextRetryAt : null,
-        possiblyBilled,
-        error: err instanceof Error ? err.message : String(err),
-      });
-      return { message: this.store.getMessage(msg.id), status: 'failed' };
     }
+    if (step.kind !== 'llm_error') {
+      this.store.releaseTranscript(msg.id, this.config.audio.mode === 'eager' ? 'pending' : 'none');
+      if (step.kind === 'config_error') this.log.error('transcribe.budget_config_error', { messageId: msg.id, reason: step.reason });
+      if (step.kind === 'budget_denied') return { message: msg, status: 'deferred_budget', budgetReason: step.reason };
+      return { message: msg, status: step.kind === 'unauthorized' ? 'unauthorized' : 'failed', stopQueue: true };
+    }
+    const terminal = !step.retryable;
+    const attempt = msg.transcriptAttempts + 1;
+    const nextRetryAt = terminal ? null : this.clock.now() + retryDelayMs(attempt);
+    const nextStatus = this.store.failTranscript(msg.id, AUDIO_MAX_ATTEMPTS, terminal, nextRetryAt);
+    this.log.warn('transcribe.failed', {
+      messageId: msg.id,
+      attempt,
+      nextStatus,
+      nextRetryAt: nextStatus === 'pending' ? nextRetryAt : null,
+      possiblyBilled: step.possiblyBilled,
+      error: step.error,
+    });
+    return { message: this.store.getMessage(msg.id), status: 'failed' };
   }
 }

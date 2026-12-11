@@ -2,6 +2,8 @@ import { loadConfig, type Config } from '../src/config.ts';
 import { createLogger } from '../src/ops/logger.ts';
 import type {
   Clock,
+  ConsolidateInput,
+  MemoryNote,
   ExpandQueryInput,
   ExpandQueryOutput,
   LlmPort,
@@ -104,6 +106,13 @@ export class FakeWhatsApp implements WhatsAppPort {
 
 export class FakeLlm implements LlmPort {
   readonly transcribeCalls: TranscribeInput[] = [];
+  readonly consolidateCalls: ConsolidateInput[] = [];
+  onConsolidate: (input: ConsolidateInput) => Promise<{ notes: MemoryNote[] | null; usage: { inputTokens: number; outputTokens: number } }> =
+    async () => ({ notes: null, usage: { inputTokens: 100, outputTokens: 20 } });
+  consolidate(input: ConsolidateInput) {
+    this.consolidateCalls.push(input);
+    return this.onConsolidate(input);
+  }
   readonly expandCalls: ExpandQueryInput[] = [];
   readonly respondCalls: RespondInput[] = [];
 
@@ -154,9 +163,6 @@ export function makeTestConfig(envOverrides: Record<string, string | undefined> 
       GEMINI_MODEL_FAST: 'fast-model',
       GEMINI_MODEL_SMART: 'smart-model',
       GEMINI_PRICING_JSON: DEFAULT_TEST_PRICING,
-      BUDGET_DAILY_LIMIT_USD: '2',
-      BUDGET_MONTHLY_ALERT_USD: '15',
-      BUDGET_MONTHLY_LIMIT_USD: '20',
       FORWARD_BATCH_WINDOW_MS: '0',
       ...envOverrides,
     },

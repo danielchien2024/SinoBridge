@@ -1,3 +1,26 @@
+/** The billing database uses the same ledger schema as legacy installations. */
+export const BUDGET_SCHEMA = `
+      CREATE TABLE budget_ledger (
+        id INTEGER PRIMARY KEY,
+        created_at INTEGER NOT NULL,
+        day TEXT NOT NULL,
+        month TEXT NOT NULL,
+        task TEXT NOT NULL,
+        model TEXT NOT NULL,
+        passive INTEGER NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('reserved', 'settled', 'released')),
+        reserved_micros INTEGER NOT NULL,
+        actual_micros INTEGER,
+        input_tokens INTEGER,
+        output_tokens INTEGER,
+        ref TEXT,
+        settled_at INTEGER
+      );
+      CREATE INDEX idx_budget_day ON budget_ledger (day);
+      CREATE INDEX idx_budget_month ON budget_ledger (month);
+      CREATE INDEX idx_budget_reserved ON budget_ledger (status, created_at) WHERE status = 'reserved';
+`;
+
 /** Versioned schema migrations (PRAGMA user_version). Append only; never edit a released migration. */
 export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
   {
@@ -98,25 +121,7 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       CREATE INDEX idx_requests_response ON requests (response_message_id);
 
       -- Persistent spend ledger (micro-dollars). Reservations count as spent until settled.
-      CREATE TABLE budget_ledger (
-        id INTEGER PRIMARY KEY,
-        created_at INTEGER NOT NULL,
-        day TEXT NOT NULL,
-        month TEXT NOT NULL,
-        task TEXT NOT NULL,
-        model TEXT NOT NULL,
-        passive INTEGER NOT NULL,
-        status TEXT NOT NULL CHECK (status IN ('reserved', 'settled', 'released')),
-        reserved_micros INTEGER NOT NULL,
-        actual_micros INTEGER,
-        input_tokens INTEGER,
-        output_tokens INTEGER,
-        ref TEXT,
-        settled_at INTEGER
-      );
-      CREATE INDEX idx_budget_day ON budget_ledger (day);
-      CREATE INDEX idx_budget_month ON budget_ledger (month);
-      CREATE INDEX idx_budget_reserved ON budget_ledger (status, created_at) WHERE status = 'reserved';
+${BUDGET_SCHEMA}
     `,
   },
   {
@@ -159,6 +164,40 @@ export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
       WHERE is_bot = 1
         AND wa_id LIKE 'shadow\\_%' ESCAPE '\\'
         AND id NOT IN (SELECT trigger_message_id FROM requests);
+    `,
+  },
+  {
+    version: 5,
+    sql: `
+      ALTER TABLE chats ADD COLUMN ice_member TEXT;
+      ALTER TABLE chats ADD COLUMN ice_since INTEGER;
+      ALTER TABLE chats ADD COLUMN memory_scope TEXT;
+      ALTER TABLE chats ADD COLUMN memory_through INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE messages ADD COLUMN ice_audience TEXT;
+      CREATE TABLE memory_changes (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        scope TEXT NOT NULL,
+        message_id INTEGER UNIQUE NOT NULL REFERENCES messages(id)
+      );
+      CREATE INDEX idx_memory_changes_scope ON memory_changes(scope, seq);
+      CREATE TABLE memories (
+        scope TEXT PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id),
+        cursor INTEGER NOT NULL, wanted INTEGER NOT NULL,
+        notes TEXT NOT NULL DEFAULT '[]'
+      );
+      CREATE TRIGGER memory_insert AFTER INSERT ON messages WHEN NEW.is_bot=0 BEGIN
+        UPDATE messages SET ice_audience=(SELECT ice_member FROM chats
+          WHERE id=NEW.chat_id AND status='active' AND evaluated_at IS NOT NULL AND NEW.ts >= ice_since)
+          WHERE id=NEW.id;
+      END;
+      CREATE TRIGGER memory_transcript AFTER UPDATE OF transcript ON messages
+      WHEN NEW.is_bot=0 AND NEW.transcript IS NOT NULL AND NEW.transcript IS NOT OLD.transcript BEGIN
+        INSERT OR REPLACE INTO memory_changes(scope,message_id)
+          SELECT memory_scope, NEW.id FROM chats WHERE id=NEW.chat_id
+            AND memory_scope IS NOT NULL AND memory_through>=NEW.id;
+        UPDATE memories SET wanted=(SELECT seq FROM memory_changes WHERE message_id=NEW.id)
+          WHERE scope=(SELECT scope FROM memory_changes WHERE message_id=NEW.id);
+      END;
     `,
   },
 ];

@@ -10,8 +10,8 @@ import { Store } from '../src/memory/store.ts';
 describe('memory, bilingual search & selective retrieval', () => {
   it('runs migrations idempotently and deduplicates by (chat_id, wa_id)', () => {
     const db = openDatabase(':memory:');
-    assert.equal(migrate(db), 4);
-    assert.equal(migrate(db), 4);
+    assert.equal(migrate(db), 5);
+    assert.equal(migrate(db), 5);
 
     const store = new Store(db);
     store.ensureChat('g1@g.us', 'group', 'Amigos', 1000);
@@ -308,7 +308,7 @@ describe('memory, bilingual search & selective retrieval', () => {
     ).run();
 
     // Run migration v4!
-    assert.equal(migrate(db), 4);
+    assert.equal(migrate(db), 5);
     assert.equal(store.getMessage(shadow1.id), null, 'shadow_1 must be deleted');
     assert.equal(store.getMessage(shadow2.id), null, 'shadow_* must be deleted');
     assert.ok(store.getMessage(realMsg.id), 'real user message must be preserved');

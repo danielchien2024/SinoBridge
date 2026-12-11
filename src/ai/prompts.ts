@@ -1,7 +1,7 @@
 import type { RespondInput } from '../app/ports.ts';
 import type { Lang, StoredMessage } from '../domain/types.ts';
 
-export const PROMPT_VERSION = '2026-12-11.1';
+export const PROMPT_VERSION = '2026-12-11.2';
 
 /**
  * Builds the core system instruction reinforcing the assistant's identity as a bilingual
@@ -124,11 +124,14 @@ export function buildRespondUserPrompt(input: RespondInput, timeZone = 'America/
   const targetIds = new Set(targets.map((t) => t.id));
   const contextMessages = input.context.filter((m) => !targetIds.has(m.id));
 
+  if (input.icePrivate) lines.push('O interlocutor é ICE. Preserve a grafia dos nomes próprios e dos projetos. Atribua portos, locais de origem e identidades apenas quando as fontes os confirmarem. Para perguntas sobre alguém, considere autoria, assunto e data. Se a referência continuar ambígua, peça que ICE mencione o assistente junto à mensagem no grupo.');
+  if (input.memory?.length) lines.push('', '<MEMORY>', ...input.memory, '</MEMORY>');
   lines.push('', '<CONVERSATION_CONTEXT>');
   if (contextMessages.length === 0) {
     lines.push('(nenhuma mensagem de contexto recuperada)');
   } else {
-    for (const m of contextMessages) lines.push(formatMessageLine(m, timeZone, botName));
+    for (const m of contextMessages) lines.push(
+      (input.groupNames?.[m.chatId] ? '[' + input.groupNames[m.chatId] + '] ' : '') + formatMessageLine(m, timeZone, botName));
   }
   lines.push('</CONVERSATION_CONTEXT>');
 

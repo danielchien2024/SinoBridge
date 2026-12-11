@@ -1,8 +1,8 @@
 import { GeminiLlmAdapter } from './ai/gemini.ts';
-import { resolvePricingTable, type GeminiThinkingLevel } from './ai/models.ts';
+import { resolvePricingTable } from './ai/models.ts';
 import { SinoBridgeEngine } from './app/engine.ts';
 import { LlmError, systemClock, type LlmPort } from './app/ports.ts';
-import { BudgetLedger } from './budget/ledger.ts';
+import { openSharedBudget } from './budget/shared.ts';
 import { loadConfig } from './config.ts';
 import { openDatabase } from './memory/database.ts';
 import { Store } from './memory/store.ts';
@@ -14,6 +14,7 @@ import { BaileysAdapter } from './whatsapp/baileys-adapter.ts';
 function createDisabledLlm(): LlmPort {
   const err = () => new LlmError('GEMINI_API_KEY is not configured', { retryable: false, possiblyBilled: false });
   return {
+    consolidate: async () => { throw err(); },
     transcribe: async () => {
       throw err();
     },
@@ -52,7 +53,7 @@ async function main(): Promise<void> {
   const db = openDatabase(config.dbPath);
   const store = new Store(db);
   const pricing = resolvePricingTable(config.llm.pricing);
-  const budget = new BudgetLedger(store, config.budget, pricing);
+  const { budget, db: billing } = openSharedBudget(config, pricing);
 
   const authHandle = createSqliteAuthState(config.wa.sessionDbPath);
   if (resetSession) {
@@ -60,11 +61,8 @@ async function main(): Promise<void> {
     log.warn('startup.session_reset', { sessionDbPath: config.wa.sessionDbPath });
   }
 
-  const thinkingLevel = config.llm.thinkingLevel
-    ? (config.llm.thinkingLevel.toUpperCase() as GeminiThinkingLevel)
-    : null;
   const llm: LlmPort = config.llm.hasApiKey
-    ? new GeminiLlmAdapter({ botName: config.botName, timeZone: config.timeZone, thinkingLevel })
+    ? new GeminiLlmAdapter({ botName: config.botName, timeZone: config.timeZone })
     : createDisabledLlm();
 
   if (!config.llm.hasApiKey) {
@@ -92,7 +90,7 @@ async function main(): Promise<void> {
     audioMode: config.audio.mode,
     modelRespond: config.llm.models.respond || '(unset)',
     modelTranscribe: config.llm.models.transcribe || '(unset)',
-    thinkingLevel: config.llm.thinkingLevel ?? 'low',
+    thinkingLevel: 'low',
     unauthorizedGroupAction: config.unauthorizedGroupAction,
     authorizerCount: config.authorizers.size,
     dbPath: config.dbPath,
@@ -141,6 +139,7 @@ async function main(): Promise<void> {
         // Ignore if already closed.
       }
       try {
+        billing.close();
         db.close();
       } catch {
         // Ignore if already closed.

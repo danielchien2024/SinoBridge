@@ -20,7 +20,7 @@ function setup(envOverrides: Record<string, string | undefined> = {}) {
   const llm = new FakeLlm();
   const config = makeTestConfig(envOverrides);
   const sink = new FakeLogSink({ logMessageContent: config.logMessageContent, clock });
-  const budget = new BudgetLedger(store, config.budget, config.llm.pricing);
+  const budget = new BudgetLedger(store.db, config.budget, config.llm.pricing);
   const engine = new SinoBridgeEngine({ store, wa, llm, budget, config, clock, log: sink.logger });
 
   const groupId = '1203630100@g.us';
@@ -254,11 +254,8 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal(await engine.onCall({ callId: 'c3', from: { jid: '5511777770000@s.whatsapp.net' }, chatId: '1203630100@g.us', isGroup: true, isVideo: true }), false);
   });
 
-  it('allows rapid legitimate requests without rate drops, enforces budget limits, monthly alerts, admin commands and crash recovery', async () => {
+  it('allows rapid legitimate requests without rate drops, enforces budget limits, admin commands and crash recovery', async () => {
     const { engine, wa, llm, store, budget, clock, groupId } = setup({
-      BUDGET_DAILY_LIMIT_USD: '2',
-      BUDGET_MONTHLY_ALERT_USD: '0.01',
-      BUDGET_MONTHLY_LIMIT_USD: '0.025',
       GEMINI_MAX_ATTEMPTS: '2',
     });
 
@@ -280,12 +277,12 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal(rapid1.status, 'replied');
     assert.equal(rapid2.status, 'replied');
 
-    // First attempt throws retryable non-billed 429 -> releases budget and retries -> succeeds and crosses alert & monthly cap!
+    // First attempt throws retryable non-billed 429 -> releases budget and retries -> succeeds and crosses the monthly limit.
     let attempts = 0;
     llm.onRespond = async () => {
       attempts++;
       if (attempts === 1) throw new LlmError('rate_limited', { retryable: true, possiblyBilled: false });
-      return { text: 'Explicação pronta', usage: { inputTokens: 2_000, outputTokens: 3_000 } }; // cost = $0.003 + $0.0225 = $0.0255 (> $0.01 alert & >= $0.025 cap!)
+      return { text: 'Explicação pronta', usage: { inputTokens: 2_000, outputTokens: 2_000_000 } };
     };
 
     const r1 = await engine.onMessage(
@@ -297,10 +294,6 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     );
     assert.equal(r1.status, 'replied');
     assert.equal(attempts, 2);
-    // Monthly alert sent once to admin DM (5511999991111).
-    assert.ok(wa.sent.some((m) => m.chatId === '5511999991111@s.whatsapp.net' && m.text.includes('Alerta de orçamento')));
-
-    // Monthly cap ($0.025) has been reached -> new task denied by monthly_limit!
     const rCap = await engine.onMessage(
       groupMsg(groupId, {
         messageId: 'cap_1',
@@ -311,7 +304,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     );
     assert.equal(rCap.status, 'denied');
     if (rCap.status === 'denied') assert.equal(rCap.reason, 'monthly_limit');
-    const noticeCountBefore = wa.sent.filter((m) => m.chatId === groupId && m.text.includes('limite mensal')).length;
+    const noticeCountBefore = wa.sent.filter((m) => m.chatId === groupId && m.text.includes('saldo mensal')).length;
     assert.equal(noticeCountBefore, 1);
 
     // Repeating doesn't spam budget notice.
@@ -324,7 +317,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
         text: '@SinoBridge quarta coisa',
       }),
     );
-    const noticeCountAfter = wa.sent.filter((m) => m.chatId === groupId && m.text.includes('limite mensal')).length;
+    const noticeCountAfter = wa.sent.filter((m) => m.chatId === groupId && m.text.includes('saldo mensal')).length;
     assert.equal(noticeCountAfter, 1);
 
     // Admin DM commands: /status, /pausar, /retomar.
@@ -438,12 +431,23 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
         },
         1000,
       );
+      s1.activateMemory('g_disk@g.us', 'g_disk@g.us', 10, []);
       db1.close();
 
       const db2 = openDatabase(dbFile);
       const s2 = new Store(db2);
       assert.equal(s2.getMessageByWaId('g_disk@g.us', 'd1')?.text, '发票已经开好了');
+      assert.deepEqual(s2.pendingMemories(), ['g_disk@g.us']);
+      const pending = s2.memory('g_disk@g.us')!;
+      const delta = s2.memoryDelta('g_disk@g.us', pending.cursor, pending.wanted, 10);
+      assert.deepEqual(delta.map(d => d.message.waId), ['d1']);
+      s2.saveMemory('g_disk@g.us', pending.cursor, pending.wanted, [{ text: 'Fatura emitida', sources: [delta[0]!.message.id] }]);
       db2.close();
+      const db3 = openDatabase(dbFile);
+      const persisted = new Store(db3);
+      assert.deepEqual(persisted.pendingMemories(), []);
+      assert.equal(persisted.memory('g_disk@g.us')!.notes[0]?.text, 'Fatura emitida');
+      db3.close();
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -845,7 +849,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
         }
         return true;
       },
-      onMonthlyAlert: async () => {},
+      onCompleted: async () => {},
     });
     assert.equal(await customTr.drainQueue(), 1);
     assert.equal(checksForA, 1, 'cursor must skip unprogressable chat after single check without looping');
@@ -925,11 +929,11 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal(s2.wa.sent.length, 0, 'errorReply must not be sent while disconnected');
 
     // 3. Budget notice must not burn its kv flag if sending fails or authorization/connection is lost.
-    const s3 = setup({ BUDGET_DAILY_LIMIT_USD: '0.0001', BUDGET_MONTHLY_ALERT_USD: '15', BUDGET_MONTHLY_LIMIT_USD: '20' });
-    // Exhaust daily budget first via direct reservation.
+    const s3 = setup();
+    // Exhaust monthly budget first via direct reservation.
     const rCap = s3.budget.reserve({ task: 'respond', model: 'smart-model', passive: false, estimate: { inputTokens: 100_000, outputTokens: 0 }, now: s3.clock.now() });
     assert.equal(rCap.ok, true);
-    if (rCap.ok) s3.budget.settle(rCap.id, 'smart-model', { inputTokens: 100_000, outputTokens: 0 }, s3.clock.now());
+    if (rCap.ok) s3.budget.settle(rCap.id, 'smart-model', { inputTokens: 20_000_000, outputTokens: 0 }, s3.clock.now());
     // First attempt fails to send notice (e.g. socket hiccup) -> 0 notices sent and kv flag NOT burned.
     s3.wa.sendError = new Error('transient_send_error');
     const rNoticeFail = await s3.engine.onMessage(
@@ -1460,5 +1464,192 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
       }),
     );
     assert.equal(llm.expandCalls.length, 1, 'open group history question beyond recent window still uses cross-language expandQuery');
+  });
+});
+
+describe('Phase 4 contextual memory', () => {
+  const ice = '5511999992222@s.whatsapp.net';
+  const dm = (id: string, text: string, more: Partial<InboundMessage> = {}) => groupMsg(ice, {
+    chatType: 'direct', sender: { jid: ice }, senderName: 'ICE', messageId: id, text, ...more,
+  });
+
+  it('uses an unmentioned group for ICE, isolates public and other private prompts, and revokes earlier answers', async () => {
+    const { engine, wa, llm, store, clock, groupId } = setup({ ICE_ID: '5511999992222' });
+    const admin = '5511999991111@s.whatsapp.net';
+    const participants = [{ jid: admin }, { jid: ice }];
+    wa.groups.set(groupId, participants);
+    const source = await engine.onMessage(groupMsg(groupId, { messageId: 'eligible', senderName: 'Deborah', text: 'Contrato Alfa, prazo dia 22.' }));
+    assert.equal(source.status, 'stored_silent');
+    const id = store.getMessageByWaId(groupId, 'eligible')!.id;
+    assert.equal(store.memory(groupId), null);
+    const other = 'other@g.us';
+    wa.groups.set(other, [{ jid: admin }]);
+    await engine.onMessage(groupMsg(other, { senderName: 'Deborah', text: 'Contrato secreto Beta.' }));
+    llm.onRespond = async () => ({ text: 'Alfa foi confirmado.', usage: { inputTokens: 100, outputTokens: 20 } });
+    const first = await engine.onMessage(dm('ask', 'DEBORAH 说什么'));
+    assert.ok(first.status === 'replied' && first.sources.includes(id));
+    assert.deepEqual(Object.keys(llm.respondCalls.at(-1)!.groupNames!), [groupId]);
+    await engine.onMessage(groupMsg(other, { text: '@SinoBridge DEBORAH 说什么' }));
+    assert.ok(llm.respondCalls.at(-1)!.context.every(m => m.chatId === other));
+    await engine.onMessage(dm('admin', 'DEBORAH 说什么', { chatId: admin, sender: { jid: admin } }));
+    assert.ok(llm.respondCalls.at(-1)!.context.every(m => m.chatId === admin));
+
+    llm.onRespond = async () => {
+      wa.groups.set(groupId, [{ jid: admin }]);
+      await engine.onParticipantsChanged(groupId, { action: 'remove', participants: [{ jid: ice }] });
+      return { text: 'Blocked in flight', usage: { inputTokens: 10, outputTokens: 4 } };
+    };
+    const lost = await engine.onMessage(dm('race', 'DEBORAH 说什么'));
+    assert.equal(lost.status, 'denied');
+    assert.ok(!wa.sent.some(m => m.text === 'Blocked in flight'));
+    assert.equal(store.getChat(groupId)?.status, 'active');
+    llm.onRespond = async () => ({ text: 'Sem fonte.', usage: { inputTokens: 10, outputTokens: 3 } });
+    await engine.onMessage(dm('follow', '继续', { quoted: { messageId: first.responseWaId, text: 'Alfa foi confirmado.', sender: { jid: [...wa.bot.ids][0]! } } }));
+    const prompt = llm.respondCalls.at(-1)!;
+    assert.equal(prompt.target, null);
+    assert.equal(prompt.quotedFallbackText, null);
+    assert.ok(prompt.context.every(m => m.chatId !== groupId && m.waId !== first.responseWaId));
+    await engine.onMessage(groupMsg(groupId, { messageId: 'gap', senderName: 'Deborah', text: 'Deborah falou durante a ausência.' }));
+    clock.advance(1000);
+    wa.groups.set(groupId, participants);
+    await engine.onParticipantsChanged(groupId, { action: 'add', participants: [{ jid: ice }] });
+    await engine.onMessage(dm('again', 'DEBORAH 说什么', { timestamp: clock.now() }));
+    assert.ok(llm.respondCalls.at(-1)!.context.some(m => m.id === id));
+    assert.ok(!llm.respondCalls.at(-1)!.context.some(m => m.waId === 'gap'));
+    await engine.flushBatches();
+  });
+
+  it('reprocesses late audio without admitting intervening chatter and commits provenance with the cursor', async () => {
+    const { engine, llm, wa, store, groupId } = setup();
+    const trigger = () => engine.onMessage(groupMsg(groupId, { text: '@SinoBridge resumo' }));
+    wa.audios.set('late', { bytes: Uint8Array.of(12, 8), mimeType: 'audio/ogg' });
+    await engine.onMessage(groupMsg(groupId, { messageId: 'late', kind: 'audio', audio: { mediaRef: 'late', seconds: 5, mimeType: 'audio/ogg' } }));
+    await engine.onMessage(groupMsg(groupId, { messageId: 'fact', text: 'Decisão inicial.' }));
+    const fact = store.getMessageByWaId(groupId, 'fact')!;
+    const late = store.getMessageByWaId(groupId, 'late')!;
+    const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    llm.onConsolidate = async () => {
+      started.resolve();
+      await release.promise;
+      return { notes: [{ text: 'Decisão inicial.', sources: [fact.id] }], usage: { inputTokens: 30, outputTokens: 10 } };
+    };
+    assert.equal((await trigger()).status, 'replied');
+    await started.promise;
+    await engine.onMessage(groupMsg(groupId, { messageId: 'later', text: 'Mensagem depois da menção.' }));
+    await engine.drainTranscriptions();
+    llm.onConsolidate = async () => ({ notes: null, usage: { inputTokens: 25, outputTokens: 3 } });
+    release.resolve();
+    await engine.memory.idle();
+    assert.equal(llm.consolidateCalls.length, 2);
+    assert.deepEqual(llm.consolidateCalls[1]!.messages.map(m => m.id), [late.id]);
+    assert.ok(llm.consolidateCalls[1]!.messages[0]!.transcript);
+    const previous = store.memory(groupId)!;
+    assert.equal(previous.cursor, previous.wanted);
+    assert.deepEqual(previous.notes[0]?.sources, [fact.id]);
+    llm.onConsolidate = async () => ({ notes: [{ text: 'invalid', sources: [999999] }], usage: { inputTokens: 30, outputTokens: 3 } });
+    await trigger();
+    await engine.memory.idle();
+    assert.equal(store.memory(groupId)!.cursor, previous.cursor);
+    assert.deepEqual(store.memory(groupId)!.notes, previous.notes);
+    assert.ok(llm.consolidateCalls.at(-1)!.messages.some(m => m.waId === 'later'));
+    llm.onConsolidate = async () => ({ notes: null, usage: { inputTokens: 10, outputTokens: 2 } });
+    engine.recover();
+    await engine.onReconnect();
+    await engine.memory.idle();
+    assert.equal(store.pendingMemories().length, 0);
+    const count = llm.consolidateCalls.length;
+    await engine.onReconnect();
+    await engine.memory.idle();
+    assert.equal(llm.consolidateCalls.length, count);
+  });
+
+  it('continues two paid audios across the monthly cap but never lends admission to cache hits or consolidation', async () => {
+    const { engine, llm, wa, budget, clock } = setup({ ICE_ID: '5511999992222', FORWARD_BATCH_WINDOW_MS: '5000' });
+    llm.onTranscribe = async () => ({ text: 'Estoque recebido', lang: 'pt', usage: { inputTokens: 10, outputTokens: 9_000_000 } });
+    const audio = (ref: string, bytes: number) => {
+      wa.audios.set(ref, { bytes: Uint8Array.of(bytes), mimeType: 'audio/ogg' });
+      return dm(ref, '', { kind: 'audio', audio: { seconds: 3, mimeType: 'audio/ogg', mediaRef: ref }, isForwarded: true });
+    };
+    await engine.onMessage(audio('one', 1));
+    await engine.onMessage(audio('two', 2));
+    assert.equal((await engine.flushBatches())[0]?.status, 'replied');
+    assert.equal(llm.transcribeCalls.length, 2);
+    assert.equal(llm.respondCalls.length, 1);
+    assert.equal(llm.consolidateCalls.length, 0);
+    assert.ok(budget.snapshot(clock.now()).monthSpentMicros > 10_000_000);
+    await engine.onMessage(audio('cached', 1));
+    assert.equal((await engine.flushBatches())[0]?.status, 'denied');
+    const reused = await engine.onMessage(dm('pure', '/transcrever', { quoted: { messageId: 'cached' } }));
+    assert.equal(reused.status, 'replied');
+    assert.equal(llm.transcribeCalls.length, 2);
+    assert.equal(llm.respondCalls.length, 1);
+    await engine.memory.idle();
+  });
+
+  it('keeps mixed-membership summaries local even when Gemini cites only a visible message', async () => {
+    const { engine, wa, store, llm, groupId } = setup({ ICE_ID: '5511999992222' });
+    const admin = { jid: '5511999991111@s.whatsapp.net' }, participant = { jid: ice };
+    wa.groups.set(groupId, [admin, participant]);
+    await engine.onMessage(groupMsg(groupId, { messageId: 'original', text: 'Deborah confirmou F17.' }));
+    const original = store.getMessageByWaId(groupId, 'original')!;
+    llm.onConsolidate = async () => ({
+      notes: [{ text: 'Deborah cuida de faturas.', sources: [original.id] }], usage: { inputTokens: 20, outputTokens: 5 },
+    });
+    await engine.onMessage(groupMsg(groupId, { text: '@SinoBridge resumo' }));
+    await engine.memory.idle();
+    await engine.onMessage(dm('private-visible', 'DEBORAH 说什么'));
+    assert.ok(llm.respondCalls.at(-1)!.memory?.some(line => line.includes('cuida de faturas')));
+    await engine.memory.idle();
+    wa.groups.set(groupId, [admin]);
+    await engine.onParticipantsChanged(groupId, { action: 'remove', participants: [participant] });
+    await engine.onMessage(groupMsg(groupId, { text: 'Deborah abriu uma conta secreta.' }));
+    llm.onConsolidate = async () => ({
+      notes: [{ text: 'Deborah abriu uma conta secreta.', sources: [original.id] }], usage: { inputTokens: 20, outputTokens: 5 },
+    });
+    await engine.onMessage(groupMsg(groupId, { text: '@SinoBridge resumo' }));
+    await engine.memory.idle();
+    wa.groups.set(groupId, [admin, participant]);
+    await engine.onParticipantsChanged(groupId, { action: 'add', participants: [participant] });
+    await engine.onMessage(dm('private-after-rejoin', 'DEBORAH 说什么'));
+    const prompt = llm.respondCalls.at(-1)!;
+    assert.ok(!prompt.memory?.some(line => line.includes('conta secreta')));
+    assert.ok(!prompt.context.some(m => m.text?.includes('conta secreta')));
+    await engine.memory.idle();
+    llm.onConsolidate = async input => {
+      assert.ok(input.notes.every(n => !n.text.includes('secreta')));
+      const latest = input.messages.find(m => m.waId === 'return')!;
+      return { notes: [{ text: 'Deborah reassumiu F17.', sources: [latest.id] }], usage: { inputTokens: 20, outputTokens: 5 } };
+    };
+    await engine.onMessage(groupMsg(groupId, { messageId: 'return', text: 'Deborah reassumiu F17.' }));
+    await engine.onMessage(groupMsg(groupId, { text: '@SinoBridge resumo' }));
+    await engine.memory.idle();
+    const updated = store.memory(groupId)!.notes;
+    assert.ok(updated.some(n => n.text.includes('secreta') && !n.audience));
+    assert.ok(updated.some(n => n.text.includes('reassumiu') && n.audience === '5511999992222'));
+    await engine.flushBatches();
+  });
+
+  it('shares identical in-flight audio bytes without sharing admission between requests', async () => {
+    const { engine, llm, wa, store, groupId } = setup();
+    const start = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    llm.onTranscribe = async () => {
+      start.resolve();
+      await release.promise;
+      return { text: 'Ok', lang: 'pt', usage: { inputTokens: 10, outputTokens: 10 } };
+    };
+    for (const id of ['same1', 'same2']) {
+      wa.audios.set(id, { bytes: Uint8Array.of(3), mimeType: 'audio/ogg' });
+      await engine.onMessage(groupMsg(groupId, { messageId: id, kind: 'audio', audio: { seconds: 2, mimeType: 'audio/ogg', mediaRef: id } }));
+    }
+    const owner = { admitted: false, costMicros: 0 }, waiter = { admitted: false, costMicros: 0 };
+    const a = engine.transcriber.ensureTranscribed(store.getMessageByWaId(groupId, 'same1')!.id, owner);
+    await start.promise;
+    const b = engine.transcriber.ensureTranscribed(store.getMessageByWaId(groupId, 'same2')!.id, waiter);
+    await new Promise(resolve => setImmediate(resolve));
+    release.resolve();
+    assert.deepEqual((await Promise.all([a,b])).map(r => r.status), ['done','done']);
+    assert.equal(llm.transcribeCalls.length, 1);
+    assert.equal(owner.admitted, true);
+    assert.equal(waiter.admitted, false);
   });
 });

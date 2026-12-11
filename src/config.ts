@@ -5,7 +5,6 @@ import type { Lang } from './domain/types.ts';
 import type { PriceTable } from './budget/pricing.ts';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
-export type ThinkingLevelSetting = 'minimal' | 'low' | 'medium' | 'high';
 
 export interface Config {
   logLevel: LogLevel;
@@ -16,6 +15,8 @@ export interface Config {
   botName: string;
   /** Phone digits and/or LID JIDs whose presence authorizes a group or DM. */
   authorizers: ReadonlySet<string>;
+  /** Configured personal-memory principal, independently of admin privileges. */
+  iceId: string | null;
   /** Subset allowed to run admin commands in DM. */
   admins: ReadonlySet<string>;
   dmLang: Lang;
@@ -37,15 +38,10 @@ export interface Config {
     hasApiKey: boolean;
     models: { transcribe: string; respond: string; expand: string };
     /** Optional reasoning level override for `respond` (defaults to LOW for Gemini 4). */
-    thinkingLevel: ThinkingLevelSetting | null;
     maxOutputTokens: number;
     pricing: PriceTable;
   };
   budget: {
-    dailyLimitUsd: number;
-    monthlyAlertUsd: number;
-    monthlyLimitUsd: number;
-    passiveDailyShare: number;
     timeZone: string;
   };
   wa: {
@@ -160,20 +156,14 @@ export function loadConfig(env: Env = process.env, platform: NodeJS.Platform = p
   }
 
   const budget = {
-    dailyLimitUsd: num('BUDGET_DAILY_LIMIT_USD', 2),
-    monthlyAlertUsd: num('BUDGET_MONTHLY_ALERT_USD', 15),
-    monthlyLimitUsd: num('BUDGET_MONTHLY_LIMIT_USD', 20),
-    passiveDailyShare: num('BUDGET_PASSIVE_DAILY_SHARE', 0.5, { max: 1 }),
     timeZone: tz('BUDGET_TIMEZONE', 'America/Los_Angeles'),
   };
-  if (budget.monthlyAlertUsd > budget.monthlyLimitUsd) problems.push('BUDGET_MONTHLY_ALERT_USD must not exceed BUDGET_MONTHLY_LIMIT_USD');
+  const iceIds = people('ICE_ID');
+  const iceId = [...iceIds][0] ?? null;
+  if (iceIds.size > 1 || (iceId && !authorizers.has(iceId))) problems.push('ICE_ID must identify one authorized person');
 
   const fast = str('GEMINI_MODEL_FAST', '');
   const smart = str('GEMINI_MODEL_SMART', '');
-  const thinkingRaw = env['GEMINI_THINKING_LEVEL']?.trim().toLowerCase();
-  const thinkingLevel: ThinkingLevelSetting | null = thinkingRaw
-    ? oneOf('GEMINI_THINKING_LEVEL', ['minimal', 'low', 'medium', 'high'] as const, 'low')
-    : null;
 
   const pairingRaw = env['WA_PAIRING_NUMBER']?.trim();
   let pairingNumber: string | null = null;
@@ -191,6 +181,7 @@ export function loadConfig(env: Env = process.env, platform: NodeJS.Platform = p
     timeZone: tz('TIMEZONE', 'America/Sao_Paulo'),
     botName: str('BOT_NAME', 'ICEstente'),
     authorizers,
+    iceId,
     admins,
     dmLang: oneOf('DM_DEFAULT_LANG', ['pt', 'zh'] as const, 'pt'),
     unauthorizedGroupAction: oneOf('UNAUTHORIZED_GROUP_ACTION', ['leave', 'ignore'] as const, 'leave'),
@@ -212,7 +203,6 @@ export function loadConfig(env: Env = process.env, platform: NodeJS.Platform = p
         respond: smart,
         expand: str('GEMINI_MODEL_EXPAND', fast || smart),
       },
-      thinkingLevel,
       maxOutputTokens: num('GEMINI_MAX_OUTPUT_TOKENS', 1024, { min: 64, int: true }),
       pricing,
     },

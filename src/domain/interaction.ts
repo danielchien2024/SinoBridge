@@ -69,6 +69,10 @@ function stripBotMentions(text: string, bot: BotIdentity): { text: string; menti
   return { text: out.replace(/\s+/g, ' ').trim(), mentioned };
 }
 
+export function mentionsBot(msg: InboundMessage, bot: BotIdentity, textMention = stripBotMentions(msg.text ?? '', bot).mentioned): boolean {
+  return msg.mentions.some(m => isBotRef(m, bot)) || textMention;
+}
+
 function targetFor(msg: InboundMessage, fallback: TargetRef): TargetRef {
   return msg.quoted ? { kind: 'quoted', waId: msg.quoted.messageId } : fallback;
 }
@@ -84,7 +88,7 @@ export function classifyInteraction(msg: InboundMessage, opts: ClassifyOptions):
   const { bot } = opts;
   const raw = (msg.text ?? '').trim();
   const stripped = stripBotMentions(raw, bot);
-  const mentioned = msg.mentions.some((m) => isBotRef(m, bot)) || stripped.mentioned;
+  const mentioned = mentionsBot(msg, bot, stripped.mentioned);
   const instruction = stripped.text;
   const quotedSender = msg.quoted?.sender;
   const replyToBot =

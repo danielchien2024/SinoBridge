@@ -1,3 +1,4 @@
+import type { MemoryNote } from '../app/ports.ts';
 import type { SQLInputValue, StatementSync } from 'node:sqlite';
 import type { Db } from './database.ts';
 import { transaction } from './database.ts';
@@ -15,6 +16,7 @@ export interface ChatRow {
   statusReason: string | null;
   leaveAfter: number | null;
   evaluatedAt: number | null;
+  memoryScope: string | null;
 }
 
 export interface NewMessage {
@@ -101,6 +103,7 @@ function toChat(r: Row): ChatRow {
     statusReason: s(r['status_reason']),
     leaveAfter: n(r['leave_after']),
     evaluatedAt: n(r['evaluated_at']),
+    memoryScope: s(r['memory_scope']),
   };
 }
 
@@ -124,6 +127,11 @@ function toRequest(r: Row): RequestRow {
     costMicros: Number(r['cost_micros']),
     createdAt: Number(r['created_at']),
   };
+}
+
+export interface StoredNote extends MemoryNote {
+  /** Which principal could read the evidence used to generate this version. Local metadata only. */
+  audience?: string;
 }
 
 /** Repository over the SQLite database. All queries are scoped by chat (isolation). */
@@ -155,6 +163,64 @@ export class Store {
   private run(sql: string, ...params: SQLInputValue[]): { changes: number; lastInsertRowid: number } {
     const r = this.q(sql).run(...params);
     return { changes: Number(r.changes), lastInsertRowid: Number(r.lastInsertRowid) };
+  }
+
+  setIcePresence(chatId: string, principal: string | null, now: number): void {
+    this.run(`UPDATE chats SET ice_member=?, ice_since=CASE WHEN ice_member IS ? THEN ice_since ELSE ? END
+      WHERE id=?`, principal, principal, now, chatId);
+  }
+
+  hasIcePresence(chatId: string, principal: string): boolean {
+    return !!this.get("SELECT 1 FROM chats WHERE id=? AND ice_member=? AND status='active' AND evaluated_at IS NOT NULL", chatId, principal);
+  }
+
+  wasVisible(id: number, principal: string): boolean {
+    return !!this.get('SELECT 1 FROM messages WHERE id=? AND ice_audience=?', id, principal);
+  }
+
+  memory(scope: string): { notes: StoredNote[]; cursor: number; wanted: number; chatId: string } | null {
+    const row = this.get('SELECT * FROM memories WHERE scope=?', scope);
+    return row ? { notes: JSON.parse(String(row.notes)), cursor: Number(row.cursor), wanted: Number(row.wanted), chatId: String(row.chat_id) } : null;
+  }
+
+  /** Called in the transaction that completes the interaction. Ordinary traffic stays in messages. */
+  activateMemory(scope: string, chatId: string, recent: number, sources: readonly number[]): void {
+    const previous = this.get('SELECT memory_through FROM chats WHERE id=? AND memory_scope=?', chatId, scope);
+    const through = Number(previous?.memory_through ?? 0);
+    this.run(`INSERT OR IGNORE INTO memory_changes(scope,message_id)
+      SELECT ?,id FROM (SELECT id FROM messages WHERE chat_id=? AND is_bot=0 AND id>?
+        AND (text IS NOT NULL OR transcript IS NOT NULL) ORDER BY id DESC LIMIT ?) ORDER BY id`,
+      scope, chatId, through, previous ? -1 : recent);
+    if (!previous) {
+      this.run(`INSERT OR IGNORE INTO memory_changes(scope,message_id)
+        SELECT ?, id FROM messages WHERE chat_id=? AND is_bot=0 AND id IN (SELECT value FROM json_each(?))
+          AND (text IS NOT NULL OR transcript IS NOT NULL) ORDER BY id`, scope, chatId, JSON.stringify(sources));
+    }
+    this.run(`UPDATE chats SET memory_scope=?,memory_through=(SELECT COALESCE(MAX(id),0) FROM messages WHERE chat_id=?)
+      WHERE id=?`, scope, chatId, chatId);
+    this.run(`INSERT INTO memories(scope,chat_id,cursor,wanted)
+      VALUES(?,?,0,(SELECT COALESCE(MAX(seq),0) FROM memory_changes WHERE scope=?))
+      ON CONFLICT(scope) DO UPDATE SET wanted=MAX(memories.wanted,excluded.wanted), chat_id=excluded.chat_id`,
+      scope, chatId, scope);
+  }
+
+  pendingMemories(): string[] {
+    return this.all('SELECT scope FROM memories WHERE wanted>cursor ORDER BY wanted').map(row => String(row.scope));
+  }
+
+  memoryDelta(scope: string, cursor: number, wanted: number, limit: number): { seq: number; message: StoredMessage }[] {
+    return this.all(`SELECT m.*, d.seq FROM memory_changes d JOIN messages m ON m.id=d.message_id
+      WHERE d.scope=? AND d.seq>? AND d.seq<=? ORDER BY d.seq LIMIT ?`, scope, cursor, wanted, limit)
+      .map(row => ({ seq: Number(row.seq), message: toMessage(row) }));
+  }
+
+  saveMemory(scope: string, cursor: number, next: number, notes: StoredNote[]): boolean {
+    return transaction(this.db, () => {
+      const saved = this.run('UPDATE memories SET cursor=?,notes=? WHERE scope=? AND cursor=?',
+        next, JSON.stringify(notes), scope, cursor).changes === 1;
+      if (saved) this.run('DELETE FROM memory_changes WHERE scope=? AND seq<=?', scope, next);
+      return saved;
+    });
   }
 
   // ---------------------------------------------------------------- kv
@@ -303,14 +369,21 @@ export class Store {
   }
 
   /** Full-text search scoped to one chat. Lower rank = better (bm25). */
-  search(chatId: string, ftsQuery: string, limit: number): Array<{ message: StoredMessage; rank: number }> {
+  search(chats: string | readonly string[], ftsQuery: string, limit: number,
+    options?: { audience: string; terms: string[]; since: number }): Array<{ message: StoredMessage; rank: number }> {
     if (limit <= 0) return [];
     return this.all(
       `SELECT m.*, bm25(message_fts) AS rank FROM message_fts
        JOIN messages m ON m.id = message_fts.rowid
-       WHERE message_fts MATCH ? AND m.chat_id = ?
-       ORDER BY rank, m.ts DESC, m.id DESC LIMIT ?`,
-      ftsQuery, chatId, limit,
+       WHERE message_fts MATCH ? AND m.chat_id IN (SELECT value FROM json_each(?))
+         AND (? IS NULL OR m.ice_audience=?)
+       ORDER BY (m.is_forwarded=0 AND EXISTS (
+         SELECT 1 FROM json_each(?) WHERE instr(lower(m.sender_name),value)>0)) DESC,
+         (SELECT COUNT(*) FROM json_each(?) WHERE instr(lower(COALESCE(m.text,'') || ' ' || COALESCE(m.transcript,'')),value)>0) DESC,
+         (m.ts>=?) DESC, rank, m.ts DESC, m.id DESC LIMIT ?`,
+      ftsQuery, JSON.stringify(typeof chats === 'string' ? [chats] : chats),
+      options?.audience ?? null, options?.audience ?? null,
+      JSON.stringify(options?.terms ?? []), JSON.stringify(options?.terms ?? []), options?.since ?? 0, limit,
     ).map((r) => ({ message: toMessage(r), rank: Number(r['rank']) }));
   }
 

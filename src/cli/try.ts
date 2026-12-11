@@ -6,7 +6,7 @@ import { GeminiLlmAdapter } from '../ai/gemini.ts';
 import { resolvePricingTable } from '../ai/models.ts';
 import { SinoBridgeEngine } from '../app/engine.ts';
 import { systemClock, type WhatsAppPort } from '../app/ports.ts';
-import { BudgetLedger } from '../budget/ledger.ts';
+import { openSharedBudget } from '../budget/shared.ts';
 import { microsToUsd } from '../budget/pricing.ts';
 import { loadConfig } from '../config.ts';
 import { openDatabase } from '../memory/database.ts';
@@ -25,7 +25,6 @@ async function main(): Promise<void> {
     GEMINI_MODEL_SMART: process.env['GEMINI_MODEL_SMART'] || 'gemini-4-hydrogen',
     GEMINI_MODEL_TRANSCRIBE: process.env['GEMINI_MODEL_TRANSCRIBE'] || 'gemini-4-hydrogen',
     GEMINI_MODEL_EXPAND: process.env['GEMINI_MODEL_EXPAND'] || 'gemini-4-hydrogen',
-    GEMINI_THINKING_LEVEL: process.env['GEMINI_THINKING_LEVEL'] || 'low',
     ...process.env,
   });
 
@@ -37,11 +36,10 @@ async function main(): Promise<void> {
   const db = openDatabase(path.join(cfg.dataDir, 'phase2-sandbox.db'));
   const store = new Store(db);
   const pricing = resolvePricingTable(cfg.llm.pricing);
-  const budget = new BudgetLedger(store, cfg.budget, pricing);
+  const { budget, db: billing } = openSharedBudget(cfg, pricing);
   const llm = new GeminiLlmAdapter({
     botName: cfg.botName,
     timeZone: cfg.timeZone,
-    thinkingLevel: cfg.llm.thinkingLevel ? (cfg.llm.thinkingLevel.toUpperCase() as 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH') : null,
   });
   const log = createLogger({ level: cfg.logLevel, logMessageContent: cfg.logMessageContent });
 
@@ -145,8 +143,10 @@ async function main(): Promise<void> {
     }
   } finally {
     const snap = budget.snapshot(Date.now());
-    console.log(`Consumo acumulado hoje: US$ ${microsToUsd(snap.daySpentMicros).toFixed(5)}`);
+    console.log(`Consumo acumulado no mês: US$ ${microsToUsd(snap.monthSpentMicros).toFixed(5)}`);
+    await engine.flushBatches();
     rl.close();
+    billing.close();
     db.close();
   }
 }

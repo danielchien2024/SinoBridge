@@ -1,3 +1,4 @@
+import { accountFailedCall } from '../app/paid-call.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { GeminiLlmAdapter, listAvailableGeminiModels } from '../ai/gemini.ts';
@@ -5,8 +6,9 @@ import { resolvePricingTable, STEADY_STATE_2027_PRICING, type GeminiThinkingLeve
 import { PROMPT_VERSION } from '../ai/prompts.ts';
 import { SinoBridgeEngine } from '../app/engine.ts';
 import { systemClock, type WhatsAppPort } from '../app/ports.ts';
-import { BudgetLedger } from '../budget/ledger.ts';
-import { costMicros, effectiveMaxOutputTokens, microsToUsd, usdToMicros } from '../budget/pricing.ts';
+import { type BudgetLedger } from '../budget/ledger.ts';
+import { openSharedBudget } from '../budget/shared.ts';
+import { costMicros, effectiveMaxOutputTokens, microsToUsd } from '../budget/pricing.ts';
 import { loadConfig } from '../config.ts';
 import { detectLang } from '../domain/text.ts';
 import type { Lang, StoredMessage } from '../domain/types.ts';
@@ -102,14 +104,13 @@ async function runE2EValidation(opts: {
   audioFiles: string[];
   pricing: ReturnType<typeof resolvePricingTable>;
   budget: BudgetLedger;
-  maxCumulativeMicros: number;
   timeZone: string;
 }): Promise<string[]> {
   const lines: string[] = [
     `## Validação Ponta a Ponta (SinoBridgeEngine real: respond=\`${opts.respondModel}\`, transcribe=\`${opts.transcribeModel}\`, expand=\`${opts.expandModel}\`)`,
     '',
   ];
-  if (opts.budget.totalSpentMicros() >= opts.maxCumulativeMicros) {
+  if (!opts.budget.snapshot(Date.now()).monthlyRemainingMicros) {
     lines.push('Abortado: orçamento acumulado de avaliação atingido.');
     return lines;
   }
@@ -128,11 +129,9 @@ async function runE2EValidation(opts: {
     GEMINI_MODEL_TRANSCRIBE: opts.transcribeModel,
     GEMINI_MODEL_EXPAND: opts.expandModel,
     GEMINI_MAX_OUTPUT_TOKENS: '1024',
-    BUDGET_DAILY_LIMIT_USD: '2',
-    BUDGET_MONTHLY_LIMIT_USD: '20',
   });
 
-  // Share the persistent cumulative eval ledger so E2E spend counts toward the US$ 2 cap.
+  // The synthetic chat uses the same monthly billing file as live requests.
   const llm = new GeminiLlmAdapter({ timeZone: opts.timeZone });
   const log = createLogger({ level: 'warn', logMessageContent: false });
   const localAudios = new Map<string, { bytes: Uint8Array; mimeType: string }>();
@@ -238,7 +237,7 @@ async function runE2EValidation(opts: {
   // 4. Forward exact same Chinese (or second) audio into DM -> SHA-256 hash dedup (0 transcription cost) + contextual DM explanation in pt-BR.
   const zhAudio = audioMeta.find((a) => a.lang === 'zh') ?? audioMeta[0];
   if (zhAudio) {
-    const spentBeforeDm = opts.budget.totalSpentMicros();
+    const spentBeforeDm = opts.budget.snapshot(Date.now()).monthSpentMicros;
     const bytes = fs.readFileSync(path.join(opts.audioDir, zhAudio.file));
     localAudios.set('dm_dup_ref', { bytes, mimeType: mimeForExt(zhAudio.file) });
     const dmRes = await engine.onMessage({
@@ -255,7 +254,7 @@ async function runE2EValidation(opts: {
       fromMe: false,
     });
     const dmMsg = store.getMessageByWaId(dmId, 'dm_fwd_aud');
-    const dmDelta = opts.budget.totalSpentMicros() - spentBeforeDm;
+    const dmDelta = opts.budget.snapshot(Date.now()).monthSpentMicros - spentBeforeDm;
     lines.push(
       `- Encaminhamento do mesmo áudio no privado (\`${zhAudio.file}\`): status=\`${dmRes.status}\`, lang=\`${dmRes.status === 'replied' ? dmRes.responseLang : '?'}\`, perfil_sender=\`${JSON.stringify(store.getProfile(dmId))}\`, media_ref=\`${dmMsg?.mediaRef}\`, delta=\$ ${microsToUsd(dmDelta).toFixed(5)}`,
     );
@@ -340,6 +339,7 @@ async function runE2EValidation(opts: {
     lines.push(`  > ${sent.at(-1)?.text.replace(/\n/g, '\n  > ') ?? '(sem resposta)'}`);
   }
 
+  await engine.flushBatches();
   db.close();
   return lines;
 }
@@ -350,7 +350,6 @@ async function runThinkingEval(opts: {
   levels: readonly GeminiThinkingLevel[];
   pricing: ReturnType<typeof resolvePricingTable>;
   budget: BudgetLedger;
-  maxCumulativeMicros: number;
   timeZone: string;
 }): Promise<string[]> {
   const cases = buildBusinessEvalCases();
@@ -370,7 +369,7 @@ async function runThinkingEval(opts: {
   for (const c of cases) byCase.set(c.id, { desc: c.description, category: c.category, outputs: {} });
 
   for (const level of opts.levels) {
-    if (opts.budget.totalSpentMicros() >= opts.maxCumulativeMicros) break;
+    if (!opts.budget.snapshot(Date.now()).monthlyRemainingMicros) break;
     const adapter = new GeminiLlmAdapter({ timeZone: opts.timeZone, thinkingLevel: level, timeoutMs: 120_000 });
     let langOkCount = 0;
     let totalIn = 0;
@@ -382,7 +381,7 @@ async function runThinkingEval(opts: {
     const charLengths: number[] = [];
 
     for (const c of cases) {
-      if (opts.budget.totalSpentMicros() >= opts.maxCumulativeMicros) break;
+      if (!opts.budget.snapshot(Date.now()).monthlyRemainingMicros) break;
       const maxOut = effectiveMaxOutputTokens('respond', 1536, level.toLowerCase() as 'low' | 'medium' | 'high');
       const res = opts.budget.reserve({
         task: 'respond',
@@ -420,7 +419,7 @@ async function runThinkingEval(opts: {
           truncated: out.truncated === true,
         };
       } catch (err) {
-        opts.budget.settleUnknown(res.id, Date.now());
+        accountFailedCall(opts.budget, res.id, err, Date.now());
         byCase.get(c.id)!.outputs[level] = {
           text: `(erro: ${err instanceof Error ? err.message : String(err)})`,
           ms: Math.round(performance.now() - t0),
@@ -471,59 +470,39 @@ async function main(): Promise<void> {
   }
 
   const pricing = resolvePricingTable(cfg.llm.pricing);
-  const maxUsd = Number(parseArg('max-usd') ?? '2');
-  const maxCumulativeMicros = usdToMicros(maxUsd);
   const audioDir = parseArg('audio-dir') ?? path.join(cfg.dataDir, 'audio-samples');
   const e2eArg = parseArg('e2e');
   const thinkingModelArg = parseArg('thinking-eval');
 
-  const evalDbPath = path.join(cfg.dataDir, 'phase2-eval.db');
-  const db = openDatabase(evalDbPath);
-  const store = new Store(db);
-  const budget = new BudgetLedger(
-    store,
-    {
-      dailyLimitUsd: maxUsd,
-      monthlyAlertUsd: maxUsd,
-      monthlyLimitUsd: maxUsd,
-      passiveDailyShare: 1,
-      timeZone: cfg.budget.timeZone,
-    },
-    pricing,
-  );
-
-  const alreadySpent = budget.totalSpentMicros();
-  if (alreadySpent >= maxCumulativeMicros) {
-    console.error(
-      `Orçamento acumulado de avaliação já atingido: US$ ${microsToUsd(alreadySpent).toFixed(5)} / US$ ${maxUsd.toFixed(2)}.`,
-    );
-    db.close();
-    process.exit(1);
-  }
+  const { db, budget } = openSharedBudget(cfg, pricing);
+  budget.reconcileStale(Date.now());
+  const initial = budget.snapshot(Date.now());
+  const maxUsd = microsToUsd(initial.monthlyLimitMicros);
+  const alreadySpent = initial.monthSpentMicros;
 
   if (thinkingModelArg) {
     console.log(
-      `SinoBridge Thinking Eval | model=${thinkingModelArg} | prompt=${PROMPT_VERSION} | gasto prévio=$${microsToUsd(alreadySpent).toFixed(5)} | teto acumulado=$${maxUsd.toFixed(2)}`,
+      `SinoBridge Thinking Eval | model=${thinkingModelArg} | prompt=${PROMPT_VERSION} | gasto prévio=$${microsToUsd(alreadySpent).toFixed(5)} | teto mensal=$${maxUsd.toFixed(2)}`,
     );
     const thinkLines = await runThinkingEval({
       model: thinkingModelArg,
       levels: ['LOW', 'MEDIUM', 'HIGH'],
       pricing,
       budget,
-      maxCumulativeMicros,
+
       timeZone: cfg.timeZone,
     });
-    const totalAfter = budget.totalSpentMicros();
+    const totalAfter = budget.snapshot(Date.now()).monthSpentMicros;
     const runDelta = totalAfter - alreadySpent;
     thinkLines.push(
       '---',
       `**Consumo desta execução:** US$ ${microsToUsd(runDelta).toFixed(5)}`,
-      `**Consumo acumulado total da Fase 2:** US$ ${microsToUsd(totalAfter).toFixed(5)} / US$ ${maxUsd.toFixed(2)}`,
+      `**Consumo mensal compartilhado:** US$ ${microsToUsd(totalAfter).toFixed(5)} / US$ ${maxUsd.toFixed(2)}`,
     );
     const reportPath = path.join(cfg.dataDir, 'phase2-thinking-report.md');
     fs.writeFileSync(reportPath, thinkLines.join('\n'), 'utf8');
     console.log(`\nRelatório salvo em: ${reportPath}`);
-    console.log(`Consumo desta execução: US$ ${microsToUsd(runDelta).toFixed(5)} | Acumulado Fase 2: US$ ${microsToUsd(totalAfter).toFixed(5)} / US$ ${maxUsd.toFixed(2)}`);
+    console.log(`Consumo desta execução: US$ ${microsToUsd(runDelta).toFixed(5)} | Acumulado mensal: US$ ${microsToUsd(totalAfter).toFixed(5)} / US$ ${maxUsd.toFixed(2)}`);
     db.close();
     return;
   }
@@ -562,14 +541,14 @@ async function main(): Promise<void> {
     : [];
 
   console.log(
-    `SinoBridge Phase 2 Eval | prompt=${PROMPT_VERSION} | gasto prévio=$${microsToUsd(alreadySpent).toFixed(5)} | teto acumulado=$${maxUsd.toFixed(2)}`,
+    `SinoBridge Phase 2 Eval | prompt=${PROMPT_VERSION} | gasto prévio=$${microsToUsd(alreadySpent).toFixed(5)} | teto mensal=$${maxUsd.toFixed(2)}`,
   );
   console.log(`Modelos: ${candidateModels.join(', ') || '(somente E2E)'} | casos=${respondCases.length} | rag=${ragCases.length} | áudios=${audioFiles.length}`);
 
   const results: ModelStats[] = [];
 
   for (const model of candidateModels) {
-    if (budget.totalSpentMicros() >= maxCumulativeMicros) {
+    if (!budget.snapshot(Date.now()).monthlyRemainingMicros) {
       console.warn(`Parando antes de ${model}: orçamento acumulado atingido.`);
       break;
     }
@@ -603,7 +582,7 @@ async function main(): Promise<void> {
 
     // 1. Contextual comprehension, explicit overrides, ambiguity & anti-hallucination
     for (const c of respondCases) {
-      if (budget.totalSpentMicros() >= maxCumulativeMicros) {
+      if (!budget.snapshot(Date.now()).monthlyRemainingMicros) {
         stats.errors.push(`${c.id}: cumulative_budget_reached`);
         break;
       }
@@ -655,7 +634,7 @@ async function main(): Promise<void> {
           costMicros: settled.actualMicros,
         });
       } catch (err) {
-        budget.settleUnknown(res.id, Date.now());
+        accountFailedCall(budget, res.id, err, Date.now());
         stats.errors.push(`${c.id}: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
@@ -687,7 +666,7 @@ async function main(): Promise<void> {
     }
 
     for (const rc of ragCases) {
-      if (budget.totalSpentMicros() >= maxCumulativeMicros) {
+      if (!budget.snapshot(Date.now()).monthlyRemainingMicros) {
         stats.errors.push(`${rc.id}: cumulative_budget_reached`);
         break;
       }
@@ -722,14 +701,14 @@ async function main(): Promise<void> {
         if (hit) stats.ragHits++;
         stats.ragSamples.push({ id: rc.id, query: rc.query, expandedTerms: out.terms, hit, latencyMs });
       } catch (err) {
-        budget.settleUnknown(res.id, Date.now());
+        accountFailedCall(budget, res.id, err, Date.now());
         stats.errors.push(`${rc.id}: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
 
     // 3. Real audio transcription + contextual interpretation
     for (const file of audioFiles) {
-      if (budget.totalSpentMicros() >= maxCumulativeMicros) {
+      if (!budget.snapshot(Date.now()).monthlyRemainingMicros) {
         stats.errors.push(`${file}: cumulative_budget_reached`);
         break;
       }
@@ -766,8 +745,9 @@ async function main(): Promise<void> {
         let interpretMs = 0;
         let interpretCost = 0;
 
-        if (budget.totalSpentMicros() < maxCumulativeMicros) {
+        {
           const resI = budget.reserve({
+            continuation: true,
             task: 'respond',
             model,
             passive: false,
@@ -823,7 +803,7 @@ async function main(): Promise<void> {
               stats.costMicros += settledI.actualMicros;
               stats.steady2027CostMicros += costMicros(p2027, interp.usage);
             } catch (err) {
-              budget.settleUnknown(resI.id, Date.now());
+              accountFailedCall(budget, resI.id, err, Date.now());
               interpretation = `(erro: ${err instanceof Error ? err.message : String(err)})`;
             }
           }
@@ -841,7 +821,7 @@ async function main(): Promise<void> {
           costMicros: settledT.actualMicros + interpretCost,
         });
       } catch (err) {
-        budget.settleUnknown(resT.id, Date.now());
+        accountFailedCall(budget, resT.id, err, Date.now());
         stats.errors.push(`${file}: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
@@ -862,7 +842,7 @@ async function main(): Promise<void> {
         audioFiles,
         pricing,
         budget,
-        maxCumulativeMicros,
+
         timeZone: cfg.timeZone,
       });
     }
@@ -918,20 +898,20 @@ async function main(): Promise<void> {
     console.log('\n' + e2eLines.join('\n'));
   }
 
-  const totalAfter = budget.totalSpentMicros();
+  const totalAfter = budget.snapshot(Date.now()).monthSpentMicros;
   const runDelta = totalAfter - alreadySpent;
   reportLines.push(
     '',
     '---',
     `**Consumo desta execução:** US$ ${microsToUsd(runDelta).toFixed(5)}`,
-    `**Consumo acumulado total da Fase 2:** US$ ${microsToUsd(totalAfter).toFixed(5)} / US$ ${maxUsd.toFixed(2)}`,
+    `**Consumo mensal compartilhado:** US$ ${microsToUsd(totalAfter).toFixed(5)} / US$ ${maxUsd.toFixed(2)}`,
   );
 
   const reportName = e2eArg ? 'phase2-e2e-report.md' : 'phase2-eval-report.md';
   const reportPath = path.join(cfg.dataDir, reportName);
   fs.writeFileSync(reportPath, reportLines.join('\n'), 'utf8');
   console.log(`\nRelatório salvo em: ${reportPath}`);
-  console.log(`Consumo desta execução: US$ ${microsToUsd(runDelta).toFixed(5)} | Acumulado Fase 2: US$ ${microsToUsd(totalAfter).toFixed(5)} / US$ ${maxUsd.toFixed(2)}`);
+  console.log(`Consumo desta execução: US$ ${microsToUsd(runDelta).toFixed(5)} | Acumulado mensal: US$ ${microsToUsd(totalAfter).toFixed(5)} / US$ ${maxUsd.toFixed(2)}`);
   db.close();
 }
 

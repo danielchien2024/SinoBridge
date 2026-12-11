@@ -1,7 +1,7 @@
 import type { Config } from '../config.ts';
 import { evaluateGroupAccess, isAuthorizer, type ResolvedPerson } from '../domain/authorization.ts';
 import { normalizeJid, phoneJid, refIds } from '../domain/identity.ts';
-import type { PersonRef } from '../domain/types.ts';
+import type { PersonRef, StoredMessage } from '../domain/types.ts';
 import type { ChatStatus, ResolvedIdentity, Store } from '../memory/store.ts';
 import type { Clock, Logger, WhatsAppPort } from './ports.ts';
 
@@ -65,6 +65,60 @@ export class AuthService {
     return { authorized, admin: authorized && isAuthorizer(person, this.config.admins), identity };
   }
 
+  get iceMemoryScope(): string | undefined {
+    return this.config.iceId ? 'ice:' + this.config.iceId : undefined;
+  }
+
+  isIce(ref: PersonRef): boolean {
+    const principal = this.config.iceId;
+    if (!principal) return false;
+    const resolved = this.store.resolve(ref, this.clock.now());
+    const ice = this.store.resolve({ jid: principal.includes('@') ? principal : phoneJid(principal) }, this.clock.now());
+    return resolved.jid === ice.jid || resolved.personId === ice.personId;
+  }
+
+  async confirmIceGroup(chatId: string): Promise<boolean> {
+    if (!this.config.iceId || !this.isConnected()) return false;
+    await this.inFlightEval.get(chatId);
+    const status = this.store.getChat(chatId)?.status;
+    if (status !== 'active' && status !== 'suspended') return false;
+    return await this.checkGroupForMessage(chatId) === 'active' && this.store.hasIcePresence(chatId, this.config.iceId);
+  }
+
+  async iceGroups(): Promise<string[]> {
+    const groups = this.store.listChats(['active', 'suspended'], 'group');
+    const confirmed = await Promise.all(groups.map(async group => await this.confirmIceGroup(group.id) ? group.id : null));
+    return confirmed.filter((id): id is string => id !== null);
+  }
+
+  /** Authorize every original source of earlier private replies as well as the selected messages. */
+  evidence(chatId: string, privateIce: boolean, groups: readonly string[]) {
+    const checked = new Map<number, boolean>();
+    const readable = (message: StoredMessage): boolean => {
+      const known = checked.get(message.id);
+      if (known !== undefined) return known;
+      checked.set(message.id, false);
+      let allowed = message.chatId === chatId;
+      if (!allowed && privateIce && this.config.iceId) {
+        allowed = groups.includes(message.chatId) && this.store.hasIcePresence(message.chatId, this.config.iceId) &&
+          this.store.wasVisible(message.id, this.config.iceId);
+        if (!allowed && !message.isBot && this.store.getChat(message.chatId)?.type === 'direct') {
+          allowed = this.isIce({ jid: message.chatId }) && this.isIce({ jid: message.senderId });
+        }
+      }
+      if (allowed && message.isBot && this.store.getChat(chatId)?.type === 'direct') {
+        const req = this.store.requestByResponseMessage(message.id);
+        allowed = !!req && req.sources.every(id => {
+          const original = this.store.getMessage(id);
+          return !!original && readable(original);
+        });
+      }
+      checked.set(message.id, allowed);
+      return allowed;
+    };
+    return readable;
+  }
+
   isConnected(): boolean {
     return this.wa.isConnected ? this.wa.isConnected() : true;
   }
@@ -74,7 +128,8 @@ export class AuthService {
     if (!this.isConnected()) return false;
     const chat = this.store.getChat(chatId);
     if (!chat) return false;
-    return chat.type === 'direct' ? chat.status === 'active' : this.isGroupActive(chatId);
+    if (chat.type === 'direct') return chat.status === 'active' && this.checkDirectSender({ jid: chatId }).authorized;
+    return await this.isGroupActive(chatId) && await this.checkGroupForMessage(chatId) === 'active';
   }
 
   /** Checks whether a group is still authorized, awaiting any in-flight evaluation first. */
@@ -94,6 +149,7 @@ export class AuthService {
     const existing = this.store.getChat(chatId);
     const fresh = existing?.evaluatedAt != null && this.clock.now() - existing.evaluatedAt < STATUS_RECHECK_TTL_MS;
     if (fresh && (existing.status === 'active' || existing.status === 'pending_leave' || existing.status === 'unauthorized')) {
+      if (chatName && existing.name !== chatName) this.store.ensureChat(chatId, 'group', chatName, this.clock.now());
       return existing.status;
     }
     return this.evaluateGroup(chatId, { chatName });
@@ -118,6 +174,7 @@ export class AuthService {
     const now = this.clock.now();
 
     if (change.action === 'remove') {
+      if (change.participants.some(p => this.isIce(p)) || this.includesBot(change.participants, now)) this.store.setIcePresence(chatId, null, now);
       if (this.includesBot(change.participants, now)) {
         this.transient.delete(chatId);
         return this.enqueueEval(chatId, async () => {
@@ -144,6 +201,7 @@ export class AuthService {
   /** Invalidates active group freshness on disconnect/startup so stale presence is never trusted. */
   onDisconnect(): void {
     this.evalGeneration++;
+    this.store.db.exec("UPDATE chats SET ice_member=NULL, ice_since=NULL WHERE ice_member IS NOT NULL");
     for (const s of this.transient.values()) s.added.clear();
     this.store.invalidateActiveGroups();
   }
@@ -216,6 +274,10 @@ export class AuthService {
       now,
       opts.ignoreTransientOverrides === true,
     );
+    const ice = this.config.iceId;
+    const canonicalIce = ice && this.store.resolve({ jid: ice.includes('@') ? ice : phoneJid(ice) }, now);
+    this.store.setIcePresence(chatId, access.status === 'authorized' && canonicalIce &&
+      access.authorizers.includes(canonicalIce.phone ?? canonicalIce.jid) ? ice : null, now);
     const trigger = opts.trigger ?? 'evaluate';
 
     if (staleRemovedFiltered > 0 || staleAddedMerged > 0) {

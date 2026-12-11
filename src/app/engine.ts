@@ -1,16 +1,18 @@
-import type { BudgetDenyReason, BudgetLedger, BudgetSnapshot, ReserveInput } from '../budget/ledger.ts';
-import { effectiveMaxOutputTokens, type TokenUsage } from '../budget/pricing.ts';
+import { transaction } from '../memory/database.ts';
+import { MemoryWorker } from './memory-worker.ts';
+import type { BudgetDenyReason, BudgetLedger } from '../budget/ledger.ts';
+import { effectiveMaxOutputTokens } from '../budget/pricing.ts';
 import type { Config } from '../config.ts';
-import { phoneJid } from '../domain/identity.ts';
-import { classifyInteraction, resolveResponseLang } from '../domain/interaction.ts';
+import { callPaid } from './paid-call.ts';
+import { classifyInteraction, mentionsBot, resolveResponseLang } from '../domain/interaction.ts';
 import { detectLang, estimateTokens, truncate } from '../domain/text.ts';
 import type { AdminCommand, InboundCall, InboundMessage, Intent, Lang, StoredMessage, TargetRef, TranscriptStatus } from '../domain/types.ts';
 import { retrieveContext } from '../memory/retrieval.ts';
 import { extractTerms } from '../memory/search.ts';
 import type { RequestStatus, Store } from '../memory/store.ts';
-import { audioUnavailableReply, budgetExceededReply, errorReply, monthlyAlertMessage, statusReply, truncatedNotice } from '../ops/replies.ts';
+import { audioUnavailableReply, budgetExceededReply, errorReply, statusReply, truncatedNotice } from '../ops/replies.ts';
 import { AuthService, type ParticipantChange } from './auth-service.ts';
-import { LlmError, type Clock, type LlmPort, type Logger, type RespondOutput, type WhatsAppPort } from './ports.ts';
+import { type Clock, type LlmPort, type Logger, type RespondOutput, type WhatsAppPort } from './ports.ts';
 import { Transcriber } from './transcriber.ts';
 
 export type MessageOutcome =
@@ -65,6 +67,7 @@ interface RequestInput {
  * DM forward batching, per-chat serialization, selective retrieval, budgeting, and replies.
  */
 export class SinoBridgeEngine {
+  readonly memory: MemoryWorker;
   readonly auth: AuthService;
   readonly transcriber: Transcriber;
   private readonly store: Store;
@@ -97,11 +100,18 @@ export class SinoBridgeEngine {
     this.clock = deps.clock;
     this.log = deps.log;
     this.auth = new AuthService(deps);
+    this.memory = new MemoryWorker({ ...deps, auth: this.auth, paused: () => this.stopping || this.isPaused() || !this.auth.isConnected() });
     this.transcriber = new Transcriber({
       ...deps,
       isPaused: () => this.stopping || this.isPaused() || !this.auth.isConnected(),
+      onCompleted: (msg) => {
+        const scope = this.store.getChat(msg.chatId)?.memoryScope;
+        if (!scope) return;
+        const state = this.store.memory(scope);
+        if (state && state.wanted > state.cursor) this.memory.wake(scope);
+      },
       isChatActive: (chatId) => this.auth.isChatAuthorized(chatId),
-      onMonthlyAlert: (snap) => this.notifyAdminsMonthlyAlert(snap),
+
     });
   }
 
@@ -143,6 +153,7 @@ export class SinoBridgeEngine {
 
   async onReconnect(): Promise<void> {
     await this.auth.onReconnect();
+    this.memory.wake();
   }
 
   /** Stops accepting new messages and passive transcriptions while letting in-flight work finish. */
@@ -169,6 +180,7 @@ export class SinoBridgeEngine {
       await Promise.allSettled([...this.chatChains.values()]);
     }
     await this.transcriber.waitForInFlight();
+    await this.memory.idle();
     return outcomes;
   }
 
@@ -398,6 +410,7 @@ export class SinoBridgeEngine {
       reply = `${this.config.botName} pausado. Envie /retomar para reativar.`;
     } else if (command === 'resume') {
       this.store.deleteKv(PAUSED_KV_KEY);
+      this.memory.wake();
       reply = `${this.config.botName} retomado.`;
     } else {
       reply = statusReply({
@@ -428,12 +441,13 @@ export class SinoBridgeEngine {
 
   private async runRequest(input: RequestInput): Promise<MessageOutcome> {
     const { requestId, triggerId, msg, senderId, intent, instruction, targetRef, batchTargetIds } = input;
+    const work = { admitted: false, costMicros: 0 };
     const finish = (
       status: Extract<RequestStatus, 'denied' | 'failed'>,
       reason: string,
       extra: { targetMessageId?: number | null; responseLang?: Lang; responseMessageId?: number | null; sources?: number[]; model?: string; costMicros?: number } = {},
     ): MessageOutcome => {
-      this.store.finishRequest(requestId, { status, reason, ...extra }, this.clock.now());
+      this.store.finishRequest(requestId, { status, reason, costMicros: work.costMicros, ...extra }, this.clock.now());
       return { status, requestId, reason };
     };
 
@@ -442,6 +456,16 @@ export class SinoBridgeEngine {
     const triggerMessage = this.store.getMessage(triggerId);
     if (!triggerMessage) return finish('failed', 'trigger_missing');
 
+    const privateIce = msg.chatType === 'direct' && this.auth.isIce(msg.sender) && this.auth.isIce({ jid: msg.chatId });
+    const memoryScope = privateIce ? this.auth.iceMemoryScope : msg.chatType === 'group' ? msg.chatId : undefined;
+    const activate = memoryScope && (privateIce || mentionsBot(msg, this.wa.getBotIdentity())) ? memoryScope : undefined;
+    const eligibleGroups = privateIce ? await this.auth.iceGroups() : [];
+    const namedGroups = eligibleGroups.filter(id => {
+      const name = this.store.getChat(id)?.name;
+      return name && instruction.toLowerCase().includes(name.toLowerCase());
+    });
+    const groups = namedGroups.length ? namedGroups : eligibleGroups;
+    const readable = this.auth.evidence(msg.chatId, privateIce, groups);
     // 1. Resolve target message(s) and prior bot-reply sources (quoted reply or immediately preceding explanation).
     const isBatch = Boolean(batchTargetIds && batchTargetIds.length > 0);
     let targets: StoredMessage[] = isBatch
@@ -451,6 +475,13 @@ export class SinoBridgeEngine {
           return single ? [single] : [];
         })();
 
+    targets = targets.filter(readable);
+    const knownQuote = msg.quoted && this.store.getMessageByWaId(msg.chatId, msg.quoted.messageId);
+    const quoteSender = msg.quoted?.sender && this.store.resolve(msg.quoted.sender, this.clock.now());
+    const botIds = this.wa.getBotIdentity().ids;
+    const safeFallback = !knownQuote && (msg.chatType === 'group' || (quoteSender &&
+      !botIds.has(quoteSender.jid) && !botIds.has(quoteSender.personId) && intent !== 'continue'))
+      ? triggerMessage.quotedText : null;
     const targetUnavailable = !isBatch && (targetRef.kind === 'quoted' || targetRef.kind === 'previous') && targets.length === 0;
     const isUnquotedAsk = intent === 'ask' && targets.length === 0;
     const isUnquotedLoneExplain = intent === 'explain' && instruction === '' && !triggerMessage.quotedWaId;
@@ -463,14 +494,13 @@ export class SinoBridgeEngine {
               .findLast((m) => m.isBot && triggerMessage.timestamp - m.timestamp <= FOLLOW_UP_WINDOW_MS) ?? null
           : null;
     const priorReq = referencedBotMsg ? this.store.requestByResponseMessage(referencedBotMsg.id) : null;
-    const priorSourceIds = referencedBotMsg
+    const priorSourceIds = referencedBotMsg && readable(referencedBotMsg)
       ? priorReq
         ? [...(priorReq.targetMessageId ? [priorReq.targetMessageId] : []), ...priorReq.sources, referencedBotMsg.id]
         : [referencedBotMsg.id]
       : [];
 
     // 2. Ensure target audio(s) are transcribed once (reusing stored transcripts & SHA-256 cache).
-    let requestAdmitted = false;
     let skippedAudioCount = 0;
     let failedAudioCount = 0;
     const langInput = { intent, instruction, chatType: msg.chatType, dmLang: this.config.dmLang };
@@ -490,11 +520,11 @@ export class SinoBridgeEngine {
         continue;
       }
 
-      const tr = await this.transcriber.ensureTranscribed(item.id);
+      const tr = await this.transcriber.ensureTranscribed(item.id, work);
       if (tr.status === 'unauthorized') return finish('denied', this.unauthorizedReason(), { targetMessageId: item.id });
       targets[i] = tr.message ?? item;
-      if (tr.status === 'done') requestAdmitted = true;
-      else if (tr.status === 'deferred_budget' && tr.budgetReason) {
+      if (tr.status === 'done') continue;
+      if (tr.status === 'deferred_budget' && tr.budgetReason) {
         const responseLang = resolveResponseLang({ ...langInput, requesterProfile: this.store.getProfile(senderId), targetLang: null });
         await this.maybeSendBudgetNotice(msg.chatId, responseLang, tr.budgetReason, msg.messageId);
         return finish('denied', tr.budgetReason, { targetMessageId: targets[i]!.id, responseLang });
@@ -509,7 +539,7 @@ export class SinoBridgeEngine {
       ? detectLang(instruction)
       : primaryTarget
         ? (targets.map((t) => t.transcriptLang ?? t.lang).find((l) => l === 'pt' || l === 'zh') ?? primaryTarget.lang)
-        : detectLang(triggerMessage.quotedText);
+        : detectLang(safeFallback);
     const requesterProfile = this.store.getProfile(senderId);
     const responseLang = resolveResponseLang({ ...langInput, requesterProfile, targetLang });
 
@@ -517,7 +547,7 @@ export class SinoBridgeEngine {
     if (targets.length > 0 && skippedAudioCount === targets.length && (instruction === '' || intent === 'transcribe' || targetRef.kind !== 'previous')) {
       const skipReason = this.config.audio.mode === 'off' ? 'disabled' : 'too_long';
       return this.finishWithReply({
-        requestId,
+        activate, requestId,
         chatId: msg.chatId,
         replyToWaId: msg.messageId,
         text: audioUnavailableReply(responseLang, skipReason),
@@ -525,7 +555,7 @@ export class SinoBridgeEngine {
         targetMessageId: primaryTarget?.id ?? null,
         responseLang,
         sources: targets.map((t) => t.id),
-        costMicros: 0,
+        costMicros: work.costMicros,
       });
     }
 
@@ -545,21 +575,20 @@ export class SinoBridgeEngine {
 
     if (intent === 'transcribe' && instruction === '' && targets.length > 0 && targets.every((t) => t.kind === 'audio' && Boolean(t.transcript))) {
       return this.finishWithReply({
-        requestId,
+        activate, requestId,
         chatId: msg.chatId,
         replyToWaId: msg.messageId,
         text: targets.map((t) => t.transcript!).join('\n\n'),
-        reason: 'transcript_reused',
+        reason: work.admitted ? 'transcribed' : 'transcript_reused',
         targetMessageId: primaryTarget?.id ?? null,
         responseLang,
         sources: targets.map((t) => t.id),
-        costMicros: 0,
+        costMicros: work.costMicros,
       });
     }
 
     // 4. Optional cross-language query expansion (only for open group history questions beyond the recent window).
     let expandedTerms: string[] = [];
-    let totalCostMicros = 0;
     const needsExpansion =
       msg.chatType === 'group' &&
       intent === 'ask' &&
@@ -570,31 +599,21 @@ export class SinoBridgeEngine {
       this.store.countMessages(msg.chatId) > this.config.retrieval.recentMessages + 1;
     if (needsExpansion) {
       const expModel = this.config.llm.models.expand;
-      const expandMaxOutput = effectiveMaxOutputTokens('expand', this.config.llm.maxOutputTokens, this.config.llm.thinkingLevel, { model: expModel });
-      const exp = await this.callAuthorizedLlm(
-        msg.chatId,
+      const expandMaxOutput = effectiveMaxOutputTokens('expand', this.config.llm.maxOutputTokens, null, { model: expModel });
+      const exp = await callPaid(this.budget, this.clock, () => this.auth.isChatAuthorized(msg.chatId), work,
         {
           task: 'expand',
           model: expModel,
           passive: false,
-          continuation: requestAdmitted,
           estimate: { inputTokens: estimateTokens(instruction) + 150, outputTokens: expandMaxOutput },
           ref: `exp:${requestId}`,
-          now: this.clock.now(),
         },
         () => this.llm.expandQuery({ text: instruction, lang: responseLang, model: expModel, maxOutputTokens: expandMaxOutput }),
       );
       if (!exp.ok && exp.kind === 'unauthorized') {
         return finish('denied', this.unauthorizedReason(), { targetMessageId: primaryTarget?.id ?? null, responseLang });
       }
-      if (exp.ok) {
-        expandedTerms = exp.output.terms;
-        totalCostMicros += exp.costMicros;
-        requestAdmitted = true;
-      } else if (exp.kind === 'llm_error') {
-        totalCostMicros += exp.costMicros;
-        if (exp.possiblyBilled) requestAdmitted = true;
-      }
+      if (exp.ok) expandedTerms = exp.output.terms;
     }
 
     // 5. Selective context retrieval (isolated to chatId, capped by token budget, traceable).
@@ -605,9 +624,19 @@ export class SinoBridgeEngine {
       instruction,
       target: primaryTarget,
       extraTargets: targets.slice(1),
-      priorSourceIds,
-      expandedTerms,
+      priorSourceIds: privateIce && intent === 'ask' && !msg.quoted ? [] : priorSourceIds,
+      expandedTerms, memoryScope, readable, groupIds: groups, iceId: this.config.iceId,
     });
+    const evidenceAuthorized = async () => {
+      if (!await this.auth.isChatAuthorized(msg.chatId)) return false;
+      if (privateIce) {
+        const origins = groups.filter(group => ctx.sourceIds.some(id => this.store.getMessage(id)?.chatId === group));
+        const confirmed = await Promise.all(origins.map(id => this.auth.confirmIceGroup(id)));
+        if (confirmed.includes(false)) return false;
+      }
+      const current = this.auth.evidence(msg.chatId, privateIce, groups);
+      return ctx.sourceIds.every(id => { const source = this.store.getMessage(id); return source && current(source); });
+    };
     const requesterName =
       msg.senderName ??
       requesterProfile?.displayName ??
@@ -620,21 +649,19 @@ export class SinoBridgeEngine {
       PROMPT_OVERHEAD_TOKENS +
       ctx.estimatedTokens +
       estimateTokens(instruction) +
-      estimateTokens(primaryTarget === null ? triggerMessage.quotedText : null);
-    let respondMaxOutput = effectiveMaxOutputTokens('respond', this.config.llm.maxOutputTokens, this.config.llm.thinkingLevel, { model });
+      estimateTokens(primaryTarget === null ? safeFallback : null);
+    let respondMaxOutput = effectiveMaxOutputTokens('respond', this.config.llm.maxOutputTokens, null, { model });
 
+    const startedAt = this.clock.now();
     let finalOut: RespondOutput | null = null;
     for (let attempt = 1; attempt <= LLM_MAX_ATTEMPTS; attempt++) {
-      const step = await this.callAuthorizedLlm(
-        msg.chatId,
+      const step = await callPaid(this.budget, this.clock, evidenceAuthorized, work,
         {
           task: 'respond',
           model,
           passive: false,
-          continuation: requestAdmitted || attempt > 1,
           estimate: { inputTokens: estimatedInput, outputTokens: respondMaxOutput },
           ref: `req:${requestId}#${attempt}`,
-          now: this.clock.now(),
         },
         () =>
           this.llm.respond({
@@ -647,16 +674,16 @@ export class SinoBridgeEngine {
             requesterName,
             target: primaryTarget,
             ...(targets.length > 1 ? { targets } : {}),
-            quotedFallbackText: primaryTarget === null ? triggerMessage.quotedText : null,
+            quotedFallbackText: primaryTarget === null ? safeFallback : null,
             targetUnavailable,
-            context: ctx.messages,
+            context: ctx.messages, memory: ctx.memory, groupNames: ctx.groupNames, icePrivate: privateIce,
             model,
             maxOutputTokens: respondMaxOutput,
           }),
       );
 
       if (!step.ok) {
-        const meta = { targetMessageId: primaryTarget?.id ?? null, responseLang, sources: ctx.sourceIds, model, costMicros: totalCostMicros };
+        const meta = { targetMessageId: primaryTarget?.id ?? null, responseLang, sources: ctx.sourceIds, model, costMicros: work.costMicros };
         if (step.kind === 'unauthorized') return finish('denied', this.unauthorizedReason(), meta);
         if (step.kind === 'config_error') return finish('failed', step.reason, meta);
         if (step.kind === 'budget_denied') {
@@ -664,18 +691,14 @@ export class SinoBridgeEngine {
           return finish('denied', step.reason, meta);
         }
 
-        requestAdmitted = true;
-        totalCostMicros += step.costMicros;
         this.log.warn('request.llm_error', { requestId, attempt, retryable: step.retryable, possiblyBilled: step.possiblyBilled, error: step.error });
         if (!step.retryable || attempt === LLM_MAX_ATTEMPTS) {
           await this.sendAndStoreReply(msg.chatId, errorReply(responseLang), msg.messageId);
-          return finish('failed', step.error, { ...meta, costMicros: totalCostMicros });
+          return finish('failed', step.error, { ...meta, costMicros: work.costMicros });
         }
         continue;
       }
 
-      requestAdmitted = true;
-      totalCostMicros += step.costMicros;
       if (step.output.truncated) {
         this.log.warn('request.response_truncated', { requestId, chatId: msg.chatId, attempt, maxOutputTokens: respondMaxOutput });
         if (attempt < LLM_MAX_ATTEMPTS && respondMaxOutput < 8192) {
@@ -687,11 +710,11 @@ export class SinoBridgeEngine {
       break;
     }
 
-    if (!finalOut) return finish('failed', 'exhausted_attempts', { targetMessageId: primaryTarget?.id ?? null, responseLang, costMicros: totalCostMicros });
+    if (!finalOut) return finish('failed', 'exhausted_attempts', { targetMessageId: primaryTarget?.id ?? null, responseLang, costMicros: work.costMicros });
 
     const finalText = finalOut.truncated ? `${finalOut.text}${truncatedNotice(responseLang)}` : finalOut.text;
     const outcome = await this.finishWithReply({
-      requestId,
+      activate, evidenceAuthorized, requestId,
       chatId: msg.chatId,
       replyToWaId: msg.messageId,
       text: finalText,
@@ -700,7 +723,7 @@ export class SinoBridgeEngine {
       responseLang,
       sources: ctx.sourceIds,
       model,
-      costMicros: totalCostMicros,
+      costMicros: work.costMicros,
     });
     if (outcome.status === 'replied') {
       this.log.info('request.replied', {
@@ -710,8 +733,10 @@ export class SinoBridgeEngine {
         responseLang,
         targetCount: targets.length,
         sourceCount: ctx.sourceIds.length,
+        ...finalOut.usage,
+        latencyMs: this.clock.now() - startedAt,
         truncated: finalOut.truncated === true,
-        costMicros: totalCostMicros,
+        costMicros: work.costMicros,
         reply: finalText,
       });
     }
@@ -723,6 +748,8 @@ export class SinoBridgeEngine {
   }
 
   private async finishWithReply(input: {
+    activate?: string;
+    evidenceAuthorized?: () => Promise<boolean>;
     requestId: number;
     chatId: string;
     replyToWaId: string;
@@ -734,7 +761,7 @@ export class SinoBridgeEngine {
     model?: string;
     costMicros: number;
   }): Promise<MessageOutcome> {
-    const sent = await this.sendAndStoreReply(input.chatId, input.text, input.replyToWaId);
+    const sent = await this.sendAndStoreReply(input.chatId, input.text, input.replyToWaId, input.evidenceAuthorized);
     const base = {
       targetMessageId: input.targetMessageId,
       responseLang: input.responseLang,
@@ -748,7 +775,11 @@ export class SinoBridgeEngine {
       this.store.finishRequest(input.requestId, { status, reason, ...base }, this.clock.now());
       return { status, requestId: input.requestId, reason };
     }
-    this.store.finishRequest(input.requestId, { status: 'done', reason: input.reason, responseMessageId: sent.id, ...base }, this.clock.now());
+    transaction(this.store.db, () => {
+      this.store.finishRequest(input.requestId, { status: 'done', reason: input.reason, responseMessageId: sent.id, ...base }, this.clock.now());
+      if (input.activate) this.store.activateMemory(input.activate, input.chatId, Math.max(1, this.config.retrieval.recentMessages), input.sources);
+    });
+    if (input.activate) this.memory.wake(input.activate);
     return {
       status: 'replied',
       requestId: input.requestId,
@@ -757,50 +788,6 @@ export class SinoBridgeEngine {
       sources: input.sources,
       costMicros: input.costMicros,
     };
-  }
-
-  /** Centralized Gemini call boundary: enforces chat authorization and preventive budget control. */
-  private async callAuthorizedLlm<T extends { usage: TokenUsage }>(
-    chatId: string,
-    reserveInput: ReserveInput,
-    invoke: () => Promise<T>,
-  ): Promise<
-    | { ok: true; output: T; costMicros: number }
-    | { ok: false; kind: 'unauthorized' }
-    | { ok: false; kind: 'budget_denied'; reason: BudgetDenyReason }
-    | { ok: false; kind: 'config_error'; reason: string }
-    | { ok: false; kind: 'llm_error'; error: string; retryable: boolean; possiblyBilled: boolean; costMicros: number }
-  > {
-    if (!(await this.auth.isChatAuthorized(chatId))) return { ok: false, kind: 'unauthorized' };
-
-    let reservation;
-    try {
-      reservation = this.budget.reserve(reserveInput);
-    } catch (err) {
-      return { ok: false, kind: 'config_error', reason: err instanceof Error ? err.message : 'pricing_error' };
-    }
-    if (!reservation.ok) return { ok: false, kind: 'budget_denied', reason: reservation.reason };
-
-    try {
-      const output = await invoke();
-      const settled = this.budget.settle(reservation.id, reserveInput.model, output.usage, this.clock.now());
-      if (settled.monthlyAlertTriggered) await this.notifyAdminsMonthlyAlert(settled.snapshot);
-      return { ok: true, output, costMicros: settled.actualMicros };
-    } catch (err) {
-      const llmErr = err instanceof LlmError ? err : null;
-      const possiblyBilled = llmErr ? llmErr.possiblyBilled : true;
-      const retryable = llmErr ? llmErr.retryable : false;
-      let costMicros = 0;
-
-      if (possiblyBilled) {
-        const settled = this.budget.settleUnknown(reservation.id, this.clock.now());
-        costMicros = settled.actualMicros;
-        if (settled.monthlyAlertTriggered) await this.notifyAdminsMonthlyAlert(settled.snapshot);
-      } else {
-        this.budget.release(reservation.id, this.clock.now());
-      }
-      return { ok: false, kind: 'llm_error', error: err instanceof Error ? err.message : 'llm_error', retryable, possiblyBilled, costMicros };
-    }
   }
 
   private resolveTarget(chatId: string, trigger: StoredMessage, senderId: string, ref: TargetRef): StoredMessage | null {
@@ -815,8 +802,9 @@ export class SinoBridgeEngine {
     chatId: string,
     text: string,
     replyToWaId?: string,
+    authorized = () => this.auth.isChatAuthorized(chatId),
   ): Promise<{ status: 'sent'; id: number | null; waId: string } | { status: 'unauthorized' } | { status: 'send_failed'; error: string }> {
-    if (!(await this.auth.isChatAuthorized(chatId))) return { status: 'unauthorized' };
+    if (!await authorized()) return { status: 'unauthorized' };
     let sent: { waId: string; suppressed?: boolean };
     try {
       sent = await this.wa.sendMessage(chatId, text, replyToWaId ? { replyToWaId } : undefined);
@@ -854,24 +842,10 @@ export class SinoBridgeEngine {
 
   private async maybeSendBudgetNotice(chatId: string, lang: Lang, reason: BudgetDenyReason, replyToWaId: string): Promise<void> {
     const snap = this.budget.snapshot(this.clock.now());
-    const period = reason === 'monthly_limit' ? snap.month : snap.day;
+    const period = snap.month;
     const key = `budget_notice:${chatId}:${reason}:${period}`;
     if (this.store.getKv(key) !== null) return;
-    const sent = await this.sendAndStoreReply(chatId, budgetExceededReply(lang, reason), replyToWaId);
+    const sent = await this.sendAndStoreReply(chatId, budgetExceededReply(lang), replyToWaId);
     if (sent.status === 'sent') this.store.setKvOnce(key, '1', this.clock.now());
-  }
-
-  private async notifyAdminsMonthlyAlert(snap: BudgetSnapshot): Promise<void> {
-    const msg = monthlyAlertMessage(snap, this.config.botName);
-    this.log.warn('budget.monthly_alert', { month: snap.month, monthSpentMicros: snap.monthSpentMicros });
-    if (!this.auth.isConnected()) return;
-    for (const admin of this.config.admins) {
-      const jid = admin.includes('@') ? admin : phoneJid(admin);
-      try {
-        await this.wa.sendMessage(jid, msg);
-      } catch (err) {
-        this.log.warn('budget.alert_send_failed', { admin: jid, error: err instanceof Error ? err.message : String(err) });
-      }
-    }
   }
 }

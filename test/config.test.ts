@@ -3,16 +3,13 @@ import { describe, it } from 'node:test';
 import { ConfigError, defaultDataDir, loadConfig } from '../src/config.ts';
 
 describe('config', () => {
-  it('applies consolidated defaults (budget $2/$15/$20, dmLang pt, leave, rejectCalls)', () => {
+  it('applies consolidated defaults (billing timezone, dmLang pt, leave, rejectCalls)', () => {
     const cfg = loadConfig({}, 'linux', '/home/alice');
     assert.equal(cfg.botName, 'ICEstente');
     assert.equal(cfg.dmLang, 'pt');
     assert.equal(cfg.unauthorizedGroupAction, 'leave');
     assert.equal(cfg.rejectCalls, true);
     assert.equal(cfg.logMessageContent, false);
-    assert.equal(cfg.budget.dailyLimitUsd, 2);
-    assert.equal(cfg.budget.monthlyAlertUsd, 15);
-    assert.equal(cfg.budget.monthlyLimitUsd, 20);
     assert.equal(cfg.budget.timeZone, 'America/Los_Angeles');
     assert.equal(cfg.dataDir, '/home/alice/.local/share/sinobridge');
     assert.equal(cfg.dbPath, '/home/alice/.local/share/sinobridge/sinobridge.db');
@@ -32,13 +29,13 @@ describe('config', () => {
     assert.equal(defaultDataDir({}, 'darwin', '/Users/u'), '/Users/u/Library/Application Support/SinoBridge');
   });
 
-  it('parses phone numbers, LIDs, single-model fallback, and thinkingLevel', () => {
+  it('parses phone numbers, LIDs, single-model fallback, and the authorized ICE identity', () => {
     const cfg = loadConfig(
       {
         AUTHORIZED_NUMBERS: '+55 (11) 99999-1111, 123456789@lid',
         GEMINI_API_KEY: 'dummy-not-stored',
         GEMINI_MODEL_SMART: 'gemini-4-hydrogen',
-        GEMINI_THINKING_LEVEL: 'medium',
+        ICE_ID: '123456789@lid',
       },
       'linux',
       '/tmp',
@@ -50,7 +47,7 @@ describe('config', () => {
     assert.equal(cfg.llm.models.respond, 'gemini-4-hydrogen');
     assert.equal(cfg.llm.models.transcribe, 'gemini-4-hydrogen');
     assert.equal(cfg.llm.models.expand, 'gemini-4-hydrogen');
-    assert.equal(cfg.llm.thinkingLevel, 'medium');
+    assert.equal(cfg.iceId, '123456789@lid');
     // Secret value itself must never appear in serialized config.
     assert.equal(JSON.stringify(cfg).includes('dummy-not-stored'), false);
   });
@@ -61,7 +58,7 @@ describe('config', () => {
         loadConfig({
           AUTHORIZED_NUMBERS: '5511999991111',
           ADMIN_NUMBERS: '5511888887777',
-          BUDGET_MONTHLY_ALERT_USD: '25',
+          ICE_ID: '5511000000000',
           BUDGET_MONTHLY_LIMIT_USD: '20',
           TIMEZONE: 'Mars/Olympus',
           GEMINI_PRICING_JSON: '{"bad":{"input":-1,"output":"x"}}',

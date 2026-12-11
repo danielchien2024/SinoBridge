@@ -13,6 +13,7 @@
     "test": "node --test \"test/**/*.test.ts\"",
     "typecheck": "tsc --noEmit",
     "eval:models": "node src/cli/eval.ts --list-models",
+    "eval:memory": "node src/cli/eval-memory.ts",
     "eval": "node src/cli/eval.ts",
     "try": "node src/cli/try.ts"
   },
