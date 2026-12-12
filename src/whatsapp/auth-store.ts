@@ -30,6 +30,7 @@ const SCHEMA_SQL = `
 `;
 
 export interface SqliteAuthHandle {
+  readonly db: DatabaseSync;
   state: AuthenticationState;
   saveCreds(): Promise<void>;
   /** Clears both credentials and all signal keys (used for explicit --reset-session). */
@@ -48,7 +49,7 @@ function reviveKeyValue<T extends keyof SignalDataTypeMap>(type: T, raw: string)
 /**
  * Baileys v7 authentication state backed by Node's built-in `node:sqlite` (WAL mode).
  * - Zero native addons (no `better-sqlite3` or `sqlite3` compilation required).
- * - Dedicated SQLite file (`wa-session.db`), isolated from message memory and backups.
+ * - Dedicated SQLite file (`wa-session.db`), separate from message memory.
  * - Atomic `BEGIN IMMEDIATE` writes across all key categories (including `lid-mapping`,
  *   `device-list`, `tctoken`, and `message-secret`).
  * - Implements `list`, `listIds`, and `clear` per the Baileys 7.2.0 SignalKeyStore contract.
@@ -130,6 +131,7 @@ export function createSqliteAuthState(dbPath: string): SqliteAuthHandle {
   };
 
   return {
+    db,
     state: { creds, keys },
     async saveCreds() {
       upsertCreds.run(CREDS_KEY, JSON.stringify(creds, BufferJSON.replacer));

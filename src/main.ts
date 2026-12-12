@@ -5,6 +5,7 @@ import { SinoBridgeEngine } from './app/engine.ts';
 import { LlmError, systemClock, type LlmPort } from './app/ports.ts';
 import { BudgetLedger } from './budget/ledger.ts';
 import { loadConfig } from './config.ts';
+import { managedConfig, supervise } from './ops/managed.ts';
 import { openDatabase } from './memory/database.ts';
 import { Store } from './memory/store.ts';
 import { createLogger } from './ops/logger.ts';
@@ -21,6 +22,7 @@ function createDisabledLlm(): LlmPort {
  * Application entry point.
  * Flags:
  *   --shadow         Force WA_SHADOW_MODE=true (suppresses all outgoing messages)
+ *   --managed        Run the protected systemd deployment with a pre-paired session
  *   --reset-session  Clear saved WhatsApp session in wa-session.db before connecting
  */
 async function main(): Promise<void> {
@@ -28,10 +30,9 @@ async function main(): Promise<void> {
   const forceShadow = process.argv.includes('--shadow');
   const resetSession = process.argv.includes('--reset-session');
 
-  const config = loadConfig({
-    ...process.env,
-    ...(forceShadow ? { WA_SHADOW_MODE: 'true' } : {}),
-  });
+  const managed = process.argv.includes('--managed');
+  if (managed && resetSession) throw new Error('Session reset disabled under systemd');
+  const config = managed ? managedConfig(process.env) : loadConfig(forceShadow ? { ...process.env, WA_SHADOW_MODE: 'true' } : process.env);
 
   const log = createLogger({ level: config.logLevel, logMessageContent: config.logMessageContent });
   if (config.authorizers.size === 0) {
@@ -58,7 +59,10 @@ async function main(): Promise<void> {
     log.warn('startup.no_gemini_key', { hint: 'Running without GEMINI_API_KEY (audio transcription and AI replies disabled).' });
   }
 
-  const wa = new BaileysAdapter({ config, store, log, clock: systemClock, authHandle });
+  const wa = new BaileysAdapter({
+    config, store, log, clock: systemClock, authHandle,
+    onQr: managed ? () => log.error('wa.pairing_required') : undefined,
+  });
   const engine = new SinoBridgeEngine({ store, wa, llm, budget, config, clock: systemClock, log });
 
   wa.bindHooks({
@@ -84,6 +88,7 @@ async function main(): Promise<void> {
     sessionDbPath: config.wa.sessionDbPath,
   });
 
+  const stopSupervisor = managed ? supervise(config, wa, db, authHandle.db, budget.db, log) : undefined;
   const SHUTDOWN_TIMEOUT_MS = 10_000;
   let shuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {
@@ -96,6 +101,7 @@ async function main(): Promise<void> {
     let timer: ReturnType<typeof setTimeout> | null = null;
     try {
       const drain = async (): Promise<'done'> => {
+        await stopSupervisor?.();
         await wa.waitForInFlight();
         await engine.flushBatches();
         await wa.waitForInFlight();

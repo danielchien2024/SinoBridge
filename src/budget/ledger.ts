@@ -35,7 +35,7 @@ type ReserveResult =
   | { ok: false; reason: BudgetDenyReason };
 
 export class BudgetLedger {
-  private readonly db: DatabaseSync;
+  readonly db: DatabaseSync;
   private readonly pricing: PriceTable;
 
   constructor(file: string, pricing: PriceTable = PRICING) {
