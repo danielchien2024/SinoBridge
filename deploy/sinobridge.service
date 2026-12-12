@@ -1,5 +1,5 @@
 [Unit]
-Description=SinoBridge (shadow)
+Description=SinoBridge
 Wants=network-online.target
 After=network-online.target
 StartLimitIntervalSec=0
@@ -13,7 +13,7 @@ StateDirectoryMode=0700
 RuntimeDirectoryMode=0700
 UMask=0077
 LogNamespace=sinobridge
-ExecStart=/opt/sinobridge/current/node/bin/node --dns-result-order=ipv6first /opt/sinobridge/current/src/main.ts --managed --shadow
+ExecStart=/opt/sinobridge/current/node/bin/node --dns-result-order=ipv6first /opt/sinobridge/current/src/main.ts --managed
 Restart=always
 RestartSec=30s
 TimeoutStopSec=25s

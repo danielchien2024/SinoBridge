@@ -243,6 +243,30 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
     );
   });
 
+  it('resumes a paired session without requesting a code from a transferred pairing number', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const db = openDatabase(':memory:');
+    const authHandle = createSqliteAuthState(':memory:');
+    const socket = new FakeBaileysSocket();
+    authHandle.state.creds.me = socket.user;
+    const wa = new BaileysAdapter({
+      config: makeTestConfig({ WA_PAIRING_NUMBER: '5511900000000' }),
+      store: new Store(db), log: new FakeLogSink().logger, authHandle,
+      fetchVersion: async () => [2, 3000, 1], socketFactory: () => socket,
+      onPairingCode: () => assert.fail('unexpected pairing'),
+    });
+    try {
+      await wa.start();
+      t.mock.timers.tick(3000);
+      assert.equal(wa.getPhase(), 'connecting');
+      assert.equal(socket.pairingRequestedFor, null);
+    } finally {
+      await wa.stop();
+      authHandle.close();
+      db.close();
+    }
+  });
+
   it('runs BaileysAdapter in shadow mode end-to-end: 0 outgoing WA messages, LID auth, passive audio, call rejection, offline catch-up & loggedOut halt', async () => {
     const clock = new FakeClock('2026-12-09T15:00:00Z');
     const db = openDatabase(':memory:');

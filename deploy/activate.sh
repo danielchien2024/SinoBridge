@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
-# Explicit shadow activation, including upgrades and rollbacks. Never replace data.
+# Preview settings by default. Only --start switches versions and connects WhatsApp.
 set -euo pipefail
 release=${1:?Supply an installed commit SHA}
-[[ $release =~ ^[0-9a-f]{40}$ && ${2:-} == --shadow && $EUID != 0 ]] || exit 2
+[[ $release =~ ^[0-9a-f]{40}$ && $# -le 2 && ( $# == 1 || $2 == --start ) && $EUID != 0 ]] || exit 2
 base=/opt/sinobridge
 app="$base/releases/$release"
-sudo test -r /etc/sinobridge/.env
-sudo test -x "$app/node/bin/node"
+sudo -u sinobridge env STATE_DIRECTORY=/var/lib/sinobridge RUNTIME_DIRECTORY=/run/sinobridge \
+  "$app/node/bin/node" "$app/src/ops/managed.ts"
+if [[ $# == 1 ]]; then
+  echo 'Preview only. Use --start to activate these settings.'
+  exit 0
+fi
 for unit in sinobridge-maintenance.timer sinobridge-maintenance.service sinobridge.service; do
   if [[ -f /etc/systemd/system/$unit ]]; then
     sudo systemctl stop "$unit"

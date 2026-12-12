@@ -344,7 +344,7 @@ export class BaileysAdapter implements WhatsAppPort {
       this.attachEvents(sock);
 
       // Pairing-code flow for headless setup (when WA_PAIRING_NUMBER is configured and unregistered).
-      if (this.config.wa.pairingNumber && !this.auth.state.creds.registered && !this.pairingRequested) {
+      if (this.config.wa.pairingNumber && !this.auth.state.creds.me?.id && !this.auth.state.creds.registered && !this.pairingRequested) {
         this.pairingRequested = true;
         this.pairingTimer = setTimeout(() => {
           this.pairingTimer = null;

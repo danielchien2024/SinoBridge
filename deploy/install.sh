@@ -7,7 +7,15 @@ release=${1:?Supply the full git commit SHA}
 target="/opt/sinobridge/releases/$release"
 [[ ! -e $target && ! -e node ]] || { echo 'Use a new release directory.' >&2; exit 1; }
 
-curl -6fsSL --retry 3 -o node.tar.xz https://nodejs.org/dist/v26.14.0/node-v26.14.0-linux-x64.tar.xz
+# Give transient peaks (including npm ci) room on the existing disk of the e2-micro.
+if [[ ! -e /sinobridge.swap && $(wc -l < /proc/swaps) == 1 ]]; then
+  sudo mkswap --size 1GiB --file /sinobridge.swap
+  sudo chmod 0600 /sinobridge.swap
+  sudo swapon /sinobridge.swap
+  echo '/sinobridge.swap none swap sw,nofail 0 0' | sudo tee -a /etc/fstab >/dev/null
+fi
+
+curl -fsSL --retry 3 -o node.tar.xz https://nodejs.org/dist/v26.14.0/node-v26.14.0-linux-x64.tar.xz
 echo '9d71dc178e15eb59247e7acfc863b1ad501d0c8feffbec81ff775d43cfb0e8f1  node.tar.xz' | sha256sum -c -
 mkdir node
 tar -xJf node.tar.xz --strip-components=1 -C node

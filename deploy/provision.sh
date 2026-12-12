@@ -28,8 +28,8 @@ gc compute firewall-rules create sinobridge-iap --network=sinobridge --direction
 gc iam service-accounts create sinobridge
 gc storage buckets create "$bucket" --location="$region" --default-storage-class=STANDARD \
   --public-access-prevention --uniform-bucket-level-access --soft-delete-duration=0 --lifecycle-file=lifecycle.json
-gc storage buckets add-iam-policy-binding "$bucket" --member="serviceAccount:$sa" --role=roles/storage.objectCreator
-gc projects add-iam-policy-binding "$project" --member="serviceAccount:$sa" --role=roles/monitoring.metricWriter --condition=None
+gc storage buckets add-iam-policy-binding "$bucket" --member="serviceAccount:$sa" --role=roles/storage.objectCreator --format=none
+gc projects add-iam-policy-binding "$project" --member="serviceAccount:$sa" --role=roles/monitoring.metricWriter --condition=None --format=none
 gc compute instances create sinobridge --zone="$zone" --machine-type=e2-micro \
   --image-project=debian-cloud --image-family=debian-13 --boot-disk-type=pd-standard --boot-disk-size=30GB \
   --no-boot-disk-auto-delete --deletion-protection --shielded-secure-boot \

@@ -27,12 +27,12 @@ function createDisabledLlm(): LlmPort {
  */
 async function main(): Promise<void> {
   if (existsSync('.env')) process.loadEnvFile();
-  const forceShadow = process.argv.includes('--shadow');
+  if (process.argv.includes('--shadow')) process.env.WA_SHADOW_MODE = 'true';
   const resetSession = process.argv.includes('--reset-session');
 
   const managed = process.argv.includes('--managed');
   if (managed && resetSession) throw new Error('Session reset disabled under systemd');
-  const config = managed ? managedConfig(process.env) : loadConfig(forceShadow ? { ...process.env, WA_SHADOW_MODE: 'true' } : process.env);
+  const config = managed ? managedConfig(process.env) : loadConfig();
 
   const log = createLogger({ level: config.logLevel, logMessageContent: config.logMessageContent });
   if (config.authorizers.size === 0) {
@@ -59,9 +59,10 @@ async function main(): Promise<void> {
     log.warn('startup.no_gemini_key', { hint: 'Running without GEMINI_API_KEY (audio transcription and AI replies disabled).' });
   }
 
+  const pairingRequired = managed ? () => log.error('wa.pairing_required') : undefined;
   const wa = new BaileysAdapter({
     config, store, log, clock: systemClock, authHandle,
-    onQr: managed ? () => log.error('wa.pairing_required') : undefined,
+    onQr: pairingRequired, onPairingCode: pairingRequired,
   });
   const engine = new SinoBridgeEngine({ store, wa, llm, budget, config, clock: systemClock, log });
 

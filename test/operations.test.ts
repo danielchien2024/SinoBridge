@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -68,13 +68,26 @@ it('publishes a complete snapshot only once per pending upload and drains on sto
     const config = managedConfig({ STATE_DIRECTORY: dir, RUNTIME_DIRECTORY: dir,
       AUTHORIZED_NUMBERS: '123456789@lid', ICE_ID: '123456789@lid', GEMINI_API_KEY: 'fake' });
     const sink = new FakeLogSink();
-    const stop = supervise(config, new FakeWhatsApp(), live.db, live.session.db, live.ledger.db, sink.logger);
-    process.emit('SIGHUP');
-    process.emit('SIGHUP');
-    await stop();
-    assert.equal(verifyState(path.join(dir, 'snapshot.ready'))[0]!.micros, 900);
-    assert.equal(sink.entries().filter(e => e.event === 'backup.ready').length, 1);
+    const restart = () => {
+      const stop = supervise(config, new FakeWhatsApp(), live.db, live.session.db, live.ledger.db, sink.logger);
+      return stop();
+    };
+    const ready = path.join(dir, 'snapshot.ready');
+    const last = path.join(dir, 'last-backup');
+    await restart();
+    assert.equal(verifyState(ready)[0]!.micros, 900);
     assert.equal(readFileSync(path.join(dir, 'heartbeat'), 'utf8'), 'connected');
+    await restart(); // The previous upload is still pending.
+    assert.equal(sink.entries().filter(e => e.event === 'backup.ready').length, 1);
+    assert.equal(sink.entries().some(e => e.event === 'backup.failed'), false);
+    writeFileSync(last, '');
+    renameSync(ready, path.join(dir, 'uploaded'));
+    await restart();
+    assert.equal(existsSync(ready), false);
+    utimesSync(last, 1, 1);
+    await restart();
+    assert.equal(verifyState(ready)[0]!.micros, 900);
+    assert.equal(sink.entries().filter(e => e.event === 'backup.ready').length, 2);
   } finally {
     if (previous === undefined) delete process.env.RUNTIME_DIRECTORY;
     else process.env.RUNTIME_DIRECTORY = previous;
@@ -107,7 +120,7 @@ it('exports normal or clean conversational state without resetting sources or do
   originalDb.close();
 });
 
-it('requires state, ICE and Gemini for a protected service and overrides unsafe transferred settings', async t => {
+it('keeps the systemd state directory and honors the same application settings as a local run', async t => {
   const dir = workspace(t);
   const env = { STATE_DIRECTORY: dir, RUNTIME_DIRECTORY: dir, DATA_DIR: '/unused', AUTHORIZED_NUMBERS: '123456789@lid',
     ICE_ID: '123456789@lid', GEMINI_API_KEY: 'fake', WA_SHADOW_MODE: 'false', LOG_MESSAGE_CONTENT: 'true',
@@ -116,11 +129,17 @@ it('requires state, ICE and Gemini for a protected service and overrides unsafe 
   assert.throws(() => managedConfig({ ...env, ICE_ID: '' }), /Missing/);
   (await fixture(dir)).close();
   const cfg = managedConfig(env);
-  assert.equal(cfg.wa.shadowMode, true);
-  assert.equal(cfg.wa.pairingNumber, null);
-  assert.equal(cfg.logMessageContent, false);
-  assert.equal(cfg.rejectCalls, false);
-  assert.equal(cfg.unauthorizedGroupAction, 'ignore');
+  assert.equal(cfg.wa.shadowMode, false);
+  assert.equal(cfg.wa.pairingNumber, '123456789');
+  assert.equal(cfg.logMessageContent, true);
+  assert.equal(cfg.rejectCalls, true);
+  assert.equal(cfg.unauthorizedGroupAction, 'leave');
+  const trial = managedConfig({ ...env, WA_SHADOW_MODE: undefined, LOG_MESSAGE_CONTENT: 'false',
+    REJECT_CALLS: 'false', UNAUTHORIZED_GROUP_ACTION: 'ignore' });
+  assert.equal(trial.wa.shadowMode, true);
+  assert.equal(trial.logMessageContent, false);
+  assert.equal(trial.rejectCalls, false);
+  assert.equal(trial.unauthorizedGroupAction, 'ignore');
   assert.equal(cfg.dbPath, path.join(dir, 'sinobridge.db'));
   const auth = createSqliteAuthState(cfg.wa.sessionDbPath);
   await auth.resetSession();
