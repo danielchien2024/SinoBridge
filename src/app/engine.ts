@@ -456,7 +456,8 @@ export class SinoBridgeEngine {
     const triggerMessage = this.store.getMessage(triggerId);
     if (!triggerMessage) return finish('failed', 'trigger_missing');
 
-    const privateIce = msg.chatType === 'direct' && this.auth.isIce(msg.sender) && this.auth.isIce({ jid: msg.chatId });
+    const requesterIsIce = this.auth.isIce({ jid: senderId });
+    const privateIce = msg.chatType === 'direct' && requesterIsIce && this.auth.isIce({ jid: msg.chatId });
     const memoryScope = privateIce ? this.auth.iceMemoryScope : msg.chatType === 'group' ? msg.chatId : undefined;
     const activate = memoryScope && (privateIce || mentionsBot(msg, this.wa.getBotIdentity())) ? memoryScope : undefined;
     const isBatch = !!batchTargetIds?.length;
@@ -505,11 +506,12 @@ export class SinoBridgeEngine {
     const localOnly = !msg.quoted && (intent === 'transcribe' || intent === 'translate' || msg.isForwarded);
     const eligible = privateIce && !localOnly ? await this.auth.iceGroups() : [];
     const question = fold(queryText);
-    const named = eligible.filter(group => group.name && question.includes(fold(group.name)));
-    const groups = new Map((named.length ? named : eligible).map(g => [g.id, g.name ?? 'grupo sem nome']));
+    const named = eligible.filter(({ name }) => name &&
+      new RegExp(String.raw`(?<!\p{ID_Continue})${RegExp.escape(fold(name))}(?!\p{ID_Continue})`, 'u').test(question));
+    const groups = new Map((named.length === 1 ? named : eligible).map(g => [g.id, g.name ?? 'grupo sem nome']));
     const readable = this.auth.evidence(msg.chatId, privateIce, groups);
 
-    targets = targets.filter(readable);
+    targets = targets.filter(readable).map(m => this.auth.contextMessage(m));
     const targetUnavailable = (targetRef.kind === 'quoted' || targetRef.kind === 'previous') && !targets.some(m => m.id === single?.id);
     const safeFallback = targetUnavailable && !single ? this.quotedFallback(msg, intent) : null;
 
@@ -609,15 +611,16 @@ export class SinoBridgeEngine {
 
     const ctx = retrieveContext(this.store, this.config.retrieval, {
       triggerMessage, intent, targets, priorReply, notes, terms, expandedTerms, readable,
-      ice: privateIce && this.config.iceId ? { id: this.config.iceId, groups, named: named.length > 0 } : undefined,
+      ice: privateIce && this.config.iceId ? { id: this.config.iceId, groups, named: named.map(g => g.id) } : undefined,
     });
     const evidenceAuthorized = privateIce
       ? () => this.auth.canUseIceSources(msg.chatId, groups, ctx.sourceIds)
       : () => this.auth.isChatAuthorized(msg.chatId);
-    const requesterName =
+    const context = ctx.messages.map(m => this.auth.contextMessage(m));
+    const requesterName = requesterIsIce ? 'ICE' :
       msg.senderName ??
       requesterProfile?.displayName ??
-      ctx.messages.findLast((m) => m.senderId === senderId && m.senderName)?.senderName ??
+      context.findLast((m) => m.senderId === senderId && m.senderName)?.senderName ??
       null;
 
     // Generate response through centralized auth + budget boundary with bounded retries and truncation recovery.
@@ -644,7 +647,7 @@ export class SinoBridgeEngine {
           this.llm.respond({
             chatId: msg.chatId,
             chatType: msg.chatType,
-            chatName: msg.chatName ?? this.store.getChat(msg.chatId)?.name ?? null,
+            chatName: privateIce ? 'ICE' : msg.chatName ?? this.store.getChat(msg.chatId)?.name ?? null,
             intent,
             instruction,
             responseLang,
@@ -653,7 +656,7 @@ export class SinoBridgeEngine {
             ...(targets.length > 1 ? { targets } : {}),
             quotedFallbackText: safeFallback,
             targetUnavailable,
-            context: ctx.messages, memory: ctx.memory, groupNames: ctx.groupNames, icePrivate: privateIce,
+            context, memory: ctx.memory, groupNames: ctx.groupNames,
             model,
             maxOutputTokens: respondMaxOutput,
           }),

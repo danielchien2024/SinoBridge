@@ -77,6 +77,11 @@ export class AuthService {
     return resolved.jid === ice.jid || resolved.personId === ice.personId;
   }
 
+  /** Project the resolved author for the model without changing the stored WhatsApp name. */
+  contextMessage(message: StoredMessage): StoredMessage {
+    return !message.isBot && this.isIce({ jid: message.senderId }) ? { ...message, senderName: 'ICE' } : message;
+  }
+
   private async confirmIceGroup(chatId: string): Promise<boolean> {
     return !!this.config.iceId && await this.isChatAuthorized(chatId) && this.store.hasIcePresence(chatId, this.config.iceId);
   }

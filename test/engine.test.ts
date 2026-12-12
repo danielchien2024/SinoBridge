@@ -1584,6 +1584,57 @@ describe('Phase 4 contextual memory', () => {
     await engine.memory.idle();
   });
 
+  it('labels resolved ICE consistently for replies and consolidation without renaming a homonym or editing history', async () => {
+    const { engine, groupId, wa, llm, store } = setup({ ICE_ID: '5511999992222' });
+    wa.groups.set(groupId, [{ jid: ice }]);
+    const lid = '88777@lid';
+    await engine.onMessage(groupMsg(groupId, { messageId: 'mine', sender: { jid: lid }, senderName: 'Daniel', text: 'Daniel, confirme.' }));
+    engine.auth.registerIdentities([{ jid: lid, phone: '5511999992222' }]);
+    await engine.onMessage(groupMsg(groupId, { messageId: 'other', senderName: 'Daniel', text: 'Viajo amanhã.' }));
+    await engine.onMessage(groupMsg(groupId, { sender: { jid: ice }, senderName: 'Daniel', text: '@SinoBridge' }));
+    await engine.memory.idle();
+    const group = llm.respondCalls.at(-1)!;
+    assert.equal(group.requesterName, 'ICE');
+    assert.equal(group.chatName, 'Amigos BR-CN');
+    assert.equal(group.target?.senderName, 'Daniel');
+    assert.deepEqual(group.context.map(m => m.senderName), ['ICE', 'Daniel']);
+    assert.deepEqual(llm.consolidateCalls.at(-1)!.messages.map(m => m.senderName), ['ICE', 'Daniel', 'ICE']);
+
+    const alias = { senderName: 'Daniel', chatName: 'Daniel' };
+    await engine.onMessage(dm('query', 'Daniel 在群里说什么', alias));
+    await engine.memory.idle();
+    const query = llm.respondCalls.at(-1)!;
+    assert.equal(query.requesterName, 'ICE');
+    assert.equal(query.chatName, 'ICE');
+    assert.deepEqual(query.context.filter(m => m.chatId === groupId).map(m => m.senderName), ['ICE', 'Daniel', 'ICE']);
+    assert.equal(llm.consolidateCalls.at(-1)!.messages[0]!.senderName, 'ICE');
+    await engine.onMessage(dm('forward', 'Daniel, confirme.', { ...alias, isForwarded: true }));
+    await engine.memory.idle();
+    const forwarded = llm.respondCalls.at(-1)!.target!;
+    assert.equal(forwarded.senderName, 'ICE');
+    assert.equal(forwarded.isForwarded, true);
+    assert.equal(forwarded.text, 'Daniel, confirme.');
+    assert.equal(store.getMessageByWaId(groupId, 'mine')!.senderName, 'Daniel');
+    assert.equal(store.getMessageByWaId(ice, 'forward')!.senderName, 'Daniel');
+    assert.equal(store.getChat(ice)!.name, 'Daniel');
+  });
+
+  it('narrows group scope only for one complete, literal name', async () => {
+    const { engine, wa, llm } = setup({ ICE_ID: '5511999992222' });
+    const names = { 'one@g.us': 'a', 'two@g.us': 'Maré', 'three@g.us': 'Mare', 'four@g.us': 'C++' };
+    for (const [id, name] of Object.entries(names)) {
+      wa.groups.set(id, [{ jid: ice }]);
+      await engine.onMessage(groupMsg(id, { chatName: name, senderName: 'Daniel', text: 'Deborah confirmou.' }));
+    }
+    for (const text of ['Daniel 在群里说什么', 'DEBORAH 说什么', 'Daniel em Maré?', 'Daniel em C++ e Mare?']) {
+      await engine.onMessage(dm(text, text));
+      assert.deepEqual(llm.respondCalls.at(-1)!.groupNames, names, text);
+    }
+    await engine.onMessage(dm('exact', 'O que Daniel disse no grupo (C++)?'));
+    assert.deepEqual(llm.respondCalls.at(-1)!.groupNames, { 'four@g.us': 'C++' });
+    await engine.memory.idle();
+  });
+
   it('keeps homonyms attributable to their groups and respects a group named by ICE', async () => {
     const { engine, groupId, wa, llm } = setup({ ICE_ID: '5511999992222' });
     const second = 'second@g.us';
@@ -1594,7 +1645,7 @@ describe('Phase 4 contextual memory', () => {
     await engine.onMessage(dm('both', 'DEBORAH 说什么'));
     const both = llm.respondCalls.at(-1)!;
     assert.deepEqual(both.groupNames, { [groupId]: 'Maré', [second]: 'Lótus' });
-    assert.equal(both.icePrivate, true);
+    assert.equal(both.requesterName, 'ICE');
     await engine.onMessage(dm('one', 'O que Deborah disse no grupo Lotus?'));
     const one = llm.respondCalls.at(-1)!;
     assert.deepEqual(one.groupNames, { [second]: 'Lótus' });

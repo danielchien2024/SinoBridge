@@ -73,7 +73,6 @@ export interface ConsolidateInput {
 export interface RespondInput {
   memory?: readonly string[];
   groupNames?: Readonly<Record<string, string>>;
-  icePrivate?: boolean;
   chatId: string;
   chatType: ChatType;
   chatName: string | null;

@@ -16,7 +16,7 @@ export interface RetrievalInput {
   priorReply?: StoredMessage;
   notes?: readonly StoredNote[];
   terms: string[];
-  ice?: { id: string; groups: ReadonlyMap<string, string>; named: boolean };
+  ice?: { id: string; groups: ReadonlyMap<string, string>; named: readonly string[] };
   readable?: (m: StoredMessage) => boolean;
   expandedTerms?: readonly string[];
 }
@@ -77,7 +77,7 @@ export function retrieveContext(store: Store, cfg: RetrievalConfig, input: Retri
     for (const scope of ice.groups.keys()) {
       const visible = store.memory(scope)?.notes.filter(note => note.audience === ice.id) ?? [];
       const candidates = visible.map(note => ({ scope, note, relevant: matchesTopic(note.text, terms) }));
-      if (ice.named || candidates.some(n => n.relevant)) related.add(scope);
+      if (ice.named.includes(scope) || candidates.some(n => n.relevant)) related.add(scope);
       if (related.has(scope)) notes.push(...candidates);
     }
   }

@@ -58,7 +58,7 @@ export class MemoryWorker {
       if (messages.length && inputTokens + cost > config.retrieval.contextTokenBudget) break;
       inputTokens += cost;
       next = item.seq;
-      messages.push(item.message);
+      messages.push(auth.contextMessage(item.message));
     }
     if (!messages.length) {
       store.saveMemory(scope, state.cursor, state.wanted, state.notes);

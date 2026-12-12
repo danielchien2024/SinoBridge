@@ -143,6 +143,27 @@ describe('Phase 2 Gemini adapter & prompts (offline)', () => {
     assert.equal(calls.length, 3);
   });
 
+  it('formats the same local date and time in replies and memory across a UTC day boundary', async () => {
+    const base = buildRespondEvalCases()[0]!.input;
+    const message = { ...base.target!, timestamp: Date.parse('2026-12-12T02:10:18Z'), text: 'Viajo amanhã.' };
+    for (const [timeZone, expected] of [['America/Sao_Paulo', '2026-12-11 23:10'], ['Asia/Shanghai', '2026-12-12 10:10']] as const) {
+      const client: GeminiModelsClient = {
+        async generateContent({ contents }) {
+          if (typeof contents === 'string') {
+            assert.equal(JSON.parse(contents).messages[0].date, expected);
+            return fakeResponse('{"notes":null}');
+          }
+          assert.ok(JSON.stringify(contents).includes(expected));
+          return fakeResponse('ok');
+        },
+      };
+      const adapter = new GeminiLlmAdapter({ client, timeZone });
+      const options = { model: 'gemini-4-hydrogen', maxOutputTokens: 512 };
+      await adapter.respond({ ...base, ...options, target: message });
+      await adapter.consolidate({ ...options, scope: 'group', notes: [], messages: [message] });
+    }
+  });
+
   it('presents ICE as the requester of a forwarded audio or as a person named in the source text', () => {
     const cases = buildRespondEvalCases();
     const options = { model: 'gemini-4-hydrogen', maxOutputTokens: 512 };
@@ -162,8 +183,8 @@ describe('Phase 2 Gemini adapter & prompts (offline)', () => {
     const input = buildRespondEvalCases()[0]!.input;
     const original = input.target!;
     const prompt = buildRespondUserPrompt({
-      ...input, model: 'gemini-4-hydrogen', maxOutputTokens: 512, chatType: 'direct', icePrivate: true,
-      requesterName: 'Apelido', target: null, instruction: 'DEBORAH 说什么',
+      ...input, model: 'gemini-4-hydrogen', maxOutputTokens: 512, chatType: 'direct',
+      requesterName: 'ICE', target: null, instruction: 'DEBORAH 说什么',
       memory: ['[Maré #1] Entrega na sexta.'], groupNames: { a: 'Maré', b: 'Lótus' },
       context: [
         { ...original, id: 2, chatId: 'a', senderName: 'Deborah', text: 'Corrigindo, na segunda.' },
