@@ -1,61 +1,61 @@
 # SinoBridge
 
-**Intérprete conversacional bilíngue com memória contextual** (**português brasileiro ⇄ chinês simplificado**) para grupos comuns do WhatsApp (nome visível do assistente no WhatsApp: **`ICEstente`**). Ferramenta privada e de pequena escala voltada a comunicação objetiva e sem ruídos em grupos profissionais (despachantes aduaneiros, advogados, contadores, responsáveis técnicos) e grupos de amigos.
+O **ICEstente** interpreta conversas em português brasileiro e chinês simplificado no WhatsApp. Traduz, explica nuances, transcreve áudios e acompanha decisões, prazos e relações de trabalho. O nome visível é configurável.
 
-> [!IMPORTANT]
-> **A Fase 3 foi aprovada e integrada à `main`.** O adaptador Baileys v7 foi revalidado no WhatsApp em modo silencioso. A Fase 4 está implementada na branch de desenvolvimento, com validação offline e ensaios sintéticos no Gemini. O uso do Google Cloud depende da aprovação da Fase 5. [Roadmap](ROADMAP.md) · [Arquitetura](ARCHITECTURE.md)
+## Como usar
 
-## Como funciona
+Em um grupo autorizado, mencione o assistente, responda a uma mensagem dele ou use um comando. Uma menção isolada explica a mensagem citada ou procura a fala anterior de outro participante. As demais mensagens podem alimentar o contexto sem gerar respostas.
 
-- **Compreensão contextualizada por padrão:** ao mencionar o assistente isoladamente (`@ICEstente`), ele explica a mensagem citada ou a mensagem relevante anterior no idioma oposto ao conteúdo discutido (`pt-BR ⇄ zh-Hans`), considerando o histórico, nuances culturais e referências implícitas.
-- Quando ICE pede uma explicação de um recado dirigido a ele, o assistente fala diretamente com ele. Textos, áudios e encaminhamentos também podem citar ICE pelo nome, em caracteres latinos, sem uma @menção.
-- **Tradução e transcrição integrais sob demanda:** `/t`, `/翻译`, `/transcrever` ou instruções explícitas em linguagem natural.
-- **Perguntas sobre o histórico:** responde no idioma de quem perguntou, citando o contexto recuperado, sem inventar informações.
-- **Continuidade natural:** responder a uma mensagem do próprio bot continua o assunto com o contexto anterior.
-- **Encaminhamentos no privado (inclusive em lote):** mensagens e áudios encaminhados simultaneamente no privado por pessoas autorizadas são agrupados em janela curta (`FORWARD_BATCH_WINDOW_MS`) e explicados no idioma preferencial configurado (`DM_DEFAULT_LANG`, ex.: `zh` para o cliente principal).
-- **Áudios passivos:** compreende também áudios não direcionados ao bot, transcrevendo uma única vez e reutilizando o texto sem acumular arquivos de mídia.
-- **Silêncio padrão e recusa de chamadas:** nunca fala sem ser chamado (0 tokens interativos) e recusa/ignora ligações e videochamadas.
-- **Autorização por presença:** qualquer grupo com pelo menos uma pessoa autorizadora fica ativo para todos os membros; sem autorizador, o serviço é interrompido e o grupo é abandonado após confirmação.
+| Pedido | Exemplo |
+| --- | --- |
+| Traduzir | `/t 请确认发票金额` ou `/翻译` em resposta a um texto |
+| Explicar | `/e` ou `/解释` em resposta a um áudio |
+| Transcrever no idioma original | `/transcrever` ou `/转写` em resposta a um áudio |
+| Consultar o contexto | `/p Qual foi o prazo confirmado?` ou `/问 最后确认的日期是哪天？` |
+| Pedir uma reformulação | Responda ao assistente com “não entendi” ou “没听懂” |
 
-## Stack
+No privado, os autorizadores podem escrever, falar ou encaminhar mensagens sem menção. Um texto encaminhado sozinho pede tradução. Uma sequência de encaminhamentos próximos recebe uma explicação conjunta. Administradores usam `/status`, `/pausar` e `/retomar` no privado.
 
-| Camada | Escolha |
-|---|---|
-| Runtime | Node.js 26 LTS + TypeScript executado nativamente (sem build) |
-| WhatsApp (Fase 3) | Baileys v7 via `WhatsAppPort`, com Whatsmeow como Plano B |
-| IA (Fase 2) | Gemini API via `@google/genai` (`gemini-4-hydrogen`, respostas em LOW e consolidação em MEDIUM) |
-| Memória e busca | SQLite nativo (`node:sqlite`) + FTS5 bilíngue (suporte a termos chineses de 1+ caracteres) |
-| Orçamento | Uma reserva por chamada, sob um limite mensal compartilhado de US$ 10 para novos trabalhos |
-| Testes | `node:test` (100% offline com adaptadores simulados) |
-| Hospedagem (Fase 5) | Google Cloud (`e2-micro` Always Free em Linux) |
+**Só ICE pode consultar outros grupos no privado.** Uma pergunta como “帮我看看 Deborah 说什么” pode recuperar falas de Deborah nos grupos autorizados em que ICE está presente. Se houver dúvida sobre a pessoa ou o assunto, mencione o assistente junto à mensagem no grupo correspondente. Cada grupo recebe respostas com o contexto do próprio grupo.
 
-Detalhes em [ARCHITECTURE.md](ARCHITECTURE.md) e auditoria do projeto de referência em [docs/AUDITORIA_WISPBOT.md](docs/AUDITORIA_WISPBOT.md).
+## Preparação local
 
-## Memória pessoal de ICE
+Use Node.js 26 ou superior e execute os comandos na raiz do projeto. A instalação baixa as dependências. Os testes usam SQLite temporário e adaptadores simulados.
 
-A configuração opcional `ICE_ID` identifica ICE por um telefone ou LID já presente em `AUTHORIZED_NUMBERS`. Com esse vínculo, “帮我看看Deborah说什么” pode recuperar no privado a fala de Deborah, com autoria e data, em qualquer grupo autorizado com participação confirmada de ICE. Nas respostas e na consolidação, o Gemini identifica ICE pelo vínculo de identidade. O nome original no WhatsApp é preservado. Ambos os fluxos interpretam as datas no fuso de `TIMEZONE`. Com o campo vazio, cada conversa usa seu próprio contexto.
-
-A menção em grupo e a interação privada de ICE acionam a consolidação depois da resposta. O SQLite registra a origem de cada nota. Mensagens anteriores à primeira presença verificável continuam disponíveis no grupo de origem. O bot, o sandbox e a avaliação usam um único `budget.db` em `DATA_DIR`. Execute um desses processos pagos por vez. O primeiro uso importa os gastos do mês dos bancos anteriores e mantém seus registros originais. O ensaio pago `npm run eval:memory` usa apenas conversas sintéticas. [Método e medições](docs/FASE4_ENSAIO_MEMORIA.md)
-
-Uma correção recente confirmada tem precedência sobre a memória. O nome completo de um único grupo elegível restringe a consulta. Se persistir dúvida entre pessoas ou grupos, o assistente pede a ICE que o mencione junto à mensagem no grupo correspondente. O [roteiro de revalidação em modo sombra](ROADMAP.md#revalidação-em-modo-sombra) descreve as configurações, os efeitos reais e os casos de teste.
-
-## Desenvolvimento local
-
-```powershell
-if (!(Test-Path .env)) { Copy-Item .env.example .env }
-npm install
-npm run typecheck
+```sh
+npm ci
 npm test
-npm run start:shadow          # suprime respostas de texto, com conexão e custos reais
+npm run typecheck
 ```
 
-Por padrão, os dados locais ficam em `%LOCALAPPDATA%\SinoBridge` no Windows (fora do OneDrive) e `~/.local/share/sinobridge` no Linux.
+Crie `.env` a partir de [`.env.example`](.env.example) somente na primeira instalação. O ambiente do processo tem precedência. Mantenha as credenciais fora do Git e do armazenamento sincronizado.
 
-## Aviso
+- `AUTHORIZED_NUMBERS` aceita telefones com DDI ou LIDs separados por vírgulas. Confira os identificadores reconhecidos pelo WhatsApp. Uma lista vazia impede o atendimento e pode provocar saídas de grupos.
+- `ICE_ID` identifica uma única conta estável dessa lista. Vazio desativa a memória pessoal e as consultas entre grupos. `ADMIN_NUMBERS` restringe a administração a um subconjunto da lista. Vazio permite todos os autorizadores.
+- `GEMINI_API_KEY` habilita os recursos de IA. `TIMEZONE` define o horário das mensagens e das notas. `DM_DEFAULT_LANG` define o idioma de referência no privado (`pt` ou `zh`).
+- `AUDIO_TRANSCRIPTION` aceita `eager` para transcrever ao receber, `lazy` sob demanda ou `off`. O limite padrão é 600 segundos. `FORWARD_BATCH_WINDOW_MS` agrupa encaminhamentos por 2,5 segundos por padrão. Zero desativa o agrupamento temporal.
 
-O acesso a grupos comuns do WhatsApp utiliza clientes não oficiais (como Baileys), o que viola os Termos de Uso do WhatsApp e implica risco de banimento da conta. Use um número dedicado e informe os participantes do grupo.
+## Operação
 
-## Créditos e licença
+Use um número dedicado e informe os participantes sobre o armazenamento e o processamento pelo Gemini. A integração não oficial com Baileys envolve risco de bloqueio da conta.
 
-Referência arquitetural: [WispBot](https://github.com/najibelmokhtari/wispbot) (MIT, © 2026 Najib El Mokhtari) — veja [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-Repositório privado (`UNLICENSED`).
+1. Antes de conectar, confira `UNAUTHORIZED_GROUP_ACTION` e `REJECT_CALLS`. Por padrão o bot sai de grupos sem autorizador após reconfirmação e tenta recusar chamadas.
+2. Com autorização para operação real, use `npm run start:shadow`. No primeiro acesso, leia o QR do terminal com o WhatsApp ou configure `WA_PAIRING_NUMBER` para parear por código. Proteja o QR e o código como credenciais.
+3. Confira `shadowMode=true` em `startup.ready` e `wa.connected`. **A sombra suprime o envio de mensagens. Conexão, saídas de grupos, recusa de chamadas, gravações e custos continuam reais.** O limite mensal de US$ 10 controla novas admissões. Trabalhos já admitidos podem elevar o gasto acima desse valor.
+4. `npm start` respeita `WA_SHADOW_MODE`, cujo padrão é `true`. Use `false` somente quando o envio estiver aprovado. Encerre com Ctrl+C antes de reiniciar. Execute uma instância por diretório de dados.
+
+Os logs JSON omitem o conteúdo por padrão. Para inspeção local autorizada, `LOG_MESSAGE_CONTENT=true` inclui textos, respostas e transcrições. Desative após o teste. A opção `--reset-session` apaga o pareamento salvo e exige nova autenticação. Reserve-a para recuperação de uma sessão inválida.
+
+## Dados e continuidade
+
+`DATA_DIR` aponta para o diretório local. Os padrões são `%LOCALAPPDATA%\SinoBridge` no Windows, `$XDG_DATA_HOME/sinobridge` ou `~/.local/share/sinobridge` no Linux e `~/Library/Application Support/SinoBridge` no macOS.
+
+| Arquivo | Conteúdo a proteger |
+| --- | --- |
+| `sinobridge.db` | Conversas, transcrições, identidades, solicitações, notas e fontes |
+| `budget.db` | Histórico financeiro e reservas. Necessário para preservar o saldo ao reinstalar ou trocar de diretório |
+| `wa-session.db` | Credenciais e chaves do WhatsApp para reutilizar o pareamento |
+
+Faça cópias consistentes com o processo encerrado, incluindo arquivos auxiliares do SQLite que ainda existam. Proteja também o `.env`. **Antes da limpeza de desenvolvimento**, preserve os lançamentos financeiros detalhados dos bancos antigos conforme o [roteiro de conclusão](ROADMAP.md). A inicialização não importa saldos de outros arquivos.
+
+Consulte a [arquitetura](ARCHITECTURE.md) e os [critérios da Fase 4](ROADMAP.md). Projeto privado (`UNLICENSED`). Atribuição e licença do WispBot em [avisos de terceiros](THIRD_PARTY_NOTICES.md).
