@@ -8,7 +8,7 @@ import { fold } from '../domain/text.ts';
  * length (including 1–2 chars like 钱 / 合同), which a trigram index cannot.
  * Portuguese words are matched accent-insensitively with prefix queries
  * ("contrat"* matches contrato/contratos). Cross-language recall comes from
- * query expansion (terms in both languages), provided by a QueryExpander port.
+ * Gemini query expansion when group memory lacks a matching note.
  */
 
 const HAN_CHAR_G = /([\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff])/gu;

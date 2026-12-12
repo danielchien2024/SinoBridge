@@ -1,17 +1,19 @@
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
-import { migrate, openDatabase } from '../src/memory/database.ts';
-import { MIGRATIONS } from '../src/memory/migrations.ts';
+import { openDatabase } from '../src/memory/database.ts';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { retrieveContext } from '../src/memory/retrieval.ts';
 import { buildFtsQuery, extractTerms } from '../src/memory/search.ts';
 import { Store } from '../src/memory/store.ts';
 
 describe('memory, bilingual search & selective retrieval', () => {
-  it('runs migrations idempotently and deduplicates by (chat_id, wa_id)', () => {
+  it('initializes a conversation-only database and deduplicates by (chat_id, wa_id)', () => {
     const db = openDatabase(':memory:');
-    assert.equal(migrate(db), 5);
-    assert.equal(migrate(db), 5);
+    assert.equal(db.prepare('PRAGMA user_version').get()!.user_version, 5);
+    assert.equal(db.prepare("SELECT name FROM sqlite_schema WHERE name='budget_ledger'").get(), undefined);
 
     const store = new Store(db);
     store.ensureChat('g1@g.us', 'group', 'Amigos', 1000);
@@ -125,7 +127,7 @@ describe('memory, bilingual search & selective retrieval', () => {
 
     const ctx = retrieveContext(
       store,
-      { recentMessages: 3, maxRetrieved: 5, contextTokenBudget: 500 },
+      { recentMessages: 3, contextTokenBudget: 500 },
       {
         triggerMessage: store.getMessage(trigger.id)!,
         intent: 'ask',
@@ -182,7 +184,7 @@ describe('memory, bilingual search & selective retrieval', () => {
     // Tight budget (120 tokens) cannot hold all 6 long older FTS matches + recent decision -> recent decision MUST win!
     const ctx = retrieveContext(
       store,
-      { recentMessages: 4, maxRetrieved: 10, contextTokenBudget: 120 },
+      { recentMessages: 4, contextTokenBudget: 120 },
       {
         triggerMessage: store.getMessage(trigger.id)!,
         intent: 'ask',
@@ -216,116 +218,42 @@ describe('memory, bilingual search & selective retrieval', () => {
     db.close();
   });
 
-  it('migration v4 removes historical simulated shadow replies while preserving real messages, requests, ledger and FK integrity', () => {
-    const db = new DatabaseSync(':memory:');
-    db.exec('PRAGMA foreign_keys = ON');
-    // Apply migrations v1..v3 only to simulate an existing DB from before shadow isolation.
-    for (const m of MIGRATIONS.filter((x) => x.version <= 3)) {
-      db.exec(m.sql);
-      db.exec(`PRAGMA user_version = ${m.version}`);
+  it('opens existing v5 chats in place without touching historical financial records', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'sinobridge-v5-'));
+    try {
+      const file = path.join(dir, 'sinobridge.db');
+      const db = openDatabase(file);
+      new Store(db).ensureChat('group@g.us', 'group', 'Maré', 1000);
+      db.exec(`ALTER TABLE messages ADD COLUMN transcript_claimed_at INTEGER;
+        CREATE TABLE budget_ledger(actual_micros INTEGER);
+        INSERT INTO budget_ledger VALUES (9123);`);
+      db.close();
+
+      const reopened = openDatabase(file);
+      try {
+        assert.equal(new Store(reopened).getChat('group@g.us')?.name, 'Maré');
+        assert.equal(reopened.prepare('SELECT actual_micros FROM budget_ledger').get()!.actual_micros, 9123);
+        assert.deepEqual(reopened.prepare('PRAGMA foreign_key_check').all(), []);
+      } finally { reopened.close(); }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
+  });
 
-    const store = new Store(db);
-    store.ensureChat('g1@g.us', 'group', 'Grupo Real', 1000);
-    const realMsg = store.insertMessage(
-      {
-        chatId: 'g1@g.us', waId: 'wa_real_1', senderId: 'u1', senderName: 'Wei', timestamp: 1000, kind: 'text',
-        text: 'Mensagem real do grupo', lang: 'pt', quotedWaId: null, quotedText: null, isBot: false, isForwarded: false,
-        audioSeconds: null, mediaRef: null, transcriptStatus: 'none',
-      },
-      1000,
-    );
-    const realBot = store.insertMessage(
-      {
-        chatId: 'g1@g.us', waId: 'wa_sent_bot_1', senderId: 'bot', senderName: 'SinoBridge', timestamp: 1500, kind: 'text',
-        text: 'Resposta real enviada', lang: 'pt', quotedWaId: 'wa_real_1', quotedText: null, isBot: true, isForwarded: false,
-        audioSeconds: null, mediaRef: null, transcriptStatus: 'none',
-      },
-      1500,
-    );
-    const shadow1 = store.insertMessage(
-      {
-        chatId: 'g1@g.us', waId: 'shadow_1', senderId: 'bot', senderName: 'SinoBridge', timestamp: 2000, kind: 'text',
-        text: 'Resposta simulada antiga 1', lang: 'pt', quotedWaId: 'wa_real_1', quotedText: null, isBot: true, isForwarded: false,
-        audioSeconds: null, mediaRef: null, transcriptStatus: 'none',
-      },
-      2000,
-    );
-    const shadow2 = store.insertMessage(
-      {
-        chatId: 'g1@g.us', waId: 'shadow_1700000000_2', senderId: 'bot', senderName: 'SinoBridge', timestamp: 2500, kind: 'text',
-        text: 'Resposta simulada antiga 2', lang: 'pt', quotedWaId: 'wa_real_1', quotedText: null, isBot: true, isForwarded: false,
-        audioSeconds: null, mediaRef: null, transcriptStatus: 'none',
-      },
-      2500,
-    );
-    // Ensure LIKE underscore is escaped properly: 'shadowX1' must NOT be deleted.
-    const notShadow = store.insertMessage(
-      {
-        chatId: 'g1@g.us', waId: 'shadowX1', senderId: 'bot', senderName: 'SinoBridge', timestamp: 2600, kind: 'text',
-        text: 'Não é shadow_', lang: 'pt', quotedWaId: null, quotedText: null, isBot: true, isForwarded: false,
-        audioSeconds: null, mediaRef: null, transcriptStatus: 'none',
-      },
-      2600,
-    );
-    const trigger2 = store.insertMessage(
-      {
-        chatId: 'g1@g.us', waId: 'wa_real_2', senderId: 'u1', senderName: 'Wei', timestamp: 3000, kind: 'text',
-        text: '@SinoBridge', lang: 'und', quotedWaId: null, quotedText: null, isBot: false, isForwarded: false,
-        audioSeconds: null, mediaRef: null, transcriptStatus: 'none',
-      },
-      3000,
-    );
-
-    // Request 1 pointed to shadow_1; Request 2 pointed to real sent bot message.
-    const reqShadow = store.insertRequest(
-      { chatId: 'g1@g.us', triggerMessageId: realMsg.id, requesterId: 'u1', intent: 'explain', instruction: '', targetKind: 'self' },
-      2000,
-    );
-    store.finishRequest(
-      reqShadow.id,
-      { status: 'done', responseMessageId: shadow1.id, sources: [realMsg.id], model: 'gemini-4-hydrogen', costMicros: 1234 },
-      2000,
-    );
-    const reqReal = store.insertRequest(
-      { chatId: 'g1@g.us', triggerMessageId: trigger2.id, requesterId: 'u1', intent: 'explain', instruction: '', targetKind: 'previous' },
-      3000,
-    );
-    store.finishRequest(
-      reqReal.id,
-      { status: 'done', responseMessageId: realBot.id, sources: [realMsg.id], model: 'gemini-4-hydrogen', costMicros: 5678 },
-      3000,
-    );
-
-    // Budget ledger entry must remain untouched.
-    db.prepare(
-      `INSERT INTO budget_ledger (created_at, day, month, task, model, passive, status, reserved_micros, actual_micros, settled_at)
-       VALUES (2000, '2026-12-09', '2026-12', 'respond', 'gemini-4-hydrogen', 0, 'settled', 2000, 1234, 2001)`,
-    ).run();
-
-    // Run migration v4!
-    assert.equal(migrate(db), 5);
-    assert.equal(store.getMessage(shadow1.id), null, 'shadow_1 must be deleted');
-    assert.equal(store.getMessage(shadow2.id), null, 'shadow_* must be deleted');
-    assert.ok(store.getMessage(realMsg.id), 'real user message must be preserved');
-    assert.ok(store.getMessage(trigger2.id), 'second real user message must be preserved');
-    assert.ok(store.getMessage(realBot.id), 'real bot reply must be preserved');
-    assert.ok(store.getMessage(notShadow.id), 'escaped underscore must not match shadowX1');
-
-    // Requests and budget ledger preserved; shadow response_message_id unlinked cleanly.
-    const rShadowAfter = store.getRequest(reqShadow.id)!;
-    assert.equal(rShadowAfter.responseMessageId, null);
-    assert.equal(rShadowAfter.costMicros, 1234);
-    assert.deepEqual(rShadowAfter.sources, [realMsg.id]);
-    assert.equal(store.getRequest(reqReal.id)?.responseMessageId, realBot.id);
-
-    const ledgerCount = db.prepare('SELECT COUNT(*) AS c, SUM(actual_micros) AS s FROM budget_ledger').get() as { c: number; s: number };
-    assert.equal(ledgerCount.c, 1);
-    assert.equal(ledgerCount.s, 1234);
-
-    // Foreign key integrity check must return 0 violations.
-    const fkErrors = db.prepare('PRAGMA foreign_key_check').all();
-    assert.equal(fkErrors.length, 0);
-    db.close();
+  it('rejects unsupported schemas without rewriting data or applying old migrations', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'sinobridge-schema-'));
+    try {
+      const file = path.join(dir, 'history.db');
+      const old = new DatabaseSync(file);
+      old.exec('CREATE TABLE history (value TEXT); INSERT INTO history VALUES (123); PRAGMA user_version=4');
+      old.close();
+      assert.throws(() => openDatabase(file), /Unsupported conversation schema/);
+      const check = new DatabaseSync(file, { readOnly: true });
+      assert.equal(check.prepare('SELECT value FROM history').get()!.value, '123');
+      assert.equal(check.prepare('PRAGMA user_version').get()!.user_version, 4);
+      check.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

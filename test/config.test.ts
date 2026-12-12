@@ -3,15 +3,15 @@ import { describe, it } from 'node:test';
 import { ConfigError, defaultDataDir, loadConfig } from '../src/config.ts';
 
 describe('config', () => {
-  it('applies consolidated defaults (billing timezone, dmLang pt, leave, rejectCalls)', () => {
+  it('applies consolidated defaults (billing file, dmLang pt, leave, rejectCalls)', () => {
     const cfg = loadConfig({}, 'linux', '/home/alice');
     assert.equal(cfg.botName, 'ICEstente');
     assert.equal(cfg.dmLang, 'pt');
     assert.equal(cfg.unauthorizedGroupAction, 'leave');
     assert.equal(cfg.rejectCalls, true);
     assert.equal(cfg.logMessageContent, false);
-    assert.equal(cfg.budget.timeZone, 'America/Los_Angeles');
-    assert.equal(cfg.dataDir, '/home/alice/.local/share/sinobridge');
+    assert.equal(cfg.budgetDbPath, '/home/alice/.local/share/sinobridge/budget.db');
+    assert.equal(cfg.wa.sessionDbPath, '/home/alice/.local/share/sinobridge/wa-session.db');
     assert.equal(cfg.dbPath, '/home/alice/.local/share/sinobridge/sinobridge.db');
     assert.equal(cfg.forwardBatchWindowMs, 2500);
   });
@@ -29,12 +29,11 @@ describe('config', () => {
     assert.equal(defaultDataDir({}, 'darwin', '/Users/u'), '/Users/u/Library/Application Support/SinoBridge');
   });
 
-  it('parses phone numbers, LIDs, single-model fallback, and the authorized ICE identity', () => {
+  it('parses phone numbers, LIDs, and the authorized ICE identity', () => {
     const cfg = loadConfig(
       {
         AUTHORIZED_NUMBERS: '+55 (11) 99999-1111, 123456789@lid',
         GEMINI_API_KEY: 'dummy-not-stored',
-        GEMINI_MODEL_SMART: 'gemini-4-hydrogen',
         ICE_ID: '123456789@lid',
       },
       'linux',
@@ -43,10 +42,7 @@ describe('config', () => {
     assert.equal(cfg.authorizers.has('5511999991111'), true);
     assert.equal(cfg.authorizers.has('123456789@lid'), true);
     assert.equal(cfg.admins.size, 2);
-    assert.equal(cfg.llm.hasApiKey, true);
-    assert.equal(cfg.llm.models.respond, 'gemini-4-hydrogen');
-    assert.equal(cfg.llm.models.transcribe, 'gemini-4-hydrogen');
-    assert.equal(cfg.llm.models.expand, 'gemini-4-hydrogen');
+    assert.equal(cfg.hasApiKey, true);
     assert.equal(cfg.iceId, '123456789@lid');
     // Secret value itself must never appear in serialized config.
     assert.equal(JSON.stringify(cfg).includes('dummy-not-stored'), false);
@@ -59,14 +55,12 @@ describe('config', () => {
           AUTHORIZED_NUMBERS: '5511999991111',
           ADMIN_NUMBERS: '5511888887777',
           ICE_ID: '5511000000000',
-          BUDGET_MONTHLY_LIMIT_USD: '20',
           TIMEZONE: 'Mars/Olympus',
-          GEMINI_PRICING_JSON: '{"bad":{"input":-1,"output":"x"}}',
           DM_DEFAULT_LANG: 'en',
         }),
       (err: unknown) => {
         assert.ok(err instanceof ConfigError);
-        assert.ok(err.problems.length >= 5);
+        assert.ok(err.problems.length >= 4);
         return true;
       },
     );

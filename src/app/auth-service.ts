@@ -88,7 +88,7 @@ export class AuthService {
 
   async iceGroups(): Promise<ChatRow[]> {
     // Group activity and reconnects re-evaluate suspended groups independently of private requests.
-    const groups = this.store.listChats(['active'], 'group');
+    const groups = this.store.listGroups(['active']);
     const confirmed = await Promise.all(groups.map(group => this.confirmIceGroup(group.id)));
     return groups.filter((_, i) => confirmed[i]);
   }
@@ -135,7 +135,7 @@ export class AuthService {
   }
 
   isConnected(): boolean {
-    return this.wa.isConnected ? this.wa.isConnected() : true;
+    return this.wa.isConnected();
   }
 
   /** Single source of truth for whether a chat may process requests, call Gemini, or receive replies. */
@@ -225,7 +225,7 @@ export class AuthService {
   async onReconnect(): Promise<void> {
     for (const s of this.transient.values()) s.added.clear();
     this.store.invalidateActiveGroups();
-    for (const g of this.store.listChats(['active', 'suspended', 'pending_leave', 'unknown'], 'group')) {
+    for (const g of this.store.listGroups(['active', 'suspended', 'pending_leave', 'unknown'])) {
       if (!this.isConnected()) return;
       await this.evaluateGroup(g.id, { trigger: 'reconnect' });
     }
@@ -237,7 +237,7 @@ export class AuthService {
     const now = this.clock.now();
     const left: string[] = [];
 
-    for (const g of this.store.listChats(['pending_leave'], 'group')) {
+    for (const g of this.store.listGroups(['pending_leave'])) {
       if (g.leaveAfter === null || g.leaveAfter > now) continue;
       const rechecked = await this.evaluateGroup(g.id, { ignoreTransientOverrides: true, trigger: 'pending_leave_confirm' });
       if (rechecked !== 'pending_leave') continue;

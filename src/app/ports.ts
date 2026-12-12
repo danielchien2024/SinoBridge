@@ -15,11 +15,9 @@ export interface Logger {
   error(event: string, data?: Record<string, unknown>): void;
 }
 
-/** Transport port: completely decouples the core from Baileys / Whatsmeow / WAHA. */
 export interface WhatsAppPort {
   getBotIdentity(): BotIdentity;
-  /** Returns false while the transport is disconnected/stopped; omitted implementations default to connected. */
-  isConnected?(): boolean;
+  isConnected(): boolean;
   /** Returns current group participants, or null when metadata is temporarily unavailable. */
   getGroupParticipants(chatId: string): Promise<PersonRef[] | null>;
   leaveGroup(chatId: string): Promise<void>;
@@ -41,7 +39,6 @@ export interface TranscribeOutput {
   text: string;
   lang: DetectedLang;
   usage: TokenUsage;
-  usageEstimated?: boolean;
 }
 
 export interface ExpandQueryInput {
@@ -54,7 +51,6 @@ export interface ExpandQueryInput {
 export interface ExpandQueryOutput {
   terms: string[];
   usage: TokenUsage;
-  usageEstimated?: boolean;
 }
 
 export interface MemoryNote {
@@ -80,9 +76,7 @@ export interface RespondInput {
   instruction: string;
   responseLang: Lang;
   requesterName: string | null;
-  target: StoredMessage | null;
-  /** Multiple target messages when a forwarded burst is batched into a single interpretation. */
-  targets?: readonly StoredMessage[];
+  targets: readonly StoredMessage[];
   /** Fallback text from WhatsApp's quoted payload when the quoted message is not in local memory. */
   quotedFallbackText: string | null;
   /** True when the requested target message/audio could not be recovered locally. */
@@ -96,7 +90,6 @@ export interface RespondOutput {
   text: string;
   usage: TokenUsage;
   truncated?: boolean;
-  usageEstimated?: boolean;
 }
 
 /**
@@ -117,7 +110,7 @@ export class LlmError extends Error {
   }
 }
 
-/** AI provider port: decouples the core from @google/genai (implemented in Phase 2). */
+/** AI provider port: decouples the core from @google/genai. */
 export interface LlmPort {
   consolidate(input: ConsolidateInput): Promise<{ notes: MemoryNote[] | null; usage: TokenUsage }>;
   transcribe(input: TranscribeInput): Promise<TranscribeOutput>;

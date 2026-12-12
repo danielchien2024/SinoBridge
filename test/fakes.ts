@@ -148,11 +148,6 @@ export class FakeLlm implements LlmPort {
   }
 }
 
-export const DEFAULT_TEST_PRICING = JSON.stringify({
-  'fast-model': { input: 0.3, audioInput: 0.5, output: 1.5 },
-  'smart-model': { input: 1.5, output: 7.5 },
-});
-
 export function makeTestConfig(envOverrides: Record<string, string | undefined> = {}): Config {
   return loadConfig(
     {
@@ -160,9 +155,6 @@ export function makeTestConfig(envOverrides: Record<string, string | undefined> 
       BOT_NAME: 'SinoBridge',
       AUTHORIZED_NUMBERS: '5511999991111,5511999992222',
       ADMIN_NUMBERS: '5511999991111',
-      GEMINI_MODEL_FAST: 'fast-model',
-      GEMINI_MODEL_SMART: 'smart-model',
-      GEMINI_PRICING_JSON: DEFAULT_TEST_PRICING,
       FORWARD_BATCH_WINDOW_MS: '0',
       ...envOverrides,
     },

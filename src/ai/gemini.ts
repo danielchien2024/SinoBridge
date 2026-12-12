@@ -1,4 +1,4 @@
-import { ApiError, GoogleGenAI, type GenerateContentConfig, type GenerateContentResponse } from '@google/genai';
+import { ApiError, GoogleGenAI, ThinkingLevel, type GenerateContentConfig, type GenerateContentResponse } from '@google/genai';
 import {
   LlmError,
   type ConsolidateInput,
@@ -14,7 +14,6 @@ import {
 import type { TokenUsage } from '../budget/pricing.ts';
 import { detectLang, estimateTokens } from '../domain/text.ts';
 import type { DetectedLang } from '../domain/types.ts';
-import { thinkingConfigFor, type GeminiThinkingLevel } from './models.ts';
 import {
   buildExpandUserPrompt,
   buildRespondSystemPrompt,
@@ -31,14 +30,10 @@ export interface GeminiModelsClient {
   generateContent(params: { model: string; contents: unknown; config?: GenerateContentConfig }): Promise<GenerateContentResponse>;
 }
 
-export interface GeminiAdapterOptions {
-  apiKey?: string;
+interface GeminiAdapterOptions {
   client?: GeminiModelsClient;
   botName?: string;
   timeZone?: string;
-  timeoutMs?: number;
-  /** Optional default reasoning level for `respond` (LOW | MEDIUM | HIGH | MINIMAL). Transcribe/expand stay lean unless explicitly overridden. */
-  thinkingLevel?: GeminiThinkingLevel | null;
 }
 
 /**
@@ -48,8 +43,8 @@ export interface GeminiAdapterOptions {
  */
 export function extractUsage(
   response: GenerateContentResponse,
-  fallback?: TokenUsage,
-): { usage: TokenUsage; estimated: boolean } {
+  fallback: TokenUsage,
+): TokenUsage {
   const meta = response.usageMetadata;
   const promptTokens = meta?.promptTokenCount ?? 0;
   const candidateTokens = meta?.candidatesTokenCount ?? 0;
@@ -57,28 +52,21 @@ export function extractUsage(
   // Thinking tokens are billed at output token rates on Gemini models.
   const outputTokens = candidateTokens + thoughtsTokens;
 
-  if (!meta || (promptTokens === 0 && outputTokens === 0)) {
-    const est: TokenUsage = fallback ?? {
-      inputTokens: 250,
-      outputTokens: Math.max(64, estimateTokens(response.text)),
-    };
-    return { usage: est, estimated: true };
-  }
+  if (promptTokens === 0 && outputTokens === 0) return { ...fallback, estimated: true };
 
   let audioInputTokens = 0;
-  for (const detail of meta.promptTokensDetails ?? []) {
+  for (const detail of meta?.promptTokensDetails ?? []) {
     if (String(detail.modality ?? '').toUpperCase() === 'AUDIO') {
       audioInputTokens += detail.tokenCount ?? 0;
     }
   }
 
-  const usage: TokenUsage = {
+  return {
     inputTokens: promptTokens,
     ...(audioInputTokens > 0 ? { audioInputTokens } : {}),
     outputTokens,
     ...(thoughtsTokens > 0 ? { thoughtsTokens } : {}),
   };
-  return { usage, estimated: false };
 }
 
 function finishReasonOf(response: GenerateContentResponse): string | undefined {
@@ -127,14 +115,12 @@ export class GeminiLlmAdapter implements LlmPort {
   private readonly botName: string;
   private readonly respondSystemPrompt: string;
   private readonly timeZone: string;
-  private readonly timeoutMs: number;
-  private readonly thinkingLevel: GeminiThinkingLevel | null;
 
   constructor(opts: GeminiAdapterOptions = {}) {
     if (opts.client) {
       this.models = opts.client;
     } else {
-      const apiKey = opts.apiKey ?? process.env['GEMINI_API_KEY']?.trim();
+      const apiKey = process.env['GEMINI_API_KEY']?.trim();
       if (!apiKey) throw new Error('GEMINI_API_KEY is not configured in environment or .env');
       const ai = new GoogleGenAI({ apiKey });
       this.models = ai.models as unknown as GeminiModelsClient;
@@ -142,13 +128,10 @@ export class GeminiLlmAdapter implements LlmPort {
     this.botName = opts.botName ?? 'ICEstente';
     this.respondSystemPrompt = buildRespondSystemPrompt(this.botName);
     this.timeZone = opts.timeZone ?? 'America/Sao_Paulo';
-    this.timeoutMs = opts.timeoutMs ?? 60_000;
-    this.thinkingLevel = opts.thinkingLevel ?? null;
   }
 
   async transcribe(input: TranscribeInput): Promise<TranscribeOutput> {
     const audioBase64 = Buffer.from(input.audio).toString('base64');
-    const thinking = thinkingConfigFor(input.model, 'transcribe');
 
     const res = await this.call({
       model: input.model,
@@ -162,7 +145,6 @@ export class GeminiLlmAdapter implements LlmPort {
         temperature: 0,
         responseMimeType: 'application/json',
         responseJsonSchema: TRANSCRIBE_JSON_SCHEMA,
-        ...(thinking ? { thinkingConfig: thinking as GenerateContentConfig['thinkingConfig'] } : {}),
       },
     });
 
@@ -175,19 +157,18 @@ export class GeminiLlmAdapter implements LlmPort {
     const rawLang = typeof parsed['lang'] === 'string' ? parsed['lang'] : 'und';
     const lang: DetectedLang = rawLang === 'pt' || rawLang === 'zh' ? rawLang : detectLang(text);
 
-    // Conservative fallback if API omits usageMetadata (~2 KB/s for Ogg Opus -> ~25 tok/s).
+    // Conservative fallback if API omits usageMetadata (~2 KB/s for Ogg Opus -> ~32 tok/s).
     const estAudioTokens = Math.max(100, Math.ceil((input.audio.byteLength / 2000) * 32));
-    const { usage, estimated } = extractUsage(res, {
+    const usage = extractUsage(res, {
       inputTokens: estAudioTokens + 200,
       audioInputTokens: estAudioTokens,
       outputTokens: Math.max(64, estimateTokens(text) + 32),
     });
 
-    return { text, lang, usage, ...(estimated ? { usageEstimated: true } : {}) };
+    return { text, lang, usage };
   }
 
   async expandQuery(input: ExpandQueryInput): Promise<ExpandQueryOutput> {
-    const thinking = thinkingConfigFor(input.model, 'expand');
     const userPrompt = buildExpandUserPrompt(input.text, input.lang);
 
     const res = await this.call({
@@ -199,7 +180,6 @@ export class GeminiLlmAdapter implements LlmPort {
         temperature: 0.1,
         responseMimeType: 'application/json',
         responseJsonSchema: EXPAND_QUERY_JSON_SCHEMA,
-        ...(thinking ? { thinkingConfig: thinking as GenerateContentConfig['thinkingConfig'] } : {}),
       },
     });
 
@@ -215,12 +195,12 @@ export class GeminiLlmAdapter implements LlmPort {
       .filter((t) => t.length > 0)
       .slice(0, 12);
 
-    const { usage, estimated } = extractUsage(res, {
+    const usage = extractUsage(res, {
       inputTokens: estimateTokens(EXPAND_QUERY_SYSTEM_PROMPT) + estimateTokens(userPrompt),
       outputTokens: Math.max(64, estimateTokens(res.text)),
     });
 
-    return { terms, usage, ...(estimated ? { usageEstimated: true } : {}) };
+    return { terms, usage };
   }
 
   async consolidate(input: ConsolidateInput) {
@@ -240,7 +220,7 @@ export class GeminiLlmAdapter implements LlmPort {
     })) });
     const res = await this.call({ model: input.model, contents, config: {
       systemInstruction: instruction, temperature: 0, maxOutputTokens: input.maxOutputTokens,
-      thinkingConfig: thinkingConfigFor(input.model, 'respond', 'MEDIUM') as GenerateContentConfig['thinkingConfig'],
+      thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
       responseMimeType: 'application/json', responseJsonSchema: {
         type: 'object', required: ['notes'], properties: { notes: { type: ['array','null'], items: {
           type: 'object', required: ['text','sources'], properties: {
@@ -254,12 +234,11 @@ export class GeminiLlmAdapter implements LlmPort {
     if (notes !== null && !(Array.isArray(notes) && notes.every(n =>
       n && typeof n.text === 'string' && n.text.trim() && Array.isArray(n.sources) &&
       n.sources.length && n.sources.every(Number.isSafeInteger)))) throw new LlmError('Invalid memory notes');
-    const { usage } = extractUsage(res, { inputTokens: estimateTokens(contents + instruction), outputTokens: input.maxOutputTokens });
+    const usage = extractUsage(res, { inputTokens: estimateTokens(contents + instruction), outputTokens: input.maxOutputTokens });
     return { notes: notes as MemoryNote[] | null, usage };
   }
 
   async respond(input: RespondInput): Promise<RespondOutput> {
-    const thinking = thinkingConfigFor(input.model, 'respond', this.thinkingLevel);
     const userPrompt = buildRespondUserPrompt(input, this.timeZone, this.botName);
 
     const res = await this.call({
@@ -269,7 +248,6 @@ export class GeminiLlmAdapter implements LlmPort {
         systemInstruction: this.respondSystemPrompt,
         maxOutputTokens: input.maxOutputTokens,
         temperature: input.intent === 'translate' ? 0.15 : 0.35,
-        ...(thinking ? { thinkingConfig: thinking as GenerateContentConfig['thinkingConfig'] } : {}),
       },
     });
 
@@ -277,7 +255,7 @@ export class GeminiLlmAdapter implements LlmPort {
     if (!text) throw new LlmError('Empty text response from Gemini', { retryable: true, possiblyBilled: true });
     const truncated = finishReasonOf(res) === 'MAX_TOKENS';
 
-    const { usage, estimated } = extractUsage(res, {
+    const usage = extractUsage(res, {
       inputTokens: estimateTokens(this.respondSystemPrompt) + estimateTokens(userPrompt),
       outputTokens: Math.max(64, estimateTokens(text)),
     });
@@ -286,41 +264,18 @@ export class GeminiLlmAdapter implements LlmPort {
       text,
       usage,
       ...(truncated ? { truncated: true } : {}),
-      ...(estimated ? { usageEstimated: true } : {}),
     };
   }
 
   private async call(params: { model: string; contents: unknown; config: GenerateContentConfig }): Promise<GenerateContentResponse> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error(`timeout after ${this.timeoutMs}ms`)), this.timeoutMs);
     try {
       return await this.models.generateContent({
         model: params.model,
         contents: params.contents,
-        config: { ...params.config, abortSignal: controller.signal },
+        config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }, ...params.config, abortSignal: AbortSignal.timeout(60_000) },
       });
     } catch (err) {
       throw mapGeminiError(err);
-    } finally {
-      clearTimeout(timer);
     }
   }
-}
-
-/** Lists Gemini models currently available for the configured API key (used by eval CLI). */
-export async function listAvailableGeminiModels(apiKey?: string): Promise<string[]> {
-  const key = apiKey ?? process.env['GEMINI_API_KEY']?.trim();
-  if (!key) throw new Error('GEMINI_API_KEY is not configured');
-  const ai = new GoogleGenAI({ apiKey: key });
-  const names: string[] = [];
-  const pager = await ai.models.list({ config: { pageSize: 100 } });
-  for await (const m of pager) {
-    if (!m.name) continue;
-    const short = m.name.replace(/^models\//, '');
-    const actions = m.supportedActions ?? [];
-    if (short.startsWith('gemini-') && (actions.length === 0 || actions.includes('generateContent'))) {
-      names.push(short);
-    }
-  }
-  return names.sort();
 }

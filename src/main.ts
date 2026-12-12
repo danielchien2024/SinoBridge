@@ -1,30 +1,20 @@
+import { existsSync } from 'node:fs';
 import { GeminiLlmAdapter } from './ai/gemini.ts';
-import { resolvePricingTable } from './ai/models.ts';
+import { GEMINI_MODEL } from './budget/pricing.ts';
 import { SinoBridgeEngine } from './app/engine.ts';
 import { LlmError, systemClock, type LlmPort } from './app/ports.ts';
-import { openSharedBudget } from './budget/shared.ts';
+import { BudgetLedger } from './budget/ledger.ts';
 import { loadConfig } from './config.ts';
 import { openDatabase } from './memory/database.ts';
 import { Store } from './memory/store.ts';
-import { loadLocalEnv } from './ops/env.ts';
 import { createLogger } from './ops/logger.ts';
 import { createSqliteAuthState } from './whatsapp/auth-store.ts';
 import { BaileysAdapter } from './whatsapp/baileys-adapter.ts';
 
 function createDisabledLlm(): LlmPort {
   const err = () => new LlmError('GEMINI_API_KEY is not configured', { retryable: false, possiblyBilled: false });
-  return {
-    consolidate: async () => { throw err(); },
-    transcribe: async () => {
-      throw err();
-    },
-    expandQuery: async () => {
-      throw err();
-    },
-    respond: async () => {
-      throw err();
-    },
-  };
+  const disabled = async () => { throw err(); };
+  return { consolidate: disabled, transcribe: disabled, expandQuery: disabled, respond: disabled };
 }
 
 /**
@@ -34,7 +24,7 @@ function createDisabledLlm(): LlmPort {
  *   --reset-session  Clear saved WhatsApp session in wa-session.db before connecting
  */
 async function main(): Promise<void> {
-  loadLocalEnv();
+  if (existsSync('.env')) process.loadEnvFile();
   const forceShadow = process.argv.includes('--shadow');
   const resetSession = process.argv.includes('--reset-session');
 
@@ -52,8 +42,7 @@ async function main(): Promise<void> {
 
   const db = openDatabase(config.dbPath);
   const store = new Store(db);
-  const pricing = resolvePricingTable(config.llm.pricing);
-  const { budget, db: billing } = openSharedBudget(config, pricing);
+  const budget = new BudgetLedger(config.budgetDbPath);
 
   const authHandle = createSqliteAuthState(config.wa.sessionDbPath);
   if (resetSession) {
@@ -61,11 +50,11 @@ async function main(): Promise<void> {
     log.warn('startup.session_reset', { sessionDbPath: config.wa.sessionDbPath });
   }
 
-  const llm: LlmPort = config.llm.hasApiKey
+  const llm: LlmPort = config.hasApiKey
     ? new GeminiLlmAdapter({ botName: config.botName, timeZone: config.timeZone })
     : createDisabledLlm();
 
-  if (!config.llm.hasApiKey) {
+  if (!config.hasApiKey) {
     log.warn('startup.no_gemini_key', { hint: 'Running without GEMINI_API_KEY (audio transcription and AI replies disabled).' });
   }
 
@@ -88,9 +77,7 @@ async function main(): Promise<void> {
   log.info('startup.ready', {
     shadowMode: config.wa.shadowMode,
     audioMode: config.audio.mode,
-    modelRespond: config.llm.models.respond || '(unset)',
-    modelTranscribe: config.llm.models.transcribe || '(unset)',
-    thinkingLevel: 'low',
+    model: GEMINI_MODEL,
     unauthorizedGroupAction: config.unauthorizedGroupAction,
     authorizerCount: config.authorizers.size,
     dbPath: config.dbPath,
@@ -139,7 +126,7 @@ async function main(): Promise<void> {
         // Ignore if already closed.
       }
       try {
-        billing.close();
+        budget.close();
         db.close();
       } catch {
         // Ignore if already closed.

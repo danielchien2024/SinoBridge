@@ -2,14 +2,12 @@ import path from 'node:path';
 import os from 'node:os';
 import { normalizeJid, normalizePhone } from './domain/identity.ts';
 import type { Lang } from './domain/types.ts';
-import type { PriceTable } from './budget/pricing.ts';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
 export interface Config {
   logLevel: LogLevel;
   logMessageContent: boolean;
-  dataDir: string;
   dbPath: string;
   timeZone: string;
   botName: string;
@@ -33,20 +31,11 @@ export interface Config {
     recentMessages: number;
     contextTokenBudget: number;
   };
-  llm: {
-    /** Only whether a key is present; the key itself is read by the adapter. */
-    hasApiKey: boolean;
-    models: { transcribe: string; respond: string; expand: string };
-    /** Optional reasoning level override for `respond` (defaults to LOW for Gemini 4). */
-    maxOutputTokens: number;
-    pricing: PriceTable;
-  };
-  budget: {
-    timeZone: string;
-  };
+  hasApiKey: boolean;
+  budgetDbPath: string;
   wa: {
     sessionDbPath: string;
-    /** When true (Phase 3 silent validation), suppresses all outgoing WhatsApp messages. */
+    /** When true (shadow mode), suppresses all outgoing WhatsApp messages. */
     shadowMode: boolean;
     /** Digits-only phone number for 8-digit pairing code (optional; if unset, prints terminal QR). */
     pairingNumber: string | null;
@@ -129,14 +118,8 @@ export function loadConfig(env: Env = process.env, platform: NodeJS.Platform = p
     }
     return out;
   };
-  const tz = (key: string, fallback: string): string => {
-    const v = str(key, fallback);
-    if (!isValidTimeZone(v)) {
-      problems.push(`${key}: unknown time zone "${v}"`);
-      return fallback;
-    }
-    return v;
-  };
+  const timeZone = str('TIMEZONE', 'America/Sao_Paulo');
+  if (!isValidTimeZone(timeZone)) problems.push(`TIMEZONE: unknown time zone "${timeZone}"`);
 
   const dataDir = str('DATA_DIR', defaultDataDir(env, platform, home));
   const pathApi = platform === 'win32' ? path.win32 : path.posix;
@@ -145,25 +128,9 @@ export function loadConfig(env: Env = process.env, platform: NodeJS.Platform = p
   const admins = adminsRaw.size > 0 ? adminsRaw : new Set(authorizers);
   for (const a of admins) if (!authorizers.has(a)) problems.push(`ADMIN_NUMBERS: ${a} must also be listed in AUTHORIZED_NUMBERS`);
 
-  let pricing: PriceTable = {};
-  const pricingRaw = env['GEMINI_PRICING_JSON']?.trim();
-  if (pricingRaw) {
-    try {
-      pricing = validatePricing(JSON.parse(pricingRaw), problems);
-    } catch {
-      problems.push('GEMINI_PRICING_JSON is not valid JSON');
-    }
-  }
-
-  const budget = {
-    timeZone: tz('BUDGET_TIMEZONE', 'America/Los_Angeles'),
-  };
   const iceIds = people('ICE_ID');
   const iceId = [...iceIds][0] ?? null;
   if (iceIds.size > 1 || (iceId && !authorizers.has(iceId))) problems.push('ICE_ID must identify one authorized person');
-
-  const fast = str('GEMINI_MODEL_FAST', '');
-  const smart = str('GEMINI_MODEL_SMART', '');
 
   const pairingRaw = env['WA_PAIRING_NUMBER']?.trim();
   let pairingNumber: string | null = null;
@@ -176,9 +143,8 @@ export function loadConfig(env: Env = process.env, platform: NodeJS.Platform = p
   const config: Config = {
     logLevel: oneOf('LOG_LEVEL', ['debug', 'info', 'warn', 'error'] as const, 'info'),
     logMessageContent: bool('LOG_MESSAGE_CONTENT', false),
-    dataDir,
     dbPath: pathApi.join(dataDir, 'sinobridge.db'),
-    timeZone: tz('TIMEZONE', 'America/Sao_Paulo'),
+    timeZone,
     botName: str('BOT_NAME', 'ICEstente'),
     authorizers,
     iceId,
@@ -196,17 +162,8 @@ export function loadConfig(env: Env = process.env, platform: NodeJS.Platform = p
       recentMessages: num('HISTORY_WINDOW_MESSAGES', 30, { min: 0, max: 500, int: true }),
       contextTokenBudget: num('CONTEXT_TOKEN_BUDGET', 6000, { min: 500, int: true }),
     },
-    llm: {
-      hasApiKey: Boolean(env['GEMINI_API_KEY']?.trim()),
-      models: {
-        transcribe: str('GEMINI_MODEL_TRANSCRIBE', fast || smart),
-        respond: smart,
-        expand: str('GEMINI_MODEL_EXPAND', fast || smart),
-      },
-      maxOutputTokens: num('GEMINI_MAX_OUTPUT_TOKENS', 1024, { min: 64, int: true }),
-      pricing,
-    },
-    budget,
+    hasApiKey: Boolean(env['GEMINI_API_KEY']?.trim()),
+    budgetDbPath: pathApi.join(dataDir, 'budget.db'),
     wa: {
       sessionDbPath: pathApi.join(dataDir, 'wa-session.db'),
       shadowMode: bool('WA_SHADOW_MODE', true),
@@ -217,25 +174,4 @@ export function loadConfig(env: Env = process.env, platform: NodeJS.Platform = p
 
   if (problems.length > 0) throw new ConfigError(problems);
   return config;
-}
-
-function validatePricing(value: unknown, problems: string[]): PriceTable {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    problems.push('GEMINI_PRICING_JSON must be an object keyed by model name');
-    return {};
-  }
-  const out: Record<string, { inputPerMTok: number; audioInputPerMTok?: number; outputPerMTok: number }> = {};
-  for (const [model, price] of Object.entries(value as Record<string, unknown>)) {
-    const p = price as Record<string, unknown> | null;
-    const input = p?.['input'];
-    const output = p?.['output'];
-    const audio = p?.['audioInput'];
-    const ok = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x) && x >= 0;
-    if (!ok(input) || !ok(output) || (audio !== undefined && !ok(audio))) {
-      problems.push(`GEMINI_PRICING_JSON.${model} needs numeric "input" and "output" (USD per 1M tokens), optional "audioInput"`);
-      continue;
-    }
-    out[model] = ok(audio) ? { inputPerMTok: input, outputPerMTok: output, audioInputPerMTok: audio } : { inputPerMTok: input, outputPerMTok: output };
-  }
-  return out;
 }

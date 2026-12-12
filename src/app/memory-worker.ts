@@ -1,6 +1,6 @@
 import type { Config } from '../config.ts';
 import type { BudgetLedger } from '../budget/ledger.ts';
-import { effectiveMaxOutputTokens } from '../budget/pricing.ts';
+import { GEMINI_MODEL } from '../budget/pricing.ts';
 import { estimateTokens } from '../domain/text.ts';
 import type { StoredMessage } from '../domain/types.ts';
 import type { Store, StoredNote } from '../memory/store.ts';
@@ -64,8 +64,8 @@ export class MemoryWorker {
       store.saveMemory(scope, state.cursor, state.wanted, state.notes);
       return false;
     }
-    const model = config.llm.models.respond;
-    const maxOutputTokens = effectiveMaxOutputTokens('respond', config.llm.maxOutputTokens, 'medium', { model });
+    const model = GEMINI_MODEL;
+    const maxOutputTokens = 4096;
     const start = clock.now();
     // An all-visible delta can produce private-readable notes again after ICE rejoins.
     // Keep older restricted notes in the group's memory but outside this generation.

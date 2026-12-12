@@ -249,7 +249,7 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
     const store = new Store(db);
     const config = makeTestConfig({ WA_SHADOW_MODE: 'true', AUDIO_TRANSCRIPTION: 'eager' });
     const sink = new FakeLogSink({ clock });
-    const budget = new BudgetLedger(store.db, config.budget, config.llm.pricing);
+    const budget = new BudgetLedger(':memory:');
     const llm = new FakeLlm();
     llm.onTranscribe = async () => ({ text: 'Amostra pronta para embarque', lang: 'pt', usage: { inputTokens: 300, audioInputTokens: 250, outputTokens: 30 } });
 
@@ -404,7 +404,7 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
       AUDIO_TRANSCRIPTION: 'eager',
     });
     const sink = new FakeLogSink({ clock });
-    const budget = new BudgetLedger(store.db, config.budget, config.llm.pricing);
+    const budget = new BudgetLedger(':memory:');
     const llm = new FakeLlm();
     const authHandle = createSqliteAuthState(':memory:');
     const groupId = '1203630777@g.us';
@@ -563,7 +563,7 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
     const store = new Store(db);
     const config = makeTestConfig({ WA_SHADOW_MODE: 'false', AUDIO_TRANSCRIPTION: 'eager' });
     const sink = new FakeLogSink({ clock });
-    const budget = new BudgetLedger(store.db, config.budget, config.llm.pricing);
+    const budget = new BudgetLedger(':memory:');
     const llm = new FakeLlm();
     const authHandle = createSqliteAuthState(':memory:');
     const groupId = '1203630888@g.us';
@@ -721,7 +721,7 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
     const store = new Store(db);
     const config = makeTestConfig({ BOT_NAME: 'ICEstente', WA_SHADOW_MODE: 'true', LEAVE_CONFIRM_DELAY_MS: '600000' });
     const sink = new FakeLogSink({ clock });
-    const budget = new BudgetLedger(store.db, config.budget, config.llm.pricing);
+    const budget = new BudgetLedger(':memory:');
     const llm = new FakeLlm();
     const authHandle = createSqliteAuthState(':memory:');
     const groupId = '1203630999@g.us';

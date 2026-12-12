@@ -7,12 +7,13 @@ import { SinoBridgeEngine } from '../src/app/engine.ts';
 import { LlmError } from '../src/app/ports.ts';
 import { Transcriber } from '../src/app/transcriber.ts';
 import { BudgetLedger } from '../src/budget/ledger.ts';
+import { GEMINI_MODEL } from '../src/budget/pricing.ts';
 import type { InboundMessage } from '../src/domain/types.ts';
 import { openDatabase } from '../src/memory/database.ts';
 import { Store } from '../src/memory/store.ts';
 import { FakeClock, FakeLlm, FakeLogSink, FakeWhatsApp, makeTestConfig } from './fakes.ts';
 
-function setup(envOverrides: Record<string, string | undefined> = {}) {
+function setup(envOverrides: Record<string, string | undefined> = {}, budget = new BudgetLedger(':memory:')) {
   const db = openDatabase(':memory:');
   const store = new Store(db);
   const clock = new FakeClock('2026-12-09T15:00:00Z');
@@ -20,7 +21,6 @@ function setup(envOverrides: Record<string, string | undefined> = {}) {
   const llm = new FakeLlm();
   const config = makeTestConfig(envOverrides);
   const sink = new FakeLogSink({ logMessageContent: config.logMessageContent, clock });
-  const budget = new BudgetLedger(store.db, config.budget, config.llm.pricing);
   const engine = new SinoBridgeEngine({ store, wa, llm, budget, config, clock, log: sink.logger });
 
   const groupId = '1203630100@g.us';
@@ -76,7 +76,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     }
     assert.equal(llm.respondCalls.length, 1);
     assert.equal(llm.respondCalls[0]?.intent, 'explain');
-    assert.equal(llm.respondCalls[0]?.target?.waId, 'g1');
+    assert.equal(llm.respondCalls[0]?.targets[0]?.waId, 'g1');
 
     // Privacy check: message contents must NOT appear in logs when LOG_MESSAGE_CONTENT=false.
     const allLogs = sink.lines.join('\n');
@@ -241,7 +241,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal(dmAudio.status, 'replied');
     if (dmAudio.status === 'replied') assert.equal(dmAudio.responseLang, 'pt');
     assert.equal(llm.respondCalls.at(-1)?.intent, 'explain');
-    assert.equal(llm.respondCalls.at(-1)?.target?.transcript, '你那边方便的话下午给我回个电话');
+    assert.equal(llm.respondCalls.at(-1)?.targets[0]?.transcript, '你那边方便的话下午给我回个电话');
   });
 
   it('rejects 1:1, group and video calls when possible and ignores failures safely', async () => {
@@ -255,9 +255,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
   });
 
   it('allows rapid legitimate requests without rate drops, enforces budget limits, admin commands and crash recovery', async () => {
-    const { engine, wa, llm, store, budget, clock, groupId } = setup({
-      GEMINI_MAX_ATTEMPTS: '2',
-    });
+    const { engine, wa, llm, store, budget, clock, groupId } = setup();
 
     // Rapid consecutive requests from the same user succeed with zero cooldown drops.
     const rapid1 = await engine.onMessage(
@@ -349,12 +347,12 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
       },
       clock.now(),
     );
-    store.claimTranscript(stuckAudio.id, clock.now(), 3);
+    store.claimTranscript(stuckAudio.id);
     store.insertRequest(
       { chatId: groupId, triggerMessageId: stuckAudio.id, requesterId: 'u1', intent: 'ask', instruction: 'hi', targetKind: 'none' },
       clock.now(),
     );
-    budget.reserve({ task: 'expand', model: 'fast-model', passive: false, continuation: true, estimate: { inputTokens: 100, outputTokens: 10 }, now: clock.now() });
+    budget.reserve({ task: 'expand', model: GEMINI_MODEL, passive: false, continuation: true, estimate: { inputTokens: 100, outputTokens: 10 }, now: clock.now() });
 
     clock.advance(20 * 60_000);
     const rec = engine.recover();
@@ -552,7 +550,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
   });
 
   it('retries truncated Gemini responses with doubled maxOutputTokens and appends notice if still truncated', async () => {
-    const { engine, wa, llm, store, groupId } = setup({ GEMINI_MAX_ATTEMPTS: '2', GEMINI_MAX_OUTPUT_TOKENS: '1024' });
+    const { engine, wa, llm, store, groupId } = setup();
 
     // Case 1: first attempt truncated -> retries with doubled maxOutputTokens (2048 -> 4096) and succeeds cleanly.
     let call = 0;
@@ -634,12 +632,12 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     const dm1Call = llm.respondCalls.find((c) => c.chatId === dm1)!;
     const dm2Call = llm.respondCalls.find((c) => c.chatId === dm2)!;
     assert.equal(dm1Call.intent, 'explain', 'multi-item forward batch uses integrated explain');
-    assert.equal(dm1Call.targets?.length, 4);
+    assert.equal(dm1Call.targets.length, 4);
     assert.equal(dm1Call.responseLang, 'pt');
     assert.equal(dm1Call.context.every((m) => m.chatId === dm1), true);
     assert.equal(dm2Call.intent, 'translate', 'single forwarded text uses direct translate');
-    assert.equal(dm2Call.targets, undefined);
-    assert.equal(dm2Call.target?.waId, 'other_dm');
+    assert.equal(dm2Call.targets.length, 1);
+    assert.equal(dm2Call.targets[0]?.waId, 'other_dm');
     assert.equal(dm2Call.responseLang, 'pt');
     assert.equal(dm2Call.context.every((m) => m.chatId === dm2), true);
     // Forwarded Chinese bursts must never bump zh on sender's language profile.
@@ -656,10 +654,10 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal(independent.status, 'replied');
     const prevBatchCall = llm.respondCalls.at(-2)!;
     const indepCall = llm.respondCalls.at(-1)!;
-    assert.equal(prevBatchCall.targets?.length, 2, 'forwarded batch must flush as its own request');
+    assert.equal(prevBatchCall.targets.length, 2, 'forwarded batch must flush as its own request');
     assert.equal(indepCall.intent, 'translate');
     assert.equal(indepCall.instruction, 'Bom dia, tudo certo?');
-    assert.equal(indepCall.targets, undefined, 'independent command must NOT be merged into the forward batch');
+    assert.equal(indepCall.targets.length, 1, 'independent command must NOT be merged into the forward batch');
   });
 
   it('aborts in-flight group requests upon authorization loss and serializes concurrent requests without drops', async () => {
@@ -748,7 +746,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
   });
 
   it('recovers pending audio transcriptions after transient Gemini HTTP 503 with backoff and terminates permanent cache misses', async () => {
-    const { engine, wa, llm, store, clock, sink, groupId } = setup({ AUDIO_MAX_ATTEMPTS: '3' });
+    const { engine, wa, llm, store, clock, sink, groupId } = setup();
     wa.audios.set('ref_503_1', { bytes: new Uint8Array([20, 21]), mimeType: 'audio/ogg' });
     wa.audios.set('ref_503_2', { bytes: new Uint8Array([22, 23]), mimeType: 'audio/ogg' });
 
@@ -792,6 +790,30 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal(await engine.drainTranscriptions(), 0);
     assert.equal(store.getMessageByWaId(groupId, 'a_lost')?.transcriptStatus, 'failed');
     assert.equal(store.getMessageByWaId(groupId, 'a_lost')?.mediaRef, null);
+  });
+
+  it('stops after two delayed retries for the same audio and drops its media reference', async () => {
+    const { engine, wa, llm, store, clock, groupId } = setup();
+    wa.audios.set('retry', { bytes: new Uint8Array([42]), mimeType: 'audio/ogg' });
+    llm.onTranscribe = async () => { throw new LlmError('outage', { retryable: true }); };
+    await engine.onMessage(groupMsg(groupId, {
+      messageId: 'retry', kind: 'audio', audio: { seconds: 600, mimeType: 'audio/ogg', mediaRef: 'retry' },
+    }));
+    await engine.drainTranscriptions();
+    for (const delay of [30_000, 90_000]) {
+      const count = llm.transcribeCalls.length;
+      clock.advance(delay - 1);
+      await engine.drainTranscriptions();
+      assert.equal(llm.transcribeCalls.length, count);
+      clock.advance(1);
+      await engine.drainTranscriptions();
+      assert.equal(llm.transcribeCalls.length, count + 1);
+    }
+    const audio = store.getMessageByWaId(groupId, 'retry')!;
+    assert.equal(audio.transcriptStatus, 'failed');
+    assert.equal(audio.mediaRef, null);
+    assert.equal(store.claimTranscript(audio.id), null);
+    assert.deepEqual(llm.transcribeCalls.map(c => c.maxOutputTokens), [8192, 8192, 8192]);
   });
 
   it('prevents transcription queue loops on invalidated groups, budget config errors, and inactive chats while processing other active chats', async () => {
@@ -857,7 +879,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal(other2.store.getMessageByWaId(gB, 'pred_m2')?.transcriptStatus, 'done');
 
     // 3. Unpriced transcribe model (budget_config_error) must stop drainQueue immediately without looping.
-    const bad = setup({ GEMINI_MODEL_TRANSCRIBE: 'unpriced-model' });
+    const bad = setup({}, new BudgetLedger(':memory:', {}));
     bad.wa.audios.set('bad_ref_1', { bytes: new Uint8Array([5, 6]), mimeType: 'audio/ogg' });
     bad.wa.audios.set('bad_ref_2', { bytes: new Uint8Array([7, 8]), mimeType: 'audio/ogg' });
     await bad.engine.onMessage(groupMsg(bad.groupId, { messageId: 'bad_a1', kind: 'audio', audio: { seconds: 8, mimeType: 'audio/ogg', mediaRef: 'bad_ref_1' } }));
@@ -871,7 +893,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
 
   it('enforces centralized authorization across expandQuery, respond retries, budget/error notices, disconnects, and send failures', async () => {
     // 1. Revocation before expandQuery stops before calling expandQuery or respond.
-    const s1 = setup({ HISTORY_WINDOW_MESSAGES: '1', GEMINI_MAX_ATTEMPTS: '2' });
+    const s1 = setup({ HISTORY_WINDOW_MESSAGES: '1' });
     for (let i = 0; i < 4; i++) {
       await s1.engine.onMessage(groupMsg(s1.groupId, { messageId: `h_${i}`, text: `Histórico ${i}`, timestamp: s1.clock.now() + i * 1000 }));
     }
@@ -893,7 +915,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal(s1.wa.sent.length, 0);
 
     // 2. Revocation during respond attempt 1 (truncation retry AND retryable error retry) must block attempt 2 & errorReply.
-    const s2 = setup({ GEMINI_MAX_ATTEMPTS: '2' });
+    const s2 = setup();
     s2.llm.onRespond = async () => {
       s2.wa.groups.set(s2.groupId, [{ jid: '5511900000000@s.whatsapp.net' }, { jid: '8613800138000@s.whatsapp.net' }]);
       await s2.engine.onParticipantsChanged(s2.groupId, {
@@ -931,9 +953,9 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     // 3. Budget notice must not burn its kv flag if sending fails or authorization/connection is lost.
     const s3 = setup();
     // Exhaust monthly budget first via direct reservation.
-    const rCap = s3.budget.reserve({ task: 'respond', model: 'smart-model', passive: false, estimate: { inputTokens: 100_000, outputTokens: 0 }, now: s3.clock.now() });
+    const rCap = s3.budget.reserve({ task: 'respond', model: GEMINI_MODEL, passive: false, estimate: { inputTokens: 100_000, outputTokens: 0 }, now: s3.clock.now() });
     assert.equal(rCap.ok, true);
-    if (rCap.ok) s3.budget.settle(rCap.id, 'smart-model', { inputTokens: 20_000_000, outputTokens: 0 }, s3.clock.now());
+    if (rCap.ok) s3.budget.settle(rCap.id, GEMINI_MODEL, { inputTokens: 20_000_000, outputTokens: 0 }, s3.clock.now());
     // First attempt fails to send notice (e.g. socket hiccup) -> 0 notices sent and kv flag NOT burned.
     s3.wa.sendError = new Error('transient_send_error');
     const rNoticeFail = await s3.engine.onMessage(
@@ -955,7 +977,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal(s3.wa.sent.length, 1);
 
     // 4. Transport sendMessage error after LLM succeeds must NOT trigger an LLM retry or double-count cost.
-    const s4 = setup({ GEMINI_MAX_ATTEMPTS: '2' });
+    const s4 = setup();
     s4.wa.sendError = new Error('socket closed mid-send');
     const rSendFail = await s4.engine.onMessage(
       groupMsg(s4.groupId, { messageId: 'send_fail_1', text: '@SinoBridge explica', mentions: ['999000111@lid'] }),
@@ -986,7 +1008,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
       },
       clock.now(),
     );
-    store.claimTranscript(aWithRef.id, clock.now(), 3);
+    store.claimTranscript(aWithRef.id);
 
     const aNoRef = store.insertMessage(
       {
@@ -1001,7 +1023,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
       { chatId: groupId, triggerMessageId: aWithRef.id, requesterId: 'u1', intent: 'ask', instruction: 'hi', targetKind: 'none' },
       clock.now(),
     );
-    budget.reserve({ task: 'respond', model: 'smart-model', passive: false, estimate: { inputTokens: 1000, outputTokens: 100 }, now: clock.now() });
+    budget.reserve({ task: 'respond', model: GEMINI_MODEL, passive: false, estimate: { inputTokens: 1000, outputTokens: 100 }, now: clock.now() });
 
     // Restart just 1 second later (well below any 10-minute TTL): EVERYTHING orphaned must recover immediately!
     clock.advance(1_000);
@@ -1185,7 +1207,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     );
     assert.equal(rNatural.status, 'replied');
     assert.equal(llm.respondCalls.at(-1)?.instruction, 'traduza pro ICE');
-    assert.equal(llm.respondCalls.at(-1)?.target?.waId, 'pt_target');
+    assert.equal(llm.respondCalls.at(-1)?.targets[0]?.waId, 'pt_target');
 
     // 5. Visible name ICEstente appears in admin /status, /pausar, /retomar replies.
     const adminDm = (id: string, text: string): InboundMessage => ({
@@ -1227,8 +1249,8 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     }));
     const [first] = llm.respondCalls;
     assert.equal(first?.requesterName, 'ICE');
-    assert.equal(first.target?.text, toIce);
-    assert.equal(first.target.senderName, 'Wei');
+    assert.equal(first.targets[0]?.text, toIce);
+    assert.equal(first.targets[0]?.senderName, 'Wei');
     assert.ok(first.context.every((m) => m.chatId === groupId));
 
     // Another authorized participant requests the forwarded text, with no known name.
@@ -1237,8 +1259,8 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     }));
     const second = llm.respondCalls[1]!;
     assert.equal(second.requesterName, null);
-    assert.equal(second.target?.text, aboutIce);
-    assert.equal(second.target.isForwarded, true);
+    assert.equal(second.targets[0]?.text, aboutIce);
+    assert.equal(second.targets[0]!.isForwarded, true);
     assert.equal(llm.respondCalls.length, 2);
     assert.equal(llm.expandCalls.length, 0);
   });
@@ -1278,8 +1300,8 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal(rFwd.status, 'replied');
     const forwarded = llm.respondCalls.at(-1)!;
     assert.equal(forwarded.requesterName, 'ICE');
-    assert.equal(forwarded.target?.transcript, transcript);
-    assert.equal(forwarded.target.isForwarded, true);
+    assert.equal(forwarded.targets[0]?.transcript, transcript);
+    assert.equal(forwarded.targets[0]!.isForwarded, true);
     const callsAfterFirst = llm.respondCalls.length;
 
     // 2. ICE expresses natural confusion WITHOUT quoting or using any command ("没听懂，能再说简单点吗？").
@@ -1396,7 +1418,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal(llm.respondCalls.length, 1, 'redundant lone mentions during batch/in-flight must not generate extra replies');
     assert.equal(llm.respondCalls[0]?.intent, 'translate');
     assert.equal(llm.respondCalls[0]?.responseLang, 'zh');
-    assert.equal(llm.respondCalls[0]?.target?.waId, 'fwd_single_pt');
+    assert.equal(llm.respondCalls[0]?.targets[0]?.waId, 'fwd_single_pt');
 
     // 2. Lone @ICEstente AFTER the reply finishes -> processed as broader contextual explanation carrying prior reply + original message!
     llm.onRespond = async () => ({ text: 'Explicação contextual ampliada.', usage: { inputTokens: 250, outputTokens: 40 } });
@@ -1406,7 +1428,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal(llm.respondCalls.length, 2);
     const expandCtxCall = llm.respondCalls[1]!;
     assert.equal(expandCtxCall.intent, 'explain');
-    assert.equal(expandCtxCall.target?.waId, 'fwd_single_pt');
+    assert.equal(expandCtxCall.targets[0]?.waId, 'fwd_single_pt');
     assert.ok(expandCtxCall.context.some((m) => m.isBot), 'post-reply lone mention carries previous bot reply for broader explanation');
 
     // 3. Explicit Portuguese instruction in DM when DM_DEFAULT_LANG=zh -> kept as ask with full instruction, replies in pt (never hijacked as explain target=self).
@@ -1417,7 +1439,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     const ptInsCall = llm.respondCalls.at(-1)!;
     assert.equal(ptInsCall.intent, 'ask');
     assert.equal(ptInsCall.instruction, 'Explique em português o que significa Canal Verde.');
-    assert.equal(ptInsCall.target, null);
+    assert.equal(ptInsCall.targets.length, 0);
     // Even with > HISTORY_WINDOW_MESSAGES (2) in DM, 0 expandQuery calls were made!
     assert.equal(llm.expandCalls.length, 0);
 
@@ -1505,7 +1527,7 @@ describe('Phase 4 contextual memory', () => {
     const prompt = llm.respondCalls.at(-1)!;
     assert.ok(prompt.context.some(m => m.waId === 'update'));
     assert.ok(prompt.memory?.some(note => note.includes('Deborah cuida')));
-    assert.equal(prompt.target?.transcript, '帮我看看 Deborah 说什么');
+    assert.equal(prompt.targets[0]?.transcript, '帮我看看 Deborah 说什么');
     assert.equal(prompt.instruction, '', 'do not repeat the transcript in the prompt');
 
     llm.onTranscribe = async () => ({ text: 'O que Deborah disse no grupo Mare?', lang: 'pt', usage: { inputTokens: 16, outputTokens: 8 } });
@@ -1596,7 +1618,7 @@ describe('Phase 4 contextual memory', () => {
     const group = llm.respondCalls.at(-1)!;
     assert.equal(group.requesterName, 'ICE');
     assert.equal(group.chatName, 'Amigos BR-CN');
-    assert.equal(group.target?.senderName, 'Daniel');
+    assert.equal(group.targets[0]?.senderName, 'Daniel');
     assert.deepEqual(group.context.map(m => m.senderName), ['ICE', 'Daniel']);
     assert.deepEqual(llm.consolidateCalls.at(-1)!.messages.map(m => m.senderName), ['ICE', 'Daniel', 'ICE']);
 
@@ -1610,7 +1632,7 @@ describe('Phase 4 contextual memory', () => {
     assert.equal(llm.consolidateCalls.at(-1)!.messages[0]!.senderName, 'ICE');
     await engine.onMessage(dm('forward', 'Daniel, confirme.', { ...alias, isForwarded: true }));
     await engine.memory.idle();
-    const forwarded = llm.respondCalls.at(-1)!.target!;
+    const forwarded = llm.respondCalls.at(-1)!.targets[0]!;
     assert.equal(forwarded.senderName, 'ICE');
     assert.equal(forwarded.isForwarded, true);
     assert.equal(forwarded.text, 'Daniel, confirme.');
@@ -1726,7 +1748,7 @@ describe('Phase 4 contextual memory', () => {
     llm.onRespond = async () => ({ text: 'Sem fonte.', usage: { inputTokens: 10, outputTokens: 3 } });
     await engine.onMessage(dm('follow', '继续', { quoted: { messageId: first.responseWaId, text: 'Alfa foi confirmado.', sender: { jid: [...wa.bot.ids][0]! } } }));
     const prompt = llm.respondCalls.at(-1)!;
-    assert.equal(prompt.target, null);
+    assert.equal(prompt.targets.length, 0);
     assert.equal(prompt.quotedFallbackText, null);
     assert.ok(prompt.context.every(m => m.chatId !== groupId && m.waId !== first.responseWaId));
     await engine.onMessage(groupMsg(groupId, { messageId: 'gap', senderName: 'Deborah', text: 'Deborah falou durante a ausência.' }));

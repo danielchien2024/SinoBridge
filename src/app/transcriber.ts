@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { BudgetDenyReason, BudgetLedger } from '../budget/ledger.ts';
-import { effectiveMaxOutputTokens } from '../budget/pricing.ts';
+import { GEMINI_MODEL } from '../budget/pricing.ts';
 import type { Config } from '../config.ts';
 import { detectLang } from '../domain/text.ts';
 import type { StoredMessage } from '../domain/types.ts';
@@ -16,12 +16,7 @@ export interface TranscribeAttemptResult {
 }
 
 const AUDIO_TOKENS_PER_SECOND = 32;
-const AUDIO_MAX_ATTEMPTS = 3;
-const RETRY_BACKOFF_MS = [30_000, 90_000, 180_000] as const;
-
-function retryDelayMs(attempt: number): number {
-  return RETRY_BACKOFF_MS[Math.min(Math.max(0, attempt - 1), RETRY_BACKOFF_MS.length - 1)]!;
-}
+const RETRY_BACKOFF_MS = [30_000, 90_000] as const;
 
 /**
  * Single-pass audio transcriber (passive queue + on-demand).
@@ -52,7 +47,7 @@ export class Transcriber {
     log: Logger;
     isPaused: () => boolean;
     onCompleted: (msg: StoredMessage) => void;
-    isChatActive?: (chatId: string) => Promise<boolean>;
+    isChatActive: (chatId: string) => Promise<boolean>;
   }) {
     this.onCompleted = deps.onCompleted;
     this.store = deps.store;
@@ -63,7 +58,7 @@ export class Transcriber {
     this.clock = deps.clock;
     this.log = deps.log;
     this.isPaused = deps.isPaused;
-    this.isChatActive = deps.isChatActive ?? (async () => true);
+    this.isChatActive = deps.isChatActive;
   }
 
   /** Ensures a specific audio message is transcribed once (interactive priority). */
@@ -73,19 +68,10 @@ export class Transcriber {
       const result = await existing;
       if (result.status !== 'deferred_budget' || !work.admitted) return result;
     }
-    const msg = this.store.getMessage(messageId);
-    if (!msg) return { message: null, status: 'unavailable' };
-    if (msg.transcriptStatus === 'done') return { message: msg, status: 'done' };
-    if (msg.kind !== 'audio' || msg.transcriptStatus === 'skipped' || !msg.mediaRef) {
-      return { message: msg, status: 'unavailable' };
-    }
-
-    if (!this.store.claimTranscript(messageId, this.clock.now(), AUDIO_MAX_ATTEMPTS)) {
-      const fresh = this.store.getMessage(messageId);
-      return { message: fresh, status: fresh?.transcriptStatus === 'done' ? 'done' : 'failed' };
-    }
-    const fresh = this.store.getMessage(messageId);
-    return fresh ? this.track(fresh, false, work) : { message: null, status: 'unavailable' };
+    const claimed = this.store.claimTranscript(messageId);
+    if (claimed) return this.track(claimed, false, work);
+    const message = this.store.getMessage(messageId);
+    return { message, status: message?.transcriptStatus === 'done' ? 'done' : 'unavailable' };
   }
 
   /** Sequentially drains pending passive audio transcriptions with monotonic cursor (never loops). */
@@ -95,7 +81,7 @@ export class Transcriber {
     let cursorId = 0;
 
     while (!this.isPaused()) {
-      const claimed = this.store.claimNextTranscript(this.clock.now(), AUDIO_MAX_ATTEMPTS, cursorId);
+      const claimed = this.store.claimNextTranscript(this.clock.now(), cursorId);
       if (!claimed) break;
       cursorId = claimed.id;
       const result = await this.track(claimed, true);
@@ -116,6 +102,12 @@ export class Transcriber {
     const p = this.runClaimed(msg, passive, work).finally(() => this.inFlight.delete(msg.id));
     this.inFlight.set(msg.id, p);
     return p;
+  }
+
+  private fail(msg: StoredMessage, retryable: boolean) {
+    const delay = RETRY_BACKOFF_MS[msg.transcriptAttempts];
+    const retryAt = retryable && delay ? this.clock.now() + delay : null;
+    return { message: this.store.failTranscript(msg.id, retryAt), retryAt };
   }
 
   private async runClaimed(msg: StoredMessage, passive: boolean, work: PaidWork): Promise<TranscribeAttemptResult> {
@@ -140,10 +132,7 @@ export class Transcriber {
     }
 
     if (!payload) {
-      const terminal = !downloadFailed;
-      const nextRetryAt = terminal ? null : this.clock.now() + retryDelayMs(msg.transcriptAttempts + 1);
-      this.store.failTranscript(msg.id, AUDIO_MAX_ATTEMPTS, terminal, nextRetryAt);
-      return { message: this.store.getMessage(msg.id), status: 'unavailable' };
+      return { message: this.fail(msg, downloadFailed).message, status: 'unavailable' };
     }
 
     // Content-hash deduplication: reuse prior transcript for identical audio bytes at 0 cost.
@@ -175,13 +164,10 @@ export class Transcriber {
 
   private async transcribeBytes(msg: StoredMessage, payload: { bytes: Uint8Array; mimeType: string },
     audioSha256: string, passive: boolean, work: PaidWork): Promise<TranscribeAttemptResult> {
-    const model = this.config.llm.models.transcribe;
+    const model = GEMINI_MODEL;
     const seconds = Math.max(1, msg.audioSeconds ?? 30);
     const audioInputTokens = Math.ceil(seconds * AUDIO_TOKENS_PER_SECOND);
-    const maxOutputTokens = effectiveMaxOutputTokens('transcribe', this.config.llm.maxOutputTokens, null, {
-      model,
-      audioSeconds: seconds,
-    });
+    const maxOutputTokens = Math.min(8192, Math.max(2048, Math.ceil(seconds * 15)));
 
     const step = await callPaid(this.budget, this.clock, () => this.isChatActive(msg.chatId), work, {
       task: 'transcribe', model, passive,
@@ -200,6 +186,7 @@ export class Transcriber {
         lang,
         attempt: msg.transcriptAttempts + 1,
         recovered: msg.transcriptAttempts > 0,
+        ...out.usage,
         costMicros: step.costMicros,
         transcript: out.text,
       });
@@ -211,18 +198,15 @@ export class Transcriber {
       if (step.kind === 'budget_denied') return { message: msg, status: 'deferred_budget', budgetReason: step.reason };
       return { message: msg, status: step.kind === 'unauthorized' ? 'unauthorized' : 'failed', stopQueue: true };
     }
-    const terminal = !step.retryable;
-    const attempt = msg.transcriptAttempts + 1;
-    const nextRetryAt = terminal ? null : this.clock.now() + retryDelayMs(attempt);
-    const nextStatus = this.store.failTranscript(msg.id, AUDIO_MAX_ATTEMPTS, terminal, nextRetryAt);
+    const { message, retryAt } = this.fail(msg, step.retryable);
     this.log.warn('transcribe.failed', {
       messageId: msg.id,
-      attempt,
-      nextStatus,
-      nextRetryAt: nextStatus === 'pending' ? nextRetryAt : null,
+      attempt: message.transcriptAttempts,
+      nextStatus: message.transcriptStatus,
+      nextRetryAt: retryAt,
       possiblyBilled: step.possiblyBilled,
       error: step.error,
     });
-    return { message: this.store.getMessage(msg.id), status: 'failed' };
+    return { message, status: 'failed' };
   }
 }

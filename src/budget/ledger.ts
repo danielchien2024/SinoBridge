@@ -1,9 +1,8 @@
-import { transaction, type Db } from '../memory/database.ts';
-import { costMicros, priceFor, usdToMicros, type PriceTable, type TokenUsage } from './pricing.ts';
+import { DatabaseSync } from 'node:sqlite';
+import { transaction } from '../memory/database.ts';
+import { costMicros, priceFor, PRICING, usdToMicros, type PriceTable, type TokenUsage } from './pricing.ts';
 
-export interface BudgetConfig {
-  timeZone: string;
-}
+const billingDate = new Intl.DateTimeFormat('sv-SE', { timeZone: 'America/Los_Angeles', dateStyle: 'short' });
 
 export type BudgetDenyReason = 'monthly_limit';
 
@@ -31,46 +30,54 @@ export interface ReserveInput {
   now: number;
 }
 
-export type ReserveResult =
-  | { ok: true; id: number; reservedMicros: number; day: string; month: string }
-  | { ok: false; reason: BudgetDenyReason; reservedMicros: number; snapshot: BudgetSnapshot };
+type ReserveResult =
+  | { ok: true; id: number }
+  | { ok: false; reason: BudgetDenyReason };
 
-export interface SettleResult {
-  actualMicros: number;
-}
-
-/** Formats epoch ms into YYYY-MM-DD and YYYY-MM in the given IANA time zone. */
-export function budgetPeriod(now: number, timeZone: string): { day: string; month: string } {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).formatToParts(new Date(now));
-  const y = parts.find((p) => p.type === 'year')?.value ?? '1970';
-  const m = parts.find((p) => p.type === 'month')?.value ?? '01';
-  const d = parts.find((p) => p.type === 'day')?.value ?? '01';
-  return { day: `${y}-${m}-${d}`, month: `${y}-${m}` };
-}
-
-/**
- * Preventive, persistent spend controller backed by SQLite.
- * - Reserves estimated worst-case spend inside BEGIN IMMEDIATE before any LLM call.
- * - Fails closed when a model has no configured price.
- */
 export class BudgetLedger {
-  private readonly db: Db;
-  private readonly cfg: BudgetConfig;
+  private readonly db: DatabaseSync;
   private readonly pricing: PriceTable;
 
-  constructor(db: Db, cfg: BudgetConfig, pricing: PriceTable) {
-    this.db = db;
-    this.cfg = cfg;
+  constructor(file: string, pricing: PriceTable = PRICING) {
     this.pricing = pricing;
+    this.db = new DatabaseSync(file);
+    // Hold the file lock until shutdown so recovery cannot settle another process's work.
+    try {
+      this.db.exec(`
+        PRAGMA locking_mode=EXCLUSIVE;
+        BEGIN EXCLUSIVE;
+        CREATE TABLE IF NOT EXISTS budget_ledger (
+          id INTEGER PRIMARY KEY,
+          created_at INTEGER NOT NULL,
+          day TEXT NOT NULL,
+          month TEXT NOT NULL,
+          task TEXT NOT NULL,
+          model TEXT NOT NULL,
+          passive INTEGER NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('reserved', 'settled', 'released')),
+          reserved_micros INTEGER NOT NULL,
+          actual_micros INTEGER,
+          input_tokens INTEGER,
+          output_tokens INTEGER,
+          ref TEXT,
+          settled_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_budget_month ON budget_ledger (month);
+        CREATE INDEX IF NOT EXISTS idx_budget_reserved ON budget_ledger (status, created_at) WHERE status = 'reserved';
+        COMMIT;
+      `);
+    } catch (err) {
+      this.db.close();
+      throw err;
+    }
+  }
+
+  close(): void {
+    this.db.close();
   }
 
   snapshot(now: number): BudgetSnapshot {
-    return this.snapshotFor(budgetPeriod(now, this.cfg.timeZone).month);
+    return this.snapshotFor(billingDate.format(now).slice(0, 7));
   }
 
   private snapshotFor(month: string): BudgetSnapshot {
@@ -88,12 +95,13 @@ export class BudgetLedger {
   reserve(input: ReserveInput): ReserveResult {
     const price = priceFor(this.pricing, input.model);
     const reservedMicros = costMicros(price, input.estimate);
-    const { day, month } = budgetPeriod(input.now, this.cfg.timeZone);
+    const day = billingDate.format(input.now);
+    const month = day.slice(0, 7);
 
     return transaction(this.db, () => {
       const snap = this.snapshotFor(month);
       if (!input.continuation && (!snap.monthlyRemainingMicros || reservedMicros > snap.monthlyRemainingMicros)) {
-        return { ok: false, reason: 'monthly_limit', reservedMicros, snapshot: snap };
+        return { ok: false, reason: 'monthly_limit' };
       }
 
       const r = this.db
@@ -103,12 +111,12 @@ export class BudgetLedger {
         )
         .run(input.now, day, month, input.task, input.model, input.passive ? 1 : 0, reservedMicros, input.ref ?? null);
 
-      return { ok: true, id: Number(r.lastInsertRowid), reservedMicros, day, month };
+      return { ok: true, id: Number(r.lastInsertRowid) };
     });
   }
 
   /** Replaces a reservation with the actual billed token cost. */
-  settle(id: number, model: string, usage: TokenUsage, now: number): SettleResult {
+  settle(id: number, model: string, usage: TokenUsage, now: number): number {
     const price = priceFor(this.pricing, model);
     const actualMicros = costMicros(price, usage);
 
@@ -116,7 +124,7 @@ export class BudgetLedger {
       `UPDATE budget_ledger SET status='settled', actual_micros=?, input_tokens=?, output_tokens=?, settled_at=?
        WHERE id=? AND status='reserved'`,
     ).run(actualMicros, usage.inputTokens, usage.outputTokens, now, id);
-    return { actualMicros: result.changes ? actualMicros : 0 };
+    return result.changes ? actualMicros : 0;
   }
 
   /** Releases a reservation when an error occurred before any billable API call was executed. */
@@ -133,12 +141,12 @@ export class BudgetLedger {
    * Conservatively settles a reservation at its reserved ceiling when an API call
    * failed ambiguously (e.g., timeout after sending request) so retries cannot bypass caps.
    */
-  settleUnknown(id: number, now: number): SettleResult {
+  settleUnknown(id: number, now: number): number {
     const row = this.db.prepare(
       `UPDATE budget_ledger SET status='settled', actual_micros=reserved_micros, settled_at=?
        WHERE id=? AND status='reserved' RETURNING actual_micros`,
     ).get(now, id);
-    return { actualMicros: Number(row?.actual_micros ?? 0) };
+    return Number(row?.actual_micros ?? 0);
   }
 
   /**

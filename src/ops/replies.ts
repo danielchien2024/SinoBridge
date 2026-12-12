@@ -8,7 +8,7 @@ export function budgetExceededReply(lang: Lang): string {
   return lang === 'zh' ? '本月 API 预算余额不足，无法开始新的请求。' : 'O saldo mensal da API é insuficiente para iniciar este pedido.';
 }
 
-export function audioUnavailableReply(lang: Lang, reason: 'too_long' | 'failed' | 'disabled' | 'unavailable'): string {
+export function audioUnavailableReply(lang: Lang, reason: 'too_long' | 'disabled' | 'unavailable'): string {
   if (lang === 'zh') {
     if (reason === 'too_long') return '这段语音超过允许的最大时长，无法转写。';
     if (reason === 'disabled') return '语音转写功能当前已关闭。';
@@ -32,7 +32,7 @@ export function truncatedNotice(lang: Lang): string {
 }
 
 export function statusReply(input: {
-  botName?: string;
+  botName: string;
   paused: boolean;
   budget: BudgetSnapshot;
   activeGroups: number;
@@ -40,8 +40,7 @@ export function statusReply(input: {
   pendingLeaveGroups: number;
   pendingTranscripts: number;
 }): string {
-  const { paused, budget } = input;
-  const botName = input.botName ?? 'ICEstente';
+  const { paused, budget, botName } = input;
   return [
     `${botName} — ${paused ? 'PAUSADO' : 'ATIVO'}`,
     `Mês (${budget.month}): ${usd(budget.monthSpentMicros)} / ${usd(budget.monthlyLimitMicros)} · saldo ${usd(budget.monthlyRemainingMicros)}`,

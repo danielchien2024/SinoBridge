@@ -1,15 +1,12 @@
+import type { Config } from '../config.ts';
 import { estimateTokens, fold } from '../domain/text.ts';
 import type { Intent, StoredMessage } from '../domain/types.ts';
 import { buildFtsQuery, extractTerms } from './search.ts';
 import type { Store, StoredNote } from './store.ts';
 
-export interface RetrievalConfig {
-  recentMessages: number;
-  maxRetrieved?: number;
-  contextTokenBudget: number;
-}
+const SEARCH_LIMIT = 20;
 
-export interface RetrievalInput {
+interface RetrievalInput {
   triggerMessage: StoredMessage;
   intent: Intent;
   targets?: readonly StoredMessage[];
@@ -31,13 +28,12 @@ function body(message: StoredMessage): string {
 }
 
 /** Keep the evidence for each note even when the original itself does not need to be quoted. */
-export function retrieveContext(store: Store, cfg: RetrievalConfig, input: RetrievalInput) {
+export function retrieveContext(store: Store, cfg: Config['retrieval'], input: RetrievalInput) {
   const { triggerMessage, intent, terms, targets = [], priorReply, ice } = input;
   const { chatId } = triggerMessage;
   const readable = input.readable ?? ((m: StoredMessage) => m.chatId === chatId);
   const target = targets[0];
   const history = intent !== 'translate' && intent !== 'transcribe';
-  const limit = cfg.maxRetrieved ?? 20;
   const picked = new Map<number, StoredMessage>();
   const evidence = new Set<number>();
   const memory: string[] = [];
@@ -63,9 +59,11 @@ export function retrieveContext(store: Store, cfg: RetrievalConfig, input: Retri
   for (const m of targets) add(m, true);
   const prior = priorReply && store.requestByResponseMessage(priorReply.id);
 
-  const notes = (input.notes ?? []).map(note => ({ scope: chatId, note, relevant: matchesTopic(note.text, terms) }));
+  const markRelevance = (scope: string, notes: readonly StoredNote[]) =>
+    notes.map(note => ({ scope, note, relevant: matchesTopic(note.text, terms) }));
+  const notes = markRelevance(chatId, input.notes ?? []);
   const query = history ? buildFtsQuery(terms) : null;
-  const hits = query && ice?.groups.size ? store.search([...ice.groups.keys()], query, limit, {
+  const hits = query && ice?.groups.size ? store.search([...ice.groups.keys()], query, SEARCH_LIMIT, {
     audience: ice.id, terms, since: triggerMessage.timestamp - 86_400_000,
   }) : [];
   const related = new Set(hits.map(m => m.chatId));
@@ -76,7 +74,7 @@ export function retrieveContext(store: Store, cfg: RetrievalConfig, input: Retri
     }
     for (const scope of ice.groups.keys()) {
       const visible = store.memory(scope)?.notes.filter(note => note.audience === ice.id) ?? [];
-      const candidates = visible.map(note => ({ scope, note, relevant: matchesTopic(note.text, terms) }));
+      const candidates = markRelevance(scope, visible);
       if (ice.named.includes(scope) || candidates.some(n => n.relevant)) related.add(scope);
       if (related.has(scope)) notes.push(...candidates);
     }
@@ -124,7 +122,7 @@ export function retrieveContext(store: Store, cfg: RetrievalConfig, input: Retri
     const extra = targets.filter(m => m.id !== triggerMessage.id || m.isForwarded).flatMap(m => extractTerms(body(m)));
     if (input.expandedTerms) extra.push(...input.expandedTerms);
     const localQuery = extra.length ? buildFtsQuery([...terms, ...extra]) : query;
-    if (localQuery) for (const m of store.search(chatId, localQuery, limit)) add(m);
+    if (localQuery) for (const m of store.search(chatId, localQuery, SEARCH_LIMIT)) add(m);
   }
   const messages = [...picked.values()].sort((a, b) => a.timestamp - b.timestamp || a.id - b.id);
   return { messages, memory, groupNames, sourceIds: [...evidence], estimatedTokens };

@@ -12,7 +12,6 @@ import makeWASocket, {
   type UserFacingSocketConfig,
   type WAMessage,
   type WAMessageKey,
-  type WASocket,
 } from 'baileys';
 import pino from 'pino';
 import qrcode from 'qrcode-terminal';

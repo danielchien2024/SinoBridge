@@ -19,44 +19,9 @@ export interface ChatRow {
   memoryScope: string | null;
 }
 
-export interface NewMessage {
-  chatId: string;
-  waId: string;
-  senderId: string;
-  senderName: string | null;
-  timestamp: number;
-  kind: MessageKind;
-  text: string | null;
-  lang: DetectedLang;
-  quotedWaId: string | null;
-  quotedText: string | null;
-  isBot: boolean;
-  isForwarded: boolean;
-  audioSeconds: number | null;
-  mediaRef: string | null;
-  transcriptStatus: TranscriptStatus;
-}
+type NewMessage = Omit<StoredMessage, 'id' | 'transcript' | 'transcriptLang' | 'transcriptAttempts'>;
 
 export type RequestStatus = 'pending' | 'done' | 'denied' | 'failed' | 'expired';
-
-export interface RequestRow {
-  id: number;
-  chatId: string;
-  triggerMessageId: number;
-  requesterId: string;
-  intent: Intent;
-  instruction: string;
-  targetKind: string;
-  targetMessageId: number | null;
-  responseLang: string | null;
-  status: RequestStatus;
-  statusReason: string | null;
-  responseMessageId: number | null;
-  sources: number[];
-  model: string | null;
-  costMicros: number;
-  createdAt: number;
-}
 
 export interface ResolvedIdentity {
   /** Stable person id: phone JID when known, otherwise the (LID) JID. */
@@ -104,28 +69,6 @@ function toChat(r: Row): ChatRow {
     leaveAfter: n(r['leave_after']),
     evaluatedAt: n(r['evaluated_at']),
     memoryScope: s(r['memory_scope']),
-  };
-}
-
-function toRequest(r: Row): RequestRow {
-  const sources = s(r['sources']);
-  return {
-    id: Number(r['id']),
-    chatId: String(r['chat_id']),
-    triggerMessageId: Number(r['trigger_message_id']),
-    requesterId: String(r['requester_id']),
-    intent: String(r['intent']) as Intent,
-    instruction: String(r['instruction']),
-    targetKind: String(r['target_kind']),
-    targetMessageId: n(r['target_message_id']),
-    responseLang: s(r['response_lang']),
-    status: String(r['status']) as RequestStatus,
-    statusReason: s(r['status_reason']),
-    responseMessageId: n(r['response_message_id']),
-    sources: sources ? (JSON.parse(sources) as number[]) : [],
-    model: s(r['model']),
-    costMicros: Number(r['cost_micros']),
-    createdAt: Number(r['created_at']),
   };
 }
 
@@ -275,9 +218,9 @@ export class Store {
     }
   }
 
-  listChats(statuses: readonly ChatStatus[], type: ChatType = 'group'): ChatRow[] {
+  listGroups(statuses: readonly ChatStatus[]): ChatRow[] {
     const placeholders = statuses.map(() => '?').join(',');
-    return this.all(`SELECT * FROM chats WHERE type = ? AND status IN (${placeholders}) ORDER BY id`, type, ...statuses).map(toChat);
+    return this.all(`SELECT * FROM chats WHERE type = 'group' AND status IN (${placeholders}) ORDER BY id`, ...statuses).map(toChat);
   }
 
   // ---------------------------------------------------------------- identity
@@ -327,7 +270,7 @@ export class Store {
         return { id: Number(existing?.['id']), inserted: false };
       }
       const id = r.lastInsertRowid;
-      this.reindex(id);
+      if (!m.isBot && m.text?.trim()) this.reindex(id);
       return { id, inserted: true };
     });
   }
@@ -396,39 +339,34 @@ export class Store {
     if (!text?.trim() && !transcript?.trim()) return;
     const kindMarker = String(r['kind']) === 'audio' ? 'audio voz 语音' : null;
     const body = [s(r['sender_name']), kindMarker, text, transcript].filter(Boolean).join('\n');
-    if (body.trim()) this.run('INSERT INTO message_fts (rowid, body) VALUES (?, ?)', id, toIndexText(body));
+    this.run('INSERT INTO message_fts (rowid, body) VALUES (?, ?)', id, toIndexText(body));
   }
 
   // ---------------------------------------------------------------- transcripts
   /** Atomically claims a specific message for transcription. */
-  claimTranscript(id: number, now: number, maxAttempts: number): boolean {
-    return (
-      this.run(
-        `UPDATE messages SET transcript_status = 'processing', transcript_claimed_at = ?
-         WHERE id = ? AND transcript_status IN ('pending', 'none', 'failed') AND transcript_attempts < ? AND media_ref IS NOT NULL`,
-        now, id, maxAttempts,
-      ).changes === 1
-    );
+  claimTranscript(id: number): StoredMessage | null {
+    const row = this.get(`UPDATE messages SET transcript_status = 'processing'
+      WHERE id=? AND kind='audio' AND transcript_status IN ('pending', 'none') AND media_ref IS NOT NULL RETURNING *`, id);
+    return row ? toMessage(row) : null;
   }
 
   /** Claims the oldest ready pending transcription from a freshly active chat, respecting retry backoff and cursor. */
-  claimNextTranscript(now: number, maxAttempts: number, afterId = 0): StoredMessage | null {
+  claimNextTranscript(now: number, afterId: number): StoredMessage | null {
     const r = this.get(
-      `UPDATE messages SET transcript_status = 'processing', transcript_claimed_at = ?
+      `UPDATE messages SET transcript_status = 'processing'
        WHERE id = (
          SELECT m.id FROM messages m
          JOIN chats c ON c.id = m.chat_id
          WHERE c.status = 'active'
            AND (c.type = 'direct' OR c.evaluated_at IS NOT NULL)
            AND m.transcript_status = 'pending'
-           AND m.transcript_attempts < ?
            AND m.media_ref IS NOT NULL
            AND (m.transcript_next_retry_at IS NULL OR m.transcript_next_retry_at <= ?)
            AND m.id > ?
          ORDER BY m.id LIMIT 1
        )
        RETURNING *`,
-      now, maxAttempts, now, afterId,
+      now, afterId,
     );
     return r ? toMessage(r) : null;
   }
@@ -459,30 +397,27 @@ export class Store {
     transaction(this.db, () => {
       this.run(
         `UPDATE messages SET transcript = ?, transcript_lang = ?, transcript_model = ?, audio_sha256 = COALESCE(?, audio_sha256),
-           transcript_status = 'done', transcript_claimed_at = NULL, transcript_next_retry_at = NULL, media_ref = NULL WHERE id = ?`,
+           transcript_status = 'done', transcript_next_retry_at = NULL, media_ref = NULL WHERE id = ?`,
         transcript, lang, model, audioSha256 ?? null, id,
       );
       this.reindex(id);
     });
   }
 
-  /** Records a failed attempt; returns to pending with optional retry backoff until attempts are exhausted. */
-  failTranscript(id: number, maxAttempts: number, terminal = false, nextRetryAt: number | null = null): TranscriptStatus {
-    const t = terminal ? 1 : 0;
-    this.run(
-      `UPDATE messages SET transcript_attempts = transcript_attempts + 1, transcript_claimed_at = NULL,
-         transcript_status = CASE WHEN ? = 1 OR transcript_attempts + 1 >= ? THEN 'failed' ELSE 'pending' END,
-         transcript_next_retry_at = CASE WHEN ? = 1 OR transcript_attempts + 1 >= ? THEN NULL ELSE ? END,
-         media_ref = CASE WHEN ? = 1 OR transcript_attempts + 1 >= ? THEN NULL ELSE media_ref END
-       WHERE id = ?`,
-      t, maxAttempts, t, maxAttempts, nextRetryAt, t, maxAttempts, id,
+  /** A terminal failure discards the download reference. */
+  failTranscript(id: number, retryAt: number | null): StoredMessage {
+    const row = this.get(
+      `UPDATE messages SET transcript_attempts = transcript_attempts + 1,
+         transcript_status = ?, transcript_next_retry_at = ?, media_ref = CASE WHEN ? IS NULL THEN NULL ELSE media_ref END
+       WHERE id = ? RETURNING *`,
+      retryAt === null ? 'failed' : 'pending', retryAt, retryAt, id,
     );
-    return (this.getMessage(id)?.transcriptStatus ?? 'failed');
+    return toMessage(row!);
   }
 
   /** Returns a claimed message to the queue without counting an attempt (e.g. budget deferral). */
   releaseTranscript(id: number, status: TranscriptStatus = 'pending'): void {
-    this.run("UPDATE messages SET transcript_status = ?, transcript_claimed_at = NULL WHERE id = ? AND transcript_status = 'processing'", status, id);
+    this.run("UPDATE messages SET transcript_status = ? WHERE id = ? AND transcript_status = 'processing'", status, id);
   }
 
   /** Startup recovery (single-instance): immediately recovers all interrupted 'processing' transcriptions. */
@@ -490,7 +425,6 @@ export class Store {
     return this.run(
       `UPDATE messages
        SET transcript_status = CASE WHEN media_ref IS NULL THEN 'failed' ELSE ? END,
-           transcript_claimed_at = NULL,
            transcript_next_retry_at = NULL
        WHERE transcript_status = 'processing'`,
       targetStatus,
@@ -516,14 +450,14 @@ export class Store {
     return { id: Number(existing?.['id']), inserted: false };
   }
 
-  getRequest(id: number): RequestRow | null {
-    const r = this.get('SELECT * FROM requests WHERE id = ?', id);
-    return r ? toRequest(r) : null;
+  getRequest(id: number) {
+    const r = this.get('SELECT status, status_reason, cost_micros FROM requests WHERE id = ?', id);
+    return r ? { status: r.status as RequestStatus, statusReason: s(r.status_reason), costMicros: Number(r.cost_micros) } : null;
   }
 
-  requestByResponseMessage(messageId: number): RequestRow | null {
-    const r = this.get('SELECT * FROM requests WHERE response_message_id = ?', messageId);
-    return r ? toRequest(r) : null;
+  requestByResponseMessage(messageId: number) {
+    const r = this.get('SELECT target_message_id, sources FROM requests WHERE response_message_id = ?', messageId);
+    return r ? { targetMessageId: n(r.target_message_id), sources: r.sources ? JSON.parse(String(r.sources)) as number[] : [] } : null;
   }
 
   /** Startup recovery (single-instance): immediately expires all interrupted pending requests. */
