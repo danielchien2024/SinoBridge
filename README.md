@@ -37,6 +37,8 @@ A configuração opcional `ICE_ID` identifica ICE por um telefone ou LID já pre
 
 A menção em grupo e a interação privada de ICE acionam a consolidação depois da resposta. O SQLite registra a origem de cada nota. Mensagens anteriores à primeira presença verificável continuam disponíveis no grupo de origem. O bot, o sandbox e a avaliação usam um único `budget.db` em `DATA_DIR`. Execute um desses processos pagos por vez. O primeiro uso importa os gastos do mês dos bancos anteriores e mantém seus registros originais. O ensaio pago `npm run eval:memory` usa apenas conversas sintéticas. [Método e medições](docs/FASE4_ENSAIO_MEMORIA.md)
 
+Uma correção recente confirmada tem precedência sobre a memória. Se houver duas referências plausíveis, ICE pode mencionar o assistente junto à mensagem no grupo correspondente. O [roteiro de revalidação em modo sombra](ROADMAP.md#revalidação-em-modo-sombra) descreve as configurações, os efeitos reais e os casos de teste.
+
 ## Desenvolvimento local
 
 ```powershell
@@ -44,7 +46,7 @@ if (!(Test-Path .env)) { Copy-Item .env.example .env }
 npm install
 npm run typecheck
 npm test
-npm run start:shadow          # executa em modo silencioso (WA_SHADOW_MODE=true)
+npm run start:shadow          # suprime respostas de texto, com conexão e custos reais
 ```
 
 Por padrão, os dados locais ficam em `%LOCALAPPDATA%\SinoBridge` no Windows (fora do OneDrive) e `~/.local/share/sinobridge` no Linux.

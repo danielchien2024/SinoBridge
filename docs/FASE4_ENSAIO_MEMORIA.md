@@ -41,9 +41,11 @@ Use somente as notas fornecidas para responder às dez perguntas em português, 
 
 ## Validação da implementação
 
+> As medições abaixo antecedem a revisão do prompt `2026-12-11.3` e da seleção de contexto. A revisão passou pelos testes offline. A precisão do Gemini, os tokens e a latência desta versão serão reavaliados no [roteiro em modo sombra](../ROADMAP.md#revalidação-em-modo-sombra).
+
 Em 11/12/2026, o motor da Fase 4 recebeu duas conversas sintéticas, três lotes por grupo e as 20 perguntas do gabarito abaixo. Uma menção após cada lote acionou a consolidação. As perguntas individuais, no privado de ICE, indicavam o grupo e pediam resposta breve em português. O adaptador Gemini usou `gemini-4-hydrogen`. O transporte foi simulado, com histórico em SQLite em memória e cobrança no ledger compartilhado. O comando pago `npm run eval:memory` reproduz o roteiro com as tabelas deste documento. Ele emite a resposta, os IDs das fontes que chegaram ao modelo, o gabarito e a latência de cada pergunta.
 
-**Resultado.** A revisão encontrou os elementos do gabarito em **20/20** respostas e o idioma pedido em **20/20**. Nos 18 casos com evidência positiva ou parcial, os IDs exigidos estavam no contexto registrado. Nos dois casos sem evidência, o modelo declarou desconhecer o nome do navio e o número do comprovante. O campo `requests.sources` identifica o material disponível para a resposta inteira. Um ID registrado indica que a fonte foi fornecida ao modelo. A atribuição de cada afirmação foi conferida lendo a resposta e os originais.
+**Resultado.** A revisão encontrou os elementos do gabarito em **20/20** respostas e o idioma pedido em **20/20**. Nos 18 casos com evidência positiva ou parcial, os IDs exigidos estavam no contexto registrado. Nos dois casos sem evidência, o modelo declarou desconhecer o nome do navio e o número do comprovante. O campo `requests.sources` identifica o material disponível para a resposta inteira. Na revisão atual, um ID pode identificar também a origem de uma nota ou resposta anterior cujo texto integral ficou fora do contexto. A atribuição de cada afirmação foi conferida lendo a resposta e os originais.
 
 | Operação na rodada final | Chamadas concluídas | Tokens de entrada | Tokens de saída, incluindo raciocínio | Dos quais raciocínio | Custo |
 |---|---:|---:|---:|---:|---:|

@@ -80,6 +80,7 @@ Cada fase só começa após **aprovação explícita** do responsável pelo proj
 - [x] Recuperação de deltas após falhas e transcrições tardias, incluindo conclusão durante uma consolidação.
 - [x] Orçamento mensal único, admissão por trabalho e recuperação das reservas. Custos pagos dos CLIs entram no mesmo ledger.
 - [x] Testes offline de integração e ensaios isolados da precisão, tokens e latência com o Gemini.
+- [x] Revisão estrutural da recuperação e do prompt. A memória contextualiza o pedido, correções recentes podem atualizar o entendimento antes da consolidação e as fontes continuam rastreáveis. A revisão foi validada offline.
 - [ ] Revalidar a Fase 4 no WhatsApp real em sombra antes de habilitar o piloto interativo.
 
 ### Critérios de aceitação
@@ -88,6 +89,27 @@ Cada fase só começa após **aprovação explícita** do responsável pelo proj
 - Nenhum fato inventado nos casos sem evidência, nenhuma origem externa em prompt ou resposta de grupo e nenhum uso privado de origem inelegível, inclusive em citação ou follow-up. Cobrir grupo autorizado com ICE, sem ICE, sem menção recente e com presença incerta.
 - Comparar `LOW/MEDIUM/HIGH` na consolidação com custo, tokens de entrada, saída e raciocínio, latência por ciclo, precisão dos fatos revisados e qualidade das respostas posteriores. No fluxo real, medir mediana e p95 de ponta a ponta, com e sem consolidação concorrente, para texto, áudio novo, áudio já transcrito e lotes. Separar custos interativos e de memória para observação sob o mesmo limite. Nenhum ciclo sem nova interação elegível ou delta processável e nenhuma retranscrição de áudio concluído.
 - Verificar que todas as novas admissões respeitam o saldo mensal incluindo reservas em voo. A ultrapassagem é atribuível a trabalhos já admitidos. O modo sombra, a deduplicação e a recuperação de reservas seguem cobertos por fakes e SQLite temporário. [Ensaio e limites das medições](docs/FASE4_ENSAIO_MEMORIA.md)
+
+### Revalidação em modo sombra
+
+**Preparação local**
+
+1. Preserve o `.env`, o `DATA_DIR` e a sessão atuais. Confirme a chave do Gemini e defina `ICE_ID` com a entrada de ICE em `AUTHORIZED_NUMBERS` (telefone com DDI ou LID). O campo vazio desativa o perfil pessoal e a consulta entre grupos. Use grupos de teste autorizados e mensagens novas após a confirmação da presença de ICE.
+2. Confira `WA_SHADOW_MODE=true`. Para o roteiro em chinês com áudios, use `DM_DEFAULT_LANG=zh`, `AUDIO_TRANSCRIPTION=eager` e `FORWARD_BATCH_WINDOW_MS` positivo. Revise `UNAUTHORIZED_GROUP_ACTION` e `REJECT_CALLS` antes de iniciar. **A sombra suprime as respostas de texto. Saídas de grupos, rejeições de chamadas, gravações no SQLite e custos do Gemini continuam reais.**
+3. Execute somente `npm run start:shadow`. Confirme `shadowMode=true` em `startup.ready` e `wa.connected`. Use `LOG_LEVEL=info` ou `debug`. Para ler `reply` em `wa.shadow_suppressed_send`, habilite `LOG_MESSAGE_CONTENT=true` apenas durante a inspeção local controlada. Isso também expõe mensagens e transcrições nos logs. Mantenha os registros privados e desative o conteúdo após o teste.
+
+**Casos essenciais**
+
+| Ação | Resultado esperado |
+|---|---|
+| Antes da primeira menção, Deborah envia um prazo no grupo A. Outra pessoa encaminha um texto sobre ela. ICE pergunta “帮我看看Deborah说什么” no privado. | A resposta em chinês distingue a fala original do encaminhamento, identifica o grupo e privilegia a atividade recente. Verifique também uma referência pertinente com mais de 24 horas. |
+| Mencionar o bot em A, aguardar `memory.updated` e depois corrigir o prazo sem menção. Perguntar no privado e em seguida mencionar o bot em A. | A correção confirmada prevalece já no privado. Uma hipótese posterior não muda a decisão. A conversa comum só entra na próxima consolidação elegível do grupo. |
+| Incluir outra Deborah no grupo B com assunto parecido. Perguntar sem grupo e depois indicar B. | Se a dúvida persistir, o assistente orienta ICE a mencioná-lo junto à mensagem no grupo. Com B identificado, não mistura as decisões de A. |
+| Perguntar por um detalhe exclusivo de A em B e no privado de outro autorizado. Retirar ICE de A mantendo outro autorizador. Repetir no privado de ICE e testar o reingresso. | Nenhuma informação de A aparece em B ou no outro privado. O privado de ICE perde acesso às origens de A durante a ausência. Mensagens do intervalo seguem indisponíveis após o retorno. |
+| Citar texto e áudio, repetir a consulta e encaminhar uma sequência mista dirigida a ICE. | Tradução e explicação mantêm ordem, valores, prazos e “ICE” em caracteres latinos. O assistente fala diretamente com ICE quando ele é o destinatário. O áudio concluído é reutilizado. |
+| Encerrar com Ctrl+C após a atualização, reiniciar em sombra e perguntar sobre a decisão anterior. | O contexto persiste, sem nova consolidação de um lote já processado nem nova cobrança de transcrição pelo mesmo áudio. |
+
+**Verificação.** Confira a supressão de cada envio e a ausência de respostas no WhatsApp. As respostas simuladas ficam fora do histórico. Citações e continuações de respostas do próprio bot permanecem cobertas pelos testes offline até o piloto interativo. Compare `requests.sources` com os originais e as notas no SQLite. Registre acerto e idioma por pergunta. Compare `request.replied`, `transcribe.done` e `memory.updated` com os tokens e custos por chamada em `budget.db`. Use o total do ledger para evitar contar duas vezes o áudio incluído no pedido. Confira também `transcribe.reused_hash` e `memory.deferred` quando ocorrerem. Para a latência de ponta a ponta, cronometre da chegada até a supressão, incluindo fila, agrupamento e áudio. O campo `latencyMs` de `request.replied` começa na geração. Aplique os critérios acima antes de liberar o piloto.
 
 ## Fase 5 — Operação contínua no Google Cloud (aguardando aprovação)
 
