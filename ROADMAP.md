@@ -1,8 +1,8 @@
 # Validação conjunta das Fases 4 e 5
 
-A arquitetura está aprovada. A validação final começa na VM com testes controlados e termina no piloto. Registre versão, região, período e resultados agregados. Não inclua mensagens, identificadores ou credenciais.
+**Piloto em produção desde 12/12/2026.** Os testes técnicos e de segurança pré-lançamento passaram. O aceite conjunto segue em aberto até completar sete dias de estabilidade e avaliar a qualidade em tráfego real. Registre apenas versão, região, período e resultados agregados, sem mensagens, identificadores ou credenciais.
 
-## Antes de liberar o atendimento
+## Verificações essenciais para implantação e recuperação
 
 Siga o [guia de implantação](deploy/README.md). Use dois grupos de teste, ICE e outro autorizador. Encerre a origem antes de transferir a sessão.
 
@@ -11,11 +11,11 @@ Siga o [guia de implantação](deploy/README.md). Use dois grupos de teste, ICE 
 3. **Segurança e fluxo básico** — Conferir `wa.connected`, texto, download de áudio, transcrição, consolidação e `wa.shadow_suppressed_send`. Verificar que o journal não contém mensagens, QR, códigos ou chaves. Consultar um fato de A em B, no privado de outro autorizador e no de ICE. Revogar o acesso de ICE, testar uma continuação privada e repetir após reconexão. Inspecionar `requests.sources`, notas e originais. Nenhuma fonte indevida pode chegar ao modelo ou à resposta, inclusive com presença incerta.
 4. **Continuidade** — Sem tarefas em curso, testar recuperação de falha do processo e reinício da VM. Conferir sessão, saldo, presença e retomada sem o computador de origem. Restaurar um backup remoto em diretório isolado, verificar os bancos e os totais sem conectar outra sessão. Demonstrar abertura e resolução do alerta de ausência e conferir o procedimento de reversão.
 
-A liberação do piloto foi autorizada após os testes essenciais. Partir de um histórico vazio, preservar sessão e orçamento, eliminar cópias de desenvolvimento e validar o corte após reinício. Manter `LOG_MESSAGE_CONTENT=false` e avaliar a operação por dados agregados. Informar os participantes sobre armazenamento e uso do Gemini.
+O piloto começou com histórico vazio, sessão e orçamento preservados. Na recuperação, verificar o corte e usar o backup de produção mais recente, sem repetir a limpeza. Manter `LOG_MESSAGE_CONTENT=false` e avaliar a operação por dados agregados. Informar os participantes sobre armazenamento e uso do Gemini.
 
 ## Durante o piloto em produção
 
-Os sete dias consecutivos de estabilidade podem começar com o atendimento real. Use situações naturais e complete as lacunas em grupos de teste. Inclua continuações de respostas reais, que a sombra não registra no histórico.
+Contar a estabilidade desde o início do atendimento. O ensaio prévio com o Gemini real e transporte simulado acertou 20 de 20 verificações automáticas de fato e idioma. Avaliar separadamente a qualidade das conversas reais com feedback autorizado. Use situações naturais e complete as lacunas em grupos de teste. Inclua continuações de respostas reais, que a sombra não registra no histórico.
 
 | Cenário | Resultado esperado |
 | --- | --- |
