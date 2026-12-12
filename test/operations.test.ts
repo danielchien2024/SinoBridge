@@ -107,7 +107,9 @@ it('exports normal or clean conversational state without resetting sources or do
     assert.deepEqual(await exportState(dir, dest, fresh), original);
     const runtime = path.join(dest, 'runtime');
     const copy = openDatabase(path.join(runtime, 'sinobridge.db'));
-    assert.equal(!!new Store(copy).getChat('test@g.us'), !fresh);
+    const store = new Store(copy);
+    assert.equal(!!store.getChat('test@g.us'), !fresh);
+    assert.equal(Number(store.getKv('history_start_ms')) > 0, fresh);
     copy.close();
     assert.equal(JSON.parse(readFileSync(path.join(dest, 'phase2-eval.db.jsonl'), 'utf8')).actual_micros, 123);
     assert.equal(JSON.parse(readFileSync(path.join(dest, 'sinobridge.db.jsonl'), 'utf8')).actual_micros, 900);

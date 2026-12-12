@@ -29,6 +29,8 @@ Os adaptadores implementam [`WhatsAppPort` e `LlmPort`](src/app/ports.ts). Os te
 
 `messages` mantém os originais, deduplicados pelo par conversa e ID do WhatsApp. `requests` registra gatilho, intenção, alvo, fontes, resultado, modelo e custo. O índice FTS5 inclui nome do remetente, texto e transcrição das mensagens humanas. A busca aceita prefixos sem acentos em português e sequências de caracteres Han em chinês.
 
+Em exportações com `--fresh`, o banco vazio recebe o instante de início em `kv.history_start_ms`. Após a virada, notificações e sincronizações anteriores ou sem data são ignoradas antes do processamento. Sincronizações posteriores mantêm o vínculo da citação sem recuperar texto embutido de um histórico apagado. O corte acompanha os backups e reinícios.
+
 Na recuperação, solicitações interrompidas expiram e transcrições em processamento voltam ao estado compatível com o modo de áudio. A aplicação retoma as consolidações pendentes após reconfirmar o acesso.
 
 ## ADR-006 · Interação e áudio

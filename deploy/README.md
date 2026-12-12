@@ -92,7 +92,7 @@ gcloud compute ssh sinobridge "${IAP[@]}" --command='install -d -m 700 stage/pri
 gcloud compute scp --recurse "$WORK/state/runtime" .env sinobridge:stage/private/ "${IAP[@]}"
 ```
 
-Confira totais mensais em microdólares, contagem de lançamentos e arquivos de histórico financeiro `*.db.jsonl`. Estes últimos ficam protegidos na origem e contêm o detalhe dos ledgers antigos. Evite somá-los novamente ao `budget.db`. Mantenha uma cópia segura independente do `.env`. Só depois de aprovada a limpeza, `export NOVO_DESTINO --fresh` permite preparar outro conjunto com conversas vazias, os mesmos lançamentos e a mesma sessão, preservando os originais.
+Confira totais mensais em microdólares, contagem de lançamentos e arquivos de histórico financeiro `*.db.jsonl`. Estes últimos ficam protegidos na origem e contêm o detalhe dos ledgers antigos. Evite somá-los novamente ao `budget.db`. Mantenha uma cópia segura independente do `.env`. Para uma virada autorizada, pare o serviço e o temporizador antes de executar `export NOVO_DESTINO --fresh` no estado mais recente. A cópia preserva sessão e saldo e cria um banco de conversas vazio com o instante de corte. Substitua apenas o banco de conversas com o serviço parado e sem arquivos WAL/SHM antigos. A exportação preserva os originais. Para uma limpeza definitiva, descarte também cópias pendentes, marcadores de backup, objetos remotos e transferências anteriores, mantendo os arquivos financeiros. Gere e verifique um novo backup. Só restaure conjuntos posteriores ao corte com o mesmo `history_start_ms`.
 
 Na VM, a importação recusa uma instalação existente. Confira os totais novamente. Proteja e remova as cópias temporárias da transferência após a aceitação, sem remover os originais, os arquivos financeiros ou os backups necessários.
 
@@ -143,7 +143,7 @@ gcloud monitoring policies create --project="$PROJECT" --policy-from-file=deploy
 gcloud storage ls -l "gs://$PROJECT-sinobridge/daily/"
 ```
 
-A cada minuto o bot registra a conexão. Na primeira execução e a cada 24 h, prepara uma cópia online dos três bancos, em sequência. A manutenção roda a cada cinco minutos, valida, compacta e envia a cópia antes de registrar o sucesso. Se o envio falhar, a próxima execução tenta novamente com a cópia pendente. Reserve espaço para os originais, a cópia SQLite, o arquivo comprimido e as versões instaladas.
+A cada minuto o bot registra a conexão. Na primeira execução e a cada 24 h, prepara uma cópia online dos três bancos, em sequência. A manutenção roda a cada cinco minutos, valida, compacta e envia a cópia antes de registrar o sucesso. Se o envio falhar, a próxima execução tenta novamente com a cópia pendente. Se a verificação local falhar, a manutenção registra `backup.invalid` e descarta apenas `snapshot.ready`. A próxima verificação do bot refaz a cópia vencida. Reserve espaço para os originais, a cópia SQLite, o arquivo comprimido e as versões instaladas.
 
 O sinal exige processo responsivo, WhatsApp conectado, mais de 2 GiB livres e backup confirmado com menos de 25 h. Pouco espaço dispara aviso sem vetar o envio. Após 20 minutos sem sinal, confira a VM, ambas as unidades, conexão, data do último objeto, permissões e faturamento. O sinal não mede a qualidade das respostas. Corrija a causa e teste com `sudo systemctl start sinobridge-maintenance.service`.
 

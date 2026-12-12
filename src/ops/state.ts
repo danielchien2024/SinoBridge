@@ -3,6 +3,7 @@ import path from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
 import { loadConfig } from '../config.ts';
 import { openDatabase } from '../memory/database.ts';
+import { Store } from '../memory/store.ts';
 import { SCHEMA_VERSION } from '../memory/schema.ts';
 
 const files = ['sinobridge.db', 'wa-session.db', 'budget.db'] as const;
@@ -63,7 +64,9 @@ export async function exportState(source: string, destination: string, fresh: bo
   for (const name of files) {
     const target = path.join(runtime, name);
     if (fresh && name === 'sinobridge.db') {
-      openDatabase(target).close();
+      const db = openDatabase(target);
+      const now = Date.now();
+      try { new Store(db).setKv('history_start_ms', String(now), now); } finally { db.close(); }
       continue;
     }
     const db = new DatabaseSync(path.join(source, name), { readOnly: true });

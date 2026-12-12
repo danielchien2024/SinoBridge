@@ -11,15 +11,19 @@ recent() {
   [[ -f $1 ]] && (( $(date +%s) - $(stat -c %Y "$1") < $2 ))
 }
 
-if [[ -d snapshot.ready ]]; then
-  "$node" "$ops/state.ts" check snapshot.ready >/dev/null
+if [[ -e snapshot.ready || -L snapshot.ready ]]; then
+  # Only discard the local staging copy. A failed upload keeps a valid snapshot for retry.
+  if [[ -L snapshot.ready ]] || ! "$node" "$ops/state.ts" check snapshot.ready >/dev/null; then
+    echo '{"event":"backup.invalid"}'
+    rm -rf -- snapshot.ready
+    exit 1
+  fi
   trap 'rm -f snapshot.tar.gz' EXIT
   tar -cf - -C snapshot.ready sinobridge.db wa-session.db budget.db | gzip -1 > snapshot.tar.gz
   "$node" "$ops/cloud.ts" snapshot.tar.gz
   touch -r snapshot.ready/budget.db last-backup
   printf '{"event":"backup.uploaded","bytes":%s}\n' "$(stat -c %s snapshot.tar.gz)"
-  rm -f -- snapshot.ready/*.db{,-wal,-shm}
-  rmdir snapshot.ready
+  rm -rf -- snapshot.ready
 fi
 
 free=$(df -Pk . | awk 'NR==2 { print $4 }')

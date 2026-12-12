@@ -134,10 +134,12 @@ export class BaileysAdapter implements WhatsAppPort {
   private draining = false;
   private connectionOpenedAt = 0;
   private shadowSeq = 1;
+  private readonly historyStart: number;
 
   constructor(opts: BaileysAdapterOptions) {
     this.config = opts.config;
     this.store = opts.store;
+    this.historyStart = Number(this.store.getKv('history_start_ms'));
     this.log = opts.log;
     this.clock = opts.clock ?? systemClock;
     this.auth = opts.authHandle ?? null;
@@ -574,17 +576,15 @@ export class BaileysAdapter implements WhatsAppPort {
         const chatId = normalizeJid(raw.key.remoteJid);
         const dedupKey = `${chatId}:${raw.key.id}`;
         if (this.recentWaIds.has(dedupKey)) continue;
-        this.rememberWaId(dedupKey);
-
-        const idRefs = extractIdentityRefsFromKey(raw.key);
-        if (idRefs.length > 0) this.hooks?.registerIdentities(idRefs);
-
         const msg = normalizeMessage(raw, {
           chatName: isGroupJid(chatId) ? this.groupNames.get(chatId) : undefined,
           offline: type === 'append',
-          nowMs: now,
+          nowMs: this.historyStart ? 0 : now,
         });
-        if (!msg) continue;
+        if (!msg || msg.timestamp < this.historyStart) continue;
+        this.rememberWaId(dedupKey);
+        const idRefs = extractIdentityRefsFromKey(raw.key);
+        if (idRefs.length > 0) this.hooks?.registerIdentities(idRefs);
 
         if (msg.chatType === 'direct' && !msg.sender.phone && msg.sender.lid) {
           const [enriched] = await this.enrichFromLidMapping([msg.sender]);
@@ -601,7 +601,9 @@ export class BaileysAdapter implements WhatsAppPort {
             ? { ...msg, offline: true }
             : msg;
 
-        if (!this.config.wa.shadowMode) this.rememberMessage(dedupKey, raw);
+        // Replays can carry an old quote inline even after the original was purged.
+        if (this.historyStart && normalized.offline && normalized.quoted) delete normalized.quoted.text;
+        if (!this.config.wa.shadowMode && !normalized.offline) this.rememberMessage(dedupKey, raw);
 
         await this.hooks?.onMessage(normalized);
         if (normalized.kind === 'audio') sawAudio = true;

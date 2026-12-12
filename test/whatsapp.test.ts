@@ -267,6 +267,45 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
     }
   });
 
+  it('rejects pre-cutover notifications and sync replays but keeps later offline traffic', async () => {
+    const db = openDatabase(':memory:');
+    const store = new Store(db);
+    const start = Date.now();
+    store.setKv('history_start_ms', String(start), start);
+    const authHandle = createSqliteAuthState(':memory:');
+    const socket = new FakeBaileysSocket();
+    const received: string[] = [];
+    const wa = new BaileysAdapter({
+      config: makeTestConfig(), store, log: new FakeLogSink().logger, authHandle,
+      fetchVersion: async () => [2, 3000, 1], socketFactory: () => socket,
+    });
+    const noop = async () => {};
+    wa.bindHooks({
+      onMessage: async m => { received.push(m.messageId + (m.quoted?.text ?? '')); },
+      onCall: noop, onParticipantsChanged: noop, onReconnect: noop, registerIdentities: () => {},
+      processPendingLeaves: noop, drainTranscriptions: noop,
+    });
+    try {
+      await wa.start();
+      const message = (id: string, messageTimestamp?: number): WAMessage => ({
+        key: { remoteJid: '5511999991111@s.whatsapp.net', id }, messageTimestamp,
+        message: { extendedTextMessage: { text: 'new', contextInfo: {
+          stanzaId: 'previous', quotedMessage: { conversation: 'purged' },
+        } } },
+      });
+      socket.emit('messages.upsert', { type: 'notify', messages: [message('old', start - 1)] });
+      socket.emit('messages.upsert', { type: 'append', messages: [
+        message('old-sync', start - 2000), message('undated'), message('later', start + 1000),
+      ] });
+      await wa.waitForInFlight();
+      assert.deepEqual(received, ['later']);
+    } finally {
+      await wa.stop();
+      authHandle.close();
+      db.close();
+    }
+  });
+
   it('runs BaileysAdapter in shadow mode end-to-end: 0 outgoing WA messages, LID auth, passive audio, call rejection, offline catch-up & loggedOut halt', async () => {
     const clock = new FakeClock('2026-12-09T15:00:00Z');
     const db = openDatabase(':memory:');
