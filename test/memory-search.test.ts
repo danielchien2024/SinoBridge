@@ -4,7 +4,7 @@ import { describe, it } from 'node:test';
 import { migrate, openDatabase } from '../src/memory/database.ts';
 import { MIGRATIONS } from '../src/memory/migrations.ts';
 import { retrieveContext } from '../src/memory/retrieval.ts';
-import { buildFtsQuery } from '../src/memory/search.ts';
+import { buildFtsQuery, extractTerms } from '../src/memory/search.ts';
 import { Store } from '../src/memory/store.ts';
 
 describe('memory, bilingual search & selective retrieval', () => {
@@ -67,27 +67,27 @@ describe('memory, bilingual search & selective retrieval', () => {
     // 1-char Chinese term: 钱
     const q1 = buildFtsQuery(['钱']);
     assert.ok(q1);
-    assert.deepEqual(store.search('g1@g.us', q1, 10).map((h) => h.message.id), [mMoney.id]);
+    assert.deepEqual(store.search('g1@g.us', q1, 10).map((m) => m.id), [mMoney.id]);
 
     // 2-char Chinese term: 合同 (strictly isolated to g1)
     const q2 = buildFtsQuery(['合同']);
     assert.ok(q2);
-    assert.deepEqual(store.search('g1@g.us', q2, 10).map((h) => h.message.id), [mContract.id]);
+    assert.deepEqual(store.search('g1@g.us', q2, 10).map((m) => m.id), [mContract.id]);
 
     // 2-char Chinese term inside audio transcript: 发票
     const q3 = buildFtsQuery(['发票']);
     assert.ok(q3);
-    assert.deepEqual(store.search('g1@g.us', q3, 10).map((h) => h.message.id), [mAudio.id]);
+    assert.deepEqual(store.search('g1@g.us', q3, 10).map((m) => m.id), [mAudio.id]);
 
     // Sender + audio marker search finds transcribed voice notes even without topic words
     const qAudio = buildFtsQuery(['Wei', 'audio']);
     assert.ok(qAudio);
-    assert.equal(store.search('g1@g.us', qAudio, 10)[0]?.message.id, mAudio.id);
+    assert.equal(store.search('g1@g.us', qAudio, 10)[0]?.id, mAudio.id);
 
     // Portuguese accent & plural variants: "fornecedores" & "reunioes"
     const q4 = buildFtsQuery(['fornecedores', 'reunioes']);
     assert.ok(q4);
-    assert.deepEqual(store.search('g1@g.us', q4, 10).map((h) => h.message.id), [mSupplier.id]);
+    assert.deepEqual(store.search('g1@g.us', q4, 10).map((m) => m.id), [mSupplier.id]);
   });
 
   it('retrieves cross-language context via expandedTerms within token budget with traceability', () => {
@@ -127,11 +127,9 @@ describe('memory, bilingual search & selective retrieval', () => {
       store,
       { recentMessages: 3, maxRetrieved: 5, contextTokenBudget: 500 },
       {
-        chatId: 'g1@g.us',
         triggerMessage: store.getMessage(trigger.id)!,
         intent: 'ask',
-        instruction: 'o que falaram sobre o contrato?',
-        target: null,
+        terms: extractTerms('o que falaram sobre o contrato?'),
         expandedTerms: ['合同', '发货'],
       },
     );
@@ -186,11 +184,9 @@ describe('memory, bilingual search & selective retrieval', () => {
       store,
       { recentMessages: 4, maxRetrieved: 10, contextTokenBudget: 120 },
       {
-        chatId: 'g1@g.us',
         triggerMessage: store.getMessage(trigger.id)!,
         intent: 'ask',
-        instruction: 'qual é o valor do contrato?',
-        target: null,
+        terms: extractTerms('qual é o valor do contrato?'),
       },
     );
 
@@ -215,8 +211,8 @@ describe('memory, bilingual search & selective retrieval', () => {
       80_000,
     );
     const hits = store.search('g1@g.us', buildFtsQuery(['prazo', 'verde'])!, 2);
-    assert.equal(hits[0]?.message.id, newTie.id);
-    assert.equal(hits[1]?.message.id, oldTie.id);
+    assert.equal(hits[0]?.id, newTie.id);
+    assert.equal(hits[1]?.id, oldTie.id);
     db.close();
   });
 

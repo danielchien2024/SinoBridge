@@ -5,9 +5,9 @@ import { effectiveMaxOutputTokens } from '../budget/pricing.ts';
 import type { Config } from '../config.ts';
 import { callPaid } from './paid-call.ts';
 import { classifyInteraction, mentionsBot, resolveResponseLang } from '../domain/interaction.ts';
-import { detectLang, estimateTokens, truncate } from '../domain/text.ts';
+import { detectLang, estimateTokens, fold, truncate } from '../domain/text.ts';
 import type { AdminCommand, InboundCall, InboundMessage, Intent, Lang, StoredMessage, TargetRef, TranscriptStatus } from '../domain/types.ts';
-import { retrieveContext } from '../memory/retrieval.ts';
+import { matchesTopic, retrieveContext } from '../memory/retrieval.ts';
 import { extractTerms } from '../memory/search.ts';
 import type { RequestStatus, Store } from '../memory/store.ts';
 import { audioUnavailableReply, budgetExceededReply, errorReply, statusReply, truncatedNotice } from '../ops/replies.ts';
@@ -459,48 +459,29 @@ export class SinoBridgeEngine {
     const privateIce = msg.chatType === 'direct' && this.auth.isIce(msg.sender) && this.auth.isIce({ jid: msg.chatId });
     const memoryScope = privateIce ? this.auth.iceMemoryScope : msg.chatType === 'group' ? msg.chatId : undefined;
     const activate = memoryScope && (privateIce || mentionsBot(msg, this.wa.getBotIdentity())) ? memoryScope : undefined;
-    const eligibleGroups = privateIce ? await this.auth.iceGroups() : [];
-    const namedGroups = eligibleGroups.filter(id => {
-      const name = this.store.getChat(id)?.name;
-      return name && instruction.toLowerCase().includes(name.toLowerCase());
-    });
-    const groups = namedGroups.length ? namedGroups : eligibleGroups;
+    const localOnly = !msg.quoted && (intent === 'transcribe' || intent === 'translate' || msg.isForwarded);
+    const eligible = privateIce && !localOnly ? await this.auth.iceGroups() : [];
+    const question = fold(instruction);
+    const named = eligible.filter(group => group.name && question.includes(fold(group.name)));
+    const groups = new Map((named.length ? named : eligible).map(g => [g.id, g.name ?? 'grupo sem nome']));
     const readable = this.auth.evidence(msg.chatId, privateIce, groups);
-    // 1. Resolve target message(s) and prior bot-reply sources (quoted reply or immediately preceding explanation).
-    const isBatch = Boolean(batchTargetIds && batchTargetIds.length > 0);
-    let targets: StoredMessage[] = isBatch
-      ? batchTargetIds!.map((id) => this.store.getMessage(id)).filter((m): m is StoredMessage => m !== null && m.chatId === msg.chatId)
-      : (() => {
-          const single = this.resolveTarget(msg.chatId, triggerMessage, senderId, targetRef);
-          return single ? [single] : [];
-        })();
 
-    targets = targets.filter(readable);
-    const knownQuote = msg.quoted && this.store.getMessageByWaId(msg.chatId, msg.quoted.messageId);
-    const quoteSender = msg.quoted?.sender && this.store.resolve(msg.quoted.sender, this.clock.now());
-    const botIds = this.wa.getBotIdentity().ids;
-    const safeFallback = !knownQuote && (msg.chatType === 'group' || (quoteSender &&
-      !botIds.has(quoteSender.jid) && !botIds.has(quoteSender.personId) && intent !== 'continue'))
-      ? triggerMessage.quotedText : null;
-    const targetUnavailable = !isBatch && (targetRef.kind === 'quoted' || targetRef.kind === 'previous') && targets.length === 0;
-    const isUnquotedAsk = intent === 'ask' && targets.length === 0;
-    const isUnquotedLoneExplain = intent === 'explain' && instruction === '' && !triggerMessage.quotedWaId;
-    const referencedBotMsg =
-      intent === 'continue' && triggerMessage.quotedWaId
-        ? this.store.getMessageByWaId(msg.chatId, triggerMessage.quotedWaId)
-        : isUnquotedAsk || isUnquotedLoneExplain
-          ? this.store
-              .recentBefore(msg.chatId, triggerMessage.id, isUnquotedAsk ? 2 : 1)
-              .findLast((m) => m.isBot && triggerMessage.timestamp - m.timestamp <= FOLLOW_UP_WINDOW_MS) ?? null
-          : null;
-    const priorReq = referencedBotMsg ? this.store.requestByResponseMessage(referencedBotMsg.id) : null;
-    const priorSourceIds = referencedBotMsg && readable(referencedBotMsg)
-      ? priorReq
-        ? [...(priorReq.targetMessageId ? [priorReq.targetMessageId] : []), ...priorReq.sources, referencedBotMsg.id]
-        : [referencedBotMsg.id]
-      : [];
+    const isBatch = !!batchTargetIds?.length;
+    const single = isBatch ? null : this.resolveTarget(msg.chatId, triggerMessage, senderId, targetRef);
+    let targets = (isBatch ? batchTargetIds.map(id => this.store.getMessage(id)) : [single])
+      .filter((m): m is StoredMessage => !!m && m.chatId === msg.chatId && readable(m));
+    const targetUnavailable = !isBatch && (targetRef.kind === 'quoted' || targetRef.kind === 'previous') && !targets.length;
+    const safeFallback = targetUnavailable && !single ? this.quotedFallback(msg, intent) : null;
 
-    // 2. Ensure target audio(s) are transcribed once (reusing stored transcripts & SHA-256 cache).
+    // A recent reply gives an implicit follow-up its original conversation.
+    const implicit = !msg.quoted && ((intent === 'ask' && !targets.length) ||
+      (intent === 'explain' && !instruction && targetRef.kind === 'previous'));
+    const priorReply = implicit
+      ? this.store.recentBefore(msg.chatId, triggerId, intent === 'ask' ? 2 : 1)
+          .findLast(m => m.isBot && triggerMessage.timestamp - m.timestamp <= FOLLOW_UP_WINDOW_MS && readable(m))
+      : targets.find(m => m.isBot);
+
+    // Ensure target audio(s) are transcribed once (reusing stored transcripts & SHA-256 cache).
     let skippedAudioCount = 0;
     let failedAudioCount = 0;
     const langInput = { intent, instruction, chatType: msg.chatType, dmLang: this.config.dmLang };
@@ -543,7 +524,7 @@ export class SinoBridgeEngine {
     const requesterProfile = this.store.getProfile(senderId);
     const responseLang = resolveResponseLang({ ...langInput, requesterProfile, targetLang });
 
-    // 3. Zero-token short circuits: all-skipped audios, all-failed pure-audio targets, or pure /transcrever reuse.
+    // Skip generation for unavailable audio or a verbatim transcript.
     if (targets.length > 0 && skippedAudioCount === targets.length && (instruction === '' || intent === 'transcribe' || targetRef.kind !== 'previous')) {
       const skipReason = this.config.audio.mode === 'off' ? 'disabled' : 'too_long';
       return this.finishWithReply({
@@ -587,15 +568,18 @@ export class SinoBridgeEngine {
       });
     }
 
-    // 4. Optional cross-language query expansion (only for open group history questions beyond the recent window).
+    // Expand only when group memory lacks a direct topical match.
+    const notes = memoryScope ? this.store.memory(memoryScope)?.notes ?? [] : [];
+    const terms = extractTerms(instruction);
     let expandedTerms: string[] = [];
     const needsExpansion =
       msg.chatType === 'group' &&
       intent === 'ask' &&
       targets.length === 0 &&
-      referencedBotMsg === null &&
+      !priorReply &&
       this.config.llm.models.expand !== '' &&
-      extractTerms(instruction).length > 0 &&
+      terms.length > 0 &&
+      !notes.some(note => matchesTopic(note.text, terms)) &&
       this.store.countMessages(msg.chatId) > this.config.retrieval.recentMessages + 1;
     if (needsExpansion) {
       const expModel = this.config.llm.models.expand;
@@ -616,40 +600,26 @@ export class SinoBridgeEngine {
       if (exp.ok) expandedTerms = exp.output.terms;
     }
 
-    // 5. Selective context retrieval (isolated to chatId, capped by token budget, traceable).
     const ctx = retrieveContext(this.store, this.config.retrieval, {
-      chatId: msg.chatId,
-      triggerMessage,
-      intent,
-      instruction,
-      target: primaryTarget,
-      extraTargets: targets.slice(1),
-      priorSourceIds: privateIce && intent === 'ask' && !msg.quoted ? [] : priorSourceIds,
-      expandedTerms, memoryScope, readable, groupIds: groups, iceId: this.config.iceId,
+      triggerMessage, intent, targets, priorReply, notes, terms, expandedTerms, readable,
+      ice: privateIce && this.config.iceId ? { id: this.config.iceId, groups, named: named.length > 0 } : undefined,
     });
-    const evidenceAuthorized = async () => {
-      if (!await this.auth.isChatAuthorized(msg.chatId)) return false;
-      if (privateIce) {
-        const origins = groups.filter(group => ctx.sourceIds.some(id => this.store.getMessage(id)?.chatId === group));
-        const confirmed = await Promise.all(origins.map(id => this.auth.confirmIceGroup(id)));
-        if (confirmed.includes(false)) return false;
-      }
-      const current = this.auth.evidence(msg.chatId, privateIce, groups);
-      return ctx.sourceIds.every(id => { const source = this.store.getMessage(id); return source && current(source); });
-    };
+    const evidenceAuthorized = privateIce
+      ? () => this.auth.canUseIceSources(msg.chatId, groups, ctx.sourceIds)
+      : () => this.auth.isChatAuthorized(msg.chatId);
     const requesterName =
       msg.senderName ??
       requesterProfile?.displayName ??
       ctx.messages.findLast((m) => m.senderId === senderId && m.senderName)?.senderName ??
       null;
 
-    // 6. Generate response through centralized auth + budget boundary with bounded retries and truncation recovery.
+    // Generate response through centralized auth + budget boundary with bounded retries and truncation recovery.
     const model = this.config.llm.models.respond;
     const estimatedInput =
       PROMPT_OVERHEAD_TOKENS +
       ctx.estimatedTokens +
       estimateTokens(instruction) +
-      estimateTokens(primaryTarget === null ? safeFallback : null);
+      estimateTokens(safeFallback);
     let respondMaxOutput = effectiveMaxOutputTokens('respond', this.config.llm.maxOutputTokens, null, { model });
 
     const startedAt = this.clock.now();
@@ -674,7 +644,7 @@ export class SinoBridgeEngine {
             requesterName,
             target: primaryTarget,
             ...(targets.length > 1 ? { targets } : {}),
-            quotedFallbackText: primaryTarget === null ? safeFallback : null,
+            quotedFallbackText: safeFallback,
             targetUnavailable,
             context: ctx.messages, memory: ctx.memory, groupNames: ctx.groupNames, icePrivate: privateIce,
             model,
@@ -788,6 +758,15 @@ export class SinoBridgeEngine {
       sources: input.sources,
       costMicros: input.costMicros,
     };
+  }
+
+  private quotedFallback(msg: InboundMessage, intent: Intent): string | null {
+    if (!msg.quoted?.text) return null;
+    if (msg.chatType === 'group') return msg.quoted.text;
+    if (intent === 'continue' || !msg.quoted.sender) return null;
+    const sender = this.store.resolve(msg.quoted.sender, this.clock.now());
+    const bot = this.wa.getBotIdentity().ids;
+    return bot.has(sender.jid) || bot.has(sender.personId) ? null : msg.quoted.text;
   }
 
   private resolveTarget(chatId: string, trigger: StoredMessage, senderId: string, ref: TargetRef): StoredMessage | null {

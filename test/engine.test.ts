@@ -1473,8 +1473,97 @@ describe('Phase 4 contextual memory', () => {
     chatType: 'direct', sender: { jid: ice }, senderName: 'ICE', messageId: id, text, ...more,
   });
 
+  it('uses a group note to recover a non-lexical original and a newer correction in the private chat', async () => {
+    const { engine, groupId, wa, llm, store, clock } = setup({ ICE_ID: '5511999992222', HISTORY_WINDOW_MESSAGES: '2' });
+    wa.groups.set(groupId, [{ jid: ice }]);
+    await engine.onMessage(groupMsg(groupId, { messageId: 'old', text: '周五发货。', senderName: 'D.' }));
+    const original = store.getMessageByWaId(groupId, 'old')!;
+    const note = { text: 'Deborah agendou a saída de Nimbo para sexta.', sources: [original.id] };
+    llm.onConsolidate = async input => ({
+      notes: input.scope === 'group' ? [note] : null, usage: { inputTokens: 30, outputTokens: 12 },
+    });
+    await engine.onMessage(groupMsg(groupId, { text: '@SinoBridge resumo' }));
+    await engine.memory.idle();
+    clock.advance(86_400_001);
+    await engine.onMessage(groupMsg(groupId, { messageId: 'change', timestamp: clock.now(), text: 'Corrigindo, ficou para segunda.' }));
+    await engine.onMessage(groupMsg(groupId, { messageId: 'ack', timestamp: clock.now(), text: 'Ok.' }));
+    const answer = await engine.onMessage(dm('question', '帮我看看Deborah说什么', { timestamp: clock.now() }));
+    assert.ok(answer.status === 'replied');
+    const prompt = llm.respondCalls.at(-1)!;
+    assert.ok(prompt.memory?.some(line => line.includes(note.text)));
+    assert.deepEqual(prompt.context.map(m => m.waId), ['old', 'change', 'ack']);
+    assert.deepEqual(new Set(answer.sources), new Set(prompt.context.map(m => m.id)));
+    assert.equal(llm.consolidateCalls.length, 1, 'ordinary traffic does not launch group consolidation');
+    await engine.memory.idle();
+    await engine.onMessage(groupMsg(groupId, { messageId: 'again', text: 'Confirmado agora para terça.', timestamp: clock.now() }));
+    await engine.onMessage(dm('implicit', '她改了吗？', { timestamp: clock.now() }));
+    assert.ok(llm.respondCalls.at(-1)!.context.some(m => m.waId === 'again'));
+    await engine.memory.idle();
+    await engine.onMessage(groupMsg(groupId, { text: '@SinoBridge Como ficou Nimbo?', timestamp: clock.now() }));
+    assert.equal(llm.expandCalls.length, 0, 'a matching note avoids paid expansion');
+    assert.ok(llm.respondCalls.at(-1)!.context.some(m => m.waId === 'change'));
+    await engine.memory.idle();
+  });
+
+  it('keeps homonyms attributable to their groups and respects a group named by ICE', async () => {
+    const { engine, groupId, wa, llm } = setup({ ICE_ID: '5511999992222' });
+    const second = 'second@g.us';
+    for (const [id, name] of [[groupId, 'Maré'], [second, 'Lótus']] as const) {
+      wa.groups.set(id, [{ jid: ice }]);
+      await engine.onMessage(groupMsg(id, { chatName: name, senderName: 'Deborah', text: 'Confirmado em ' + name }));
+    }
+    await engine.onMessage(dm('both', 'DEBORAH 说什么'));
+    const both = llm.respondCalls.at(-1)!;
+    assert.deepEqual(both.groupNames, { [groupId]: 'Maré', [second]: 'Lótus' });
+    assert.equal(both.icePrivate, true);
+    await engine.onMessage(dm('one', 'O que Deborah disse no grupo Lotus?'));
+    const one = llm.respondCalls.at(-1)!;
+    assert.deepEqual(one.groupNames, { [second]: 'Lótus' });
+    assert.ok(one.context.every(m => m.chatId !== groupId && !m.isBot));
+    await engine.memory.idle();
+  });
+
+  it('preserves the latest correction under pressure and traces a note even if its original is too large', async () => {
+    const { engine, wa, llm, groupId, store } = setup({
+      ICE_ID: '5511999992222', CONTEXT_TOKEN_BUDGET: '500', HISTORY_WINDOW_MESSAGES: '2',
+    });
+    wa.groups.set(groupId, [{ jid: ice }]);
+    await engine.onMessage(groupMsg(groupId, { messageId: 'long', text: 'Entrega dia 15. ' + 'anexo '.repeat(400) }));
+    const original = store.getMessageByWaId(groupId, 'long')!;
+    const note = { text: 'Deborah enviou o contrato. Entrega dia 15.', sources: [original.id] };
+    llm.onConsolidate = async input => ({
+      notes: input.scope === 'group' ? [{ text: 'Referência. ' + 'x'.repeat(1820), sources: [original.id] }, note] : null,
+      usage: { inputTokens: 10, outputTokens: 5 },
+    });
+    await engine.onMessage(groupMsg(groupId, { text: '@SinoBridge resumo' }));
+    await engine.memory.idle();
+    await engine.onMessage(groupMsg(groupId, { messageId: 'revised', text: 'Retificando o comunicado, agora a entrega será dia 18.' }));
+    const answer = await engine.onMessage(dm('find', 'DEBORAH 说什么'));
+    assert.ok(answer.status === 'replied' && answer.sources.includes(original.id));
+    const prompt = llm.respondCalls.at(-1)!;
+    assert.ok(prompt.memory?.some(line => line.includes(note.text)));
+    assert.ok(!prompt.memory?.some(line => line.includes('Referência.')));
+    assert.ok(prompt.context.some(m => m.waId === 'revised'));
+    assert.ok(!prompt.context.some(m => m.id === original.id));
+    await engine.memory.idle();
+  });
+
+  it('ranks direct statements ahead of forwards and favors the last day without discarding older sources', async () => {
+    const { engine, groupId, wa, config, store, clock } = setup({ ICE_ID: '5511999992222' });
+    wa.groups.set(groupId, [{ jid: ice }]);
+    await engine.onMessage(groupMsg(groupId, { messageId: 'old', senderName: 'Deborah', text: 'Deborah' }));
+    clock.advance(86_400_001);
+    const now = clock.now();
+    await engine.onMessage(groupMsg(groupId, { messageId: 'recent', senderName: 'Deborah', timestamp: now, text: 'Confirmo o novo prazo da entrega.' }));
+    await engine.onMessage(groupMsg(groupId, { messageId: 'copy', senderName: 'Deborah', timestamp: now, text: 'Deborah', isForwarded: true }));
+    const hits = store.search([groupId], '"deborah"', 3, {
+      audience: config.iceId!, terms: ['deborah'], since: now - 86_400_000,
+    });
+    assert.deepEqual(hits.map(m => m.waId), ['recent', 'old', 'copy']);
+  });
+
   it('uses an unmentioned group for ICE, isolates public and other private prompts, and revokes earlier answers', async () => {
-    const { engine, wa, llm, store, clock, groupId } = setup({ ICE_ID: '5511999992222' });
+    const { engine, wa, llm, store, clock, groupId } = setup({ ICE_ID: '5511999992222', HISTORY_WINDOW_MESSAGES: '1' });
     const admin = '5511999991111@s.whatsapp.net';
     const participants = [{ jid: admin }, { jid: ice }];
     wa.groups.set(groupId, participants);
@@ -1482,6 +1571,7 @@ describe('Phase 4 contextual memory', () => {
     assert.equal(source.status, 'stored_silent');
     const id = store.getMessageByWaId(groupId, 'eligible')!.id;
     assert.equal(store.memory(groupId), null);
+    await engine.onMessage(groupMsg(groupId, { messageId: 'revision', text: 'Correção, dia 23.' }));
     const other = 'other@g.us';
     wa.groups.set(other, [{ jid: admin }]);
     await engine.onMessage(groupMsg(other, { senderName: 'Deborah', text: 'Contrato secreto Beta.' }));
@@ -1515,6 +1605,7 @@ describe('Phase 4 contextual memory', () => {
     await engine.onParticipantsChanged(groupId, { action: 'add', participants: [{ jid: ice }] });
     await engine.onMessage(dm('again', 'DEBORAH 说什么', { timestamp: clock.now() }));
     assert.ok(llm.respondCalls.at(-1)!.context.some(m => m.id === id));
+    assert.ok(llm.respondCalls.at(-1)!.context.some(m => m.waId === 'revision'), 'filter presence before limiting the recent window');
     assert.ok(!llm.respondCalls.at(-1)!.context.some(m => m.waId === 'gap'));
     await engine.flushBatches();
   });

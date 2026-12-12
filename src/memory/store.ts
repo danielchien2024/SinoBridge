@@ -342,12 +342,12 @@ export class Store {
     return r ? toMessage(r) : null;
   }
 
-  /** Last `limit` messages strictly before `beforeId`, in chronological order. */
-  recentBefore(chatId: string, beforeId: number, limit: number): StoredMessage[] {
+  /** Apply the audience before LIMIT so an absence never masks the last visible messages. */
+  recentBefore(chatId: string, beforeId: number, limit: number, audience?: string): StoredMessage[] {
     if (limit <= 0) return [];
-    return this.all('SELECT * FROM messages WHERE chat_id = ? AND id < ? ORDER BY ts DESC, id DESC LIMIT ?', chatId, beforeId, limit)
-      .map(toMessage)
-      .reverse();
+    return this.all(`SELECT * FROM messages WHERE chat_id=? AND id<?
+      AND (? IS NULL OR ice_audience=?) ORDER BY ts DESC, id DESC LIMIT ?`,
+      chatId, beforeId, audience ?? null, audience ?? null, limit).map(toMessage).reverse();
   }
 
   /** The message a lone mention most likely refers to: last non-bot message by someone else. */
@@ -368,23 +368,21 @@ export class Store {
     return [...before.reverse(), ...after].map(toMessage);
   }
 
-  /** Full-text search scoped to one chat. Lower rank = better (bm25). */
+  /** Prefer direct authors and recent activity for ICE. FTS5 ranks topical relevance. */
   search(chats: string | readonly string[], ftsQuery: string, limit: number,
-    options?: { audience: string; terms: string[]; since: number }): Array<{ message: StoredMessage; rank: number }> {
+    options?: { audience: string; terms: string[]; since: number }): StoredMessage[] {
     if (limit <= 0) return [];
+    const groups = typeof chats === 'string' ? [chats] : chats;
+    const audience = options?.audience ?? null;
     return this.all(
-      `SELECT m.*, bm25(message_fts) AS rank FROM message_fts
-       JOIN messages m ON m.id = message_fts.rowid
+      `SELECT m.* FROM message_fts JOIN messages m ON m.id=message_fts.rowid
        WHERE message_fts MATCH ? AND m.chat_id IN (SELECT value FROM json_each(?))
          AND (? IS NULL OR m.ice_audience=?)
        ORDER BY (m.is_forwarded=0 AND EXISTS (
          SELECT 1 FROM json_each(?) WHERE instr(lower(m.sender_name),value)>0)) DESC,
-         (SELECT COUNT(*) FROM json_each(?) WHERE instr(lower(COALESCE(m.text,'') || ' ' || COALESCE(m.transcript,'')),value)>0) DESC,
-         (m.ts>=?) DESC, rank, m.ts DESC, m.id DESC LIMIT ?`,
-      ftsQuery, JSON.stringify(typeof chats === 'string' ? [chats] : chats),
-      options?.audience ?? null, options?.audience ?? null,
-      JSON.stringify(options?.terms ?? []), JSON.stringify(options?.terms ?? []), options?.since ?? 0, limit,
-    ).map((r) => ({ message: toMessage(r), rank: Number(r['rank']) }));
+         (m.ts>=?) DESC, bm25(message_fts), m.ts DESC, m.id DESC LIMIT ?`,
+      ftsQuery, JSON.stringify(groups), audience, audience, JSON.stringify(options?.terms ?? []), options?.since ?? 0, limit,
+    ).map(toMessage);
   }
 
   /** Rebuilds the FTS entry of a message from its sender name, media kind, original text and transcript. */

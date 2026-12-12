@@ -158,6 +158,24 @@ describe('Phase 2 Gemini adapter & prompts (offline)', () => {
     assert.match(RESPOND_SYSTEM_PROMPT, /fale diretamente com ele/);
   });
 
+  it('grounds ICE in memory, distinguishes authors by group and defers unresolved homonyms', () => {
+    const input = buildRespondEvalCases()[0]!.input;
+    const original = input.target!;
+    const prompt = buildRespondUserPrompt({
+      ...input, model: 'gemini-4-hydrogen', maxOutputTokens: 512, chatType: 'direct', icePrivate: true,
+      requesterName: 'Apelido', target: null, instruction: 'DEBORAH 说什么',
+      memory: ['[Maré #1] Entrega na sexta.'], groupNames: { a: 'Maré', b: 'Lótus' },
+      context: [
+        { ...original, id: 2, chatId: 'a', senderName: 'Deborah', text: 'Corrigindo, na segunda.' },
+        { ...original, id: 3, chatId: 'b', senderName: 'Deborah', text: 'Sexta está mantida.' },
+      ],
+    });
+    assert.match(prompt, /^requester: ICE$/m);
+    assert.match(prompt, /<MEMORY>.*sexta.*<CONVERSATION_CONTEXT>.*\[Maré\].*Corrigindo.*\[Lótus\].*mantida/s);
+    assert.match(RESPOND_SYSTEM_PROMPT, /correção confirmada mais recente prevalece/);
+    assert.match(RESPOND_SYSTEM_PROMPT, /homônimos.*mencione ICEstente.*grupo correspondente/);
+  });
+
   it('builds structured contextual prompts, pricing catalog, thinking configs, and eval cases', () => {
     assert.ok(RESPOND_SYSTEM_PROMPT.includes('intérprete conversacional bilíngue'));
     assert.ok(RESPOND_SYSTEM_PROMPT.includes('NÃO é um tradutor literal'));

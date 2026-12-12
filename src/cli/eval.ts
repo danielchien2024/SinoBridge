@@ -697,7 +697,7 @@ async function main(): Promise<void> {
 
         const q = buildFtsQuery([...extractTerms(rc.query), ...out.terms]);
         const hits = q ? memStore.search('rag@g.us', q, 3) : [];
-        const hit = hits.some((h) => h.message.waId === rc.expectedWaId);
+        const hit = hits.some((m) => m.waId === rc.expectedWaId);
         if (hit) stats.ragHits++;
         stats.ragSamples.push({ id: rc.id, query: rc.query, expandedTerms: out.terms, hit, latencyMs });
       } catch (err) {

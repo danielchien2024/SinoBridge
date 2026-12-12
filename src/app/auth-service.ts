@@ -2,7 +2,7 @@ import type { Config } from '../config.ts';
 import { evaluateGroupAccess, isAuthorizer, type ResolvedPerson } from '../domain/authorization.ts';
 import { normalizeJid, phoneJid, refIds } from '../domain/identity.ts';
 import type { PersonRef, StoredMessage } from '../domain/types.ts';
-import type { ChatStatus, ResolvedIdentity, Store } from '../memory/store.ts';
+import type { ChatRow, ChatStatus, ResolvedIdentity, Store } from '../memory/store.ts';
 import type { Clock, Logger, WhatsAppPort } from './ports.ts';
 
 export interface DirectAuthResult {
@@ -77,7 +77,7 @@ export class AuthService {
     return resolved.jid === ice.jid || resolved.personId === ice.personId;
   }
 
-  async confirmIceGroup(chatId: string): Promise<boolean> {
+  private async confirmIceGroup(chatId: string): Promise<boolean> {
     if (!this.config.iceId || !this.isConnected()) return false;
     await this.inFlightEval.get(chatId);
     const status = this.store.getChat(chatId)?.status;
@@ -85,14 +85,15 @@ export class AuthService {
     return await this.checkGroupForMessage(chatId) === 'active' && this.store.hasIcePresence(chatId, this.config.iceId);
   }
 
-  async iceGroups(): Promise<string[]> {
+  async iceGroups(): Promise<ChatRow[]> {
     const groups = this.store.listChats(['active', 'suspended'], 'group');
-    const confirmed = await Promise.all(groups.map(async group => await this.confirmIceGroup(group.id) ? group.id : null));
-    return confirmed.filter((id): id is string => id !== null);
+    const confirmed = await Promise.all(groups.map(group => this.confirmIceGroup(group.id)));
+    return groups.filter((_, i) => confirmed[i]);
   }
 
   /** Authorize every original source of earlier private replies as well as the selected messages. */
-  evidence(chatId: string, privateIce: boolean, groups: readonly string[]) {
+  evidence(chatId: string, privateIce: boolean, groups: ReadonlyMap<string, string>) {
+    const direct = this.store.getChat(chatId)?.type === 'direct';
     const checked = new Map<number, boolean>();
     const readable = (message: StoredMessage): boolean => {
       const known = checked.get(message.id);
@@ -100,13 +101,13 @@ export class AuthService {
       checked.set(message.id, false);
       let allowed = message.chatId === chatId;
       if (!allowed && privateIce && this.config.iceId) {
-        allowed = groups.includes(message.chatId) && this.store.hasIcePresence(message.chatId, this.config.iceId) &&
+        allowed = groups.has(message.chatId) && this.store.hasIcePresence(message.chatId, this.config.iceId) &&
           this.store.wasVisible(message.id, this.config.iceId);
         if (!allowed && !message.isBot && this.store.getChat(message.chatId)?.type === 'direct') {
           allowed = this.isIce({ jid: message.chatId }) && this.isIce({ jid: message.senderId });
         }
       }
-      if (allowed && message.isBot && this.store.getChat(chatId)?.type === 'direct') {
+      if (allowed && message.isBot && direct) {
         const req = this.store.requestByResponseMessage(message.id);
         allowed = !!req && req.sources.every(id => {
           const original = this.store.getMessage(id);
@@ -117,6 +118,18 @@ export class AuthService {
       return allowed;
     };
     return readable;
+  }
+
+  /** Recheck the actual origins before each attempt and before sending. */
+  async canUseIceSources(chatId: string, groups: ReadonlyMap<string, string>, ids: readonly number[]): Promise<boolean> {
+    if (!await this.isChatAuthorized(chatId) || !this.isIce({ jid: chatId })) return false;
+    const sources = ids.map(id => this.store.getMessage(id));
+    const origins = new Set(sources.map(m => m?.chatId));
+    const used = [...groups.keys()].filter(id => origins.has(id));
+    const confirmed = await Promise.all(used.map(id => this.confirmIceGroup(id)));
+    if (confirmed.includes(false)) return false;
+    const readable = this.evidence(chatId, true, groups);
+    return this.isConnected() && sources.every(m => m && readable(m));
   }
 
   isConnected(): boolean {
