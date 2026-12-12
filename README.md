@@ -37,7 +37,7 @@ Crie `.env` a partir de [`.env.example`](.env.example) somente na primeira insta
 
 ## Hospedagem contínua
 
-O [guia de implantação](deploy/README.md) cobre provisionamento no Google Cloud, transferência segura, backup, alertas, atualizações e reversão. O serviço gerenciado opera em sombra com dados persistentes. Consulte o [roteiro de validação conjunta](ROADMAP.md) antes do piloto.
+O [guia de implantação](deploy/README.md) cobre provisionamento no Google Cloud, transferência segura, backup, alertas, atualizações e reversão. Uma única VM mantém a sessão e os bancos SQLite mesmo com o computador de origem desligado. O serviço lê o `.env` da VM. Confira o [roteiro de validação conjunta](ROADMAP.md) e obtenha confirmação antes de habilitar envios no piloto.
 
 ## Operação local
 
