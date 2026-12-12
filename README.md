@@ -35,7 +35,11 @@ Crie `.env` a partir de [`.env.example`](.env.example) somente na primeira insta
 - `GEMINI_API_KEY` habilita os recursos de IA. `TIMEZONE` define o horário das mensagens e das notas. `DM_DEFAULT_LANG` define o idioma de referência no privado (`pt` ou `zh`).
 - `AUDIO_TRANSCRIPTION` aceita `eager` para transcrever ao receber, `lazy` sob demanda ou `off`. O limite padrão é 600 segundos. `FORWARD_BATCH_WINDOW_MS` agrupa encaminhamentos por 2,5 segundos por padrão. Zero desativa o agrupamento temporal.
 
-## Operação
+## Hospedagem contínua
+
+O [guia de implantação](deploy/README.md) cobre provisionamento no Google Cloud, transferência segura, backup, alertas, atualizações e reversão. O serviço gerenciado opera em sombra com dados persistentes. Consulte o [roteiro de validação conjunta](ROADMAP.md) antes do piloto.
+
+## Operação local
 
 Use um número dedicado e informe os participantes sobre o armazenamento e o processamento pelo Gemini. A integração não oficial com Baileys envolve risco de bloqueio da conta.
 
@@ -56,6 +60,6 @@ Os logs JSON omitem o conteúdo por padrão. Para inspeção local autorizada, `
 | `budget.db` | Histórico financeiro e reservas. Necessário para preservar o saldo ao reinstalar ou trocar de diretório |
 | `wa-session.db` | Credenciais e chaves do WhatsApp para reutilizar o pareamento |
 
-Faça cópias consistentes com o processo encerrado, incluindo arquivos auxiliares do SQLite que ainda existam. Proteja também o `.env`. **Antes da limpeza de desenvolvimento**, preserve os lançamentos financeiros detalhados dos bancos antigos conforme o [roteiro de conclusão](ROADMAP.md). A inicialização não importa saldos de outros arquivos.
+Faça cópias consistentes com o processo encerrado, incluindo arquivos auxiliares do SQLite que ainda existam. Proteja também o `.env`. **Antes da limpeza de desenvolvimento**, preserve os lançamentos financeiros detalhados dos bancos antigos conforme o [guia de transferência](deploy/README.md). A inicialização não importa saldos de outros arquivos.
 
-Consulte a [arquitetura](ARCHITECTURE.md) e os [critérios da Fase 4](ROADMAP.md). Projeto privado (`UNLICENSED`). Atribuição e licença do WispBot em [avisos de terceiros](THIRD_PARTY_NOTICES.md).
+Consulte a [arquitetura](ARCHITECTURE.md) e os [critérios de aceite](ROADMAP.md). Projeto privado (`UNLICENSED`). Atribuição e licença do WispBot em [avisos de terceiros](THIRD_PARTY_NOTICES.md).

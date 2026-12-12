@@ -48,6 +48,15 @@ Na recuperação, solicitações interrompidas expiram e transcrições em proce
 - A liquidação registra microdólares inteiros. Entrada inclui áudio e saída inclui raciocínio. Ausência de métricas leva a uma estimativa. Rejeição sem cobrança libera a reserva. Falha de cobrança incerta ou interrupção conserva o valor reservado como gasto.
 - O bloqueio exclusivo de `budget.db` impede que uma segunda instância liquide trabalho em curso. `budget_ledger` é a referência financeira. O custo de `requests` agrega as etapas do pedido e não deve ser somado ao do ledger.
 
+## ADR-008 · Operação contínua
+
+Uma VM Debian 13 em `us-east1` mantém o processo, a conexão do WhatsApp e os três bancos SQLite em disco persistente. A instância única preserva a exclusividade da sessão e do orçamento. Não há redundância entre zonas. O [sistema de arquivos local do Cloud Run](https://cloud.google.com/run/docs/container-contract) é efêmero e exigiria outra estratégia para o estado do bot.
+
+- Uma [interface de pilha dupla](https://cloud.google.com/compute/docs/instances/create-ipv6-instance) fornece IPv6 público para saída e IPv4 privado para IAP e APIs do Google. A única entrada permitida na VPC é SSH via IAP. Não há servidor HTTP. [Cloud NAT](https://cloud.google.com/nat/pricing) adicionaria custo fixo e por tráfego.
+- O `systemd` supervisiona o processo sem privilégios. O Baileys recupera a conexão. Cada versão inclui runtime verificado e dependências do lockfile. A troca do link ativo preserva a configuração e os dados. A entrega por IAP dispensa GitHub na VM.
+- A manutenção pede uma cópia ao processo por `SIGHUP`. A [API de backup do SQLite](https://nodejs.org/api/sqlite.html#sqlitebackupsourceDb-path-options) lê as próprias conexões abertas. A publicação local só ocorre após as três cópias. Verificação de integridade e envio com [checksum](https://cloud.google.com/storage/docs/xml-api/put-object-upload) precedem a confirmação de sucesso. A conta de serviço pode [criar objetos](https://cloud.google.com/storage/docs/access-control/iam-roles) sem ler ou substituir os anteriores.
+- O journal do serviço tem retenção própria. A manutenção envia ao Monitoring um sinal global de saúde sem conteúdo de conversas. A política externa detecta ausência de sinal inclusive se a VM parar. Custos, procedimentos e limitações constam no [guia operacional](deploy/README.md).
+
 ## ADR-009 · Memória contextual e fontes
 
 ### Atualização incremental
