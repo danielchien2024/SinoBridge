@@ -1,0 +1,15 @@
+{
+  "displayName": "SinoBridge sem sinal de saúde",
+  "combiner": "OR",
+  "conditions": [{
+    "displayName": "Sem confirmação de operação há 20 minutos",
+    "conditionAbsent": {
+      "filter": "resource.type = \"global\" AND metric.type = \"custom.googleapis.com/sinobridge/healthy\"",
+      "duration": "1200s"
+    }
+  }],
+  "documentation": {
+    "mimeType": "text/markdown",
+    "content": "Verifique VM, serviço, conexão do WhatsApp, espaço em disco e último backup pelo túnel IAP."
+  }
+}

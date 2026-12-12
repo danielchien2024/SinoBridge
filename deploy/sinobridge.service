@@ -1,0 +1,34 @@
+[Unit]
+Description=SinoBridge (shadow)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=sinobridge
+WorkingDirectory=/etc/sinobridge
+StateDirectory=sinobridge
+RuntimeDirectory=sinobridge
+StateDirectoryMode=0700
+RuntimeDirectoryMode=0700
+UMask=0077
+LogNamespace=sinobridge
+ExecStart=/opt/sinobridge/current/node/bin/node --dns-result-order=ipv6first /opt/sinobridge/current/src/main.ts --managed --shadow
+Restart=always
+RestartSec=30s
+TimeoutStopSec=25s
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LimitCORE=0
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=500
+
+[Install]
+WantedBy=multi-user.target

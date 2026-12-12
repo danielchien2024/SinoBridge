@@ -1,0 +1,19 @@
+[Unit]
+Description=SinoBridge daily SQLite backup and health reporting
+After=sinobridge.service network-online.target
+
+[Service]
+Type=oneshot
+User=sinobridge
+WorkingDirectory=/var/lib/sinobridge
+UMask=0077
+LogNamespace=sinobridge
+ExecStart=/bin/bash /opt/sinobridge/current/deploy/maintenance.sh
+TimeoutStartSec=10min
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/sinobridge
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+LimitCORE=0
