@@ -81,7 +81,8 @@ Cada fase só começa após **aprovação explícita** do responsável pelo proj
 - [x] Orçamento mensal único, admissão por trabalho e recuperação das reservas. Custos pagos dos CLIs entram no mesmo ledger.
 - [x] Testes offline de integração e ensaios isolados da precisão, tokens e latência com o Gemini.
 - [x] Revisão estrutural da recuperação e do prompt. A memória contextualiza o pedido, correções recentes podem atualizar o entendimento antes da consolidação e as fontes continuam rastreáveis. A revisão foi validada offline.
-- [ ] Revalidar a Fase 4 no WhatsApp real em sombra antes de habilitar o piloto interativo.
+- [x] A revalidação real confirmou a consulta privada entre grupos, a persistência da memória e a precedência de correções recentes.
+- [ ] Revalidar em sombra as consultas por voz e o comportamento durante indisponibilidade de metadados antes do piloto interativo.
 
 ### Critérios de aceitação
 
@@ -103,6 +104,8 @@ Cada fase só começa após **aprovação explícita** do responsável pelo proj
 | Ação | Resultado esperado |
 |---|---|
 | Antes da primeira menção, Deborah envia um prazo no grupo A. Outra pessoa encaminha um texto sobre ela. ICE pergunta “帮我看看Deborah说什么” no privado. | A resposta em chinês distingue a fala original do encaminhamento, identifica o grupo e privilegia a atividade recente. Verifique também uma referência pertinente com mais de 24 horas. |
+| Repetir a consulta por voz, primeiro sem nomear o grupo e depois citando uma mensagem e dizendo o nome de B. | A transcrição da pergunta orienta a consulta. Na segunda tentativa, somente B fornece contexto externo. Encaminhar o mesmo áudio conserva a interpretação local. |
+| Se ocorrer `item-not-found`, repetir o pedido privado antes de nova atividade no grupo ou reconexão. | O grupo suspenso fica fora da resposta, sem novas consultas de metadados provocadas pelo privado. O acesso volta após nova confirmação de autorização e presença de ICE. |
 | Mencionar o bot em A, aguardar `memory.updated` e depois corrigir o prazo sem menção. Perguntar no privado e em seguida mencionar o bot em A. | A correção confirmada prevalece já no privado. Uma hipótese posterior não muda a decisão. A conversa comum só entra na próxima consolidação elegível do grupo. |
 | Incluir outra Deborah no grupo B com assunto parecido. Perguntar sem grupo e depois indicar B. | Se a dúvida persistir, o assistente orienta ICE a mencioná-lo junto à mensagem no grupo. Com B identificado, não mistura as decisões de A. |
 | Perguntar por um detalhe exclusivo de A em B e no privado de outro autorizado. Retirar ICE de A mantendo outro autorizador. Repetir no privado de ICE e testar o reingresso. | Nenhuma informação de A aparece em B ou no outro privado. O privado de ICE perde acesso às origens de A durante a ausência. Mensagens do intervalo seguem indisponíveis após o retorno. |

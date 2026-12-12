@@ -459,27 +459,12 @@ export class SinoBridgeEngine {
     const privateIce = msg.chatType === 'direct' && this.auth.isIce(msg.sender) && this.auth.isIce({ jid: msg.chatId });
     const memoryScope = privateIce ? this.auth.iceMemoryScope : msg.chatType === 'group' ? msg.chatId : undefined;
     const activate = memoryScope && (privateIce || mentionsBot(msg, this.wa.getBotIdentity())) ? memoryScope : undefined;
-    const localOnly = !msg.quoted && (intent === 'transcribe' || intent === 'translate' || msg.isForwarded);
-    const eligible = privateIce && !localOnly ? await this.auth.iceGroups() : [];
-    const question = fold(instruction);
-    const named = eligible.filter(group => group.name && question.includes(fold(group.name)));
-    const groups = new Map((named.length ? named : eligible).map(g => [g.id, g.name ?? 'grupo sem nome']));
-    const readable = this.auth.evidence(msg.chatId, privateIce, groups);
-
     const isBatch = !!batchTargetIds?.length;
     const single = isBatch ? null : this.resolveTarget(msg.chatId, triggerMessage, senderId, targetRef);
     let targets = (isBatch ? batchTargetIds.map(id => this.store.getMessage(id)) : [single])
-      .filter((m): m is StoredMessage => !!m && m.chatId === msg.chatId && readable(m));
-    const targetUnavailable = !isBatch && (targetRef.kind === 'quoted' || targetRef.kind === 'previous') && !targets.length;
-    const safeFallback = targetUnavailable && !single ? this.quotedFallback(msg, intent) : null;
-
-    // A recent reply gives an implicit follow-up its original conversation.
-    const implicit = !msg.quoted && ((intent === 'ask' && !targets.length) ||
-      (intent === 'explain' && !instruction && targetRef.kind === 'previous'));
-    const priorReply = implicit
-      ? this.store.recentBefore(msg.chatId, triggerId, intent === 'ask' ? 2 : 1)
-          .findLast(m => m.isBot && triggerMessage.timestamp - m.timestamp <= FOLLOW_UP_WINDOW_MS && readable(m))
-      : targets.find(m => m.isBot);
+      .filter((m): m is StoredMessage => !!m && m.chatId === msg.chatId);
+    // A spoken reply has both a quoted message and a new voice request.
+    if (privateIce && targetRef.kind === 'quoted' && msg.kind === 'audio') targets.push(triggerMessage);
 
     // Ensure target audio(s) are transcribed once (reusing stored transcripts & SHA-256 cache).
     let skippedAudioCount = 0;
@@ -513,6 +498,28 @@ export class SinoBridgeEngine {
         failedAudioCount++;
       }
     }
+
+    // A voice request is already a prompt target. Use its transcript for lookup only.
+    const voice = !msg.isForwarded && targets.find(m => m.id === triggerId)?.transcript;
+    const queryText = instruction || voice || '';
+    const localOnly = !msg.quoted && (intent === 'transcribe' || intent === 'translate' || msg.isForwarded);
+    const eligible = privateIce && !localOnly ? await this.auth.iceGroups() : [];
+    const question = fold(queryText);
+    const named = eligible.filter(group => group.name && question.includes(fold(group.name)));
+    const groups = new Map((named.length ? named : eligible).map(g => [g.id, g.name ?? 'grupo sem nome']));
+    const readable = this.auth.evidence(msg.chatId, privateIce, groups);
+
+    targets = targets.filter(readable);
+    const targetUnavailable = (targetRef.kind === 'quoted' || targetRef.kind === 'previous') && !targets.some(m => m.id === single?.id);
+    const safeFallback = targetUnavailable && !single ? this.quotedFallback(msg, intent) : null;
+
+    // A recent reply gives an implicit follow-up its original conversation.
+    const implicit = !msg.quoted && ((intent === 'ask' && !targets.length) ||
+      (intent === 'explain' && !instruction && targetRef.kind === 'previous'));
+    const priorReply = implicit
+      ? this.store.recentBefore(msg.chatId, triggerId, intent === 'ask' ? 2 : 1)
+          .findLast(m => m.isBot && triggerMessage.timestamp - m.timestamp <= FOLLOW_UP_WINDOW_MS && readable(m))
+      : targets.find(m => m.isBot);
 
     const primaryTarget = targets[0] ?? null;
     const isSelfInline = targetRef.kind === 'self' && instruction !== '' && primaryTarget?.id === triggerMessage.id;
@@ -570,7 +577,7 @@ export class SinoBridgeEngine {
 
     // Expand only when group memory lacks a direct topical match.
     const notes = memoryScope ? this.store.memory(memoryScope)?.notes ?? [] : [];
-    const terms = extractTerms(instruction);
+    const terms = extractTerms(queryText);
     let expandedTerms: string[] = [];
     const needsExpansion =
       msg.chatType === 'group' &&

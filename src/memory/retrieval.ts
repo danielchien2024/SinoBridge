@@ -120,7 +120,9 @@ export function retrieveContext(store: Store, cfg: RetrievalConfig, input: Retri
   }
 
   if (history) {
-    const extra = [...targets.flatMap(m => extractTerms(body(m))), ...(input.expandedTerms ?? [])];
+    // Only quoted, previous and forwarded content adds terms beyond the request itself.
+    const extra = targets.filter(m => m.id !== triggerMessage.id || m.isForwarded).flatMap(m => extractTerms(body(m)));
+    if (input.expandedTerms) extra.push(...input.expandedTerms);
     const localQuery = extra.length ? buildFtsQuery([...terms, ...extra]) : query;
     if (localQuery) for (const m of store.search(chatId, localQuery, limit)) add(m);
   }

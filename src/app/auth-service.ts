@@ -78,15 +78,12 @@ export class AuthService {
   }
 
   private async confirmIceGroup(chatId: string): Promise<boolean> {
-    if (!this.config.iceId || !this.isConnected()) return false;
-    await this.inFlightEval.get(chatId);
-    const status = this.store.getChat(chatId)?.status;
-    if (status !== 'active' && status !== 'suspended') return false;
-    return await this.checkGroupForMessage(chatId) === 'active' && this.store.hasIcePresence(chatId, this.config.iceId);
+    return !!this.config.iceId && await this.isChatAuthorized(chatId) && this.store.hasIcePresence(chatId, this.config.iceId);
   }
 
   async iceGroups(): Promise<ChatRow[]> {
-    const groups = this.store.listChats(['active', 'suspended'], 'group');
+    // Group activity and reconnects re-evaluate suspended groups independently of private requests.
+    const groups = this.store.listChats(['active'], 'group');
     const confirmed = await Promise.all(groups.map(group => this.confirmIceGroup(group.id)));
     return groups.filter((_, i) => confirmed[i]);
   }

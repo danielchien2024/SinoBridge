@@ -1473,6 +1473,85 @@ describe('Phase 4 contextual memory', () => {
     chatType: 'direct', sender: { jid: ice }, senderName: 'ICE', messageId: id, text, ...more,
   });
 
+  it('uses a private ICE voice query for group search and memory without promoting forwarded audio', async () => {
+    const { engine, groupId, wa, store, llm } = setup({ ICE_ID: '5511999992222', HISTORY_WINDOW_MESSAGES: '2' });
+    const other = 'other@g.us';
+    wa.groups.set(groupId, [{ jid: ice }]);
+    wa.groups.set(other, [{ jid: ice }]);
+    await engine.onMessage(groupMsg(groupId, { messageId: 'direct', senderName: 'Deborah', text: 'Confirmo a saída na sexta.' }));
+    await engine.onMessage(groupMsg(groupId, { text: 'Recebido.' }));
+    await engine.onMessage(groupMsg(groupId, { messageId: 'update', text: 'Correção, segunda-feira.' }));
+    const source = store.getMessageByWaId(groupId, 'direct')!;
+    await engine.onMessage(groupMsg(other, { chatName: 'Maré', messageId: 'alias', text: 'A entrega será amanhã.' }));
+    const alias = store.getMessageByWaId(other, 'alias')!;
+    llm.onConsolidate = async input => ({
+      notes: input.scope === 'group' ? [{ text: 'Deborah cuida do embarque.', sources: [alias.id] }] : null,
+      usage: { inputTokens: 10, outputTokens: 8 },
+    });
+    await engine.onMessage(groupMsg(other, { chatName: 'Maré', text: '@SinoBridge resumo' }));
+    await engine.memory.idle();
+
+    assert.deepEqual(store.memory(other)?.notes.map(n => n.sources), [[alias.id]]);
+
+    const voice = (id: string, byte: number, isForwarded = false) => {
+      wa.audios.set(id, { bytes: Uint8Array.of(byte), mimeType: 'audio/ogg' });
+      return dm(id, '', { kind: 'audio', isForwarded, audio: { seconds: 3, mimeType: 'audio/ogg', mediaRef: id } });
+    };
+    llm.onTranscribe = async () => ({ text: '帮我看看 Deborah 说什么', lang: 'zh', usage: { inputTokens: 15, outputTokens: 8 } });
+    const answer = await engine.onMessage(voice('question', 1));
+    assert.ok(answer.status === 'replied');
+    assert.ok(answer.sources.includes(source.id), 'direct author from search');
+    assert.ok(answer.sources.includes(alias.id), 'original referenced by the note');
+    const prompt = llm.respondCalls.at(-1)!;
+    assert.ok(prompt.context.some(m => m.waId === 'update'));
+    assert.ok(prompt.memory?.some(note => note.includes('Deborah cuida')));
+    assert.equal(prompt.target?.transcript, '帮我看看 Deborah 说什么');
+    assert.equal(prompt.instruction, '', 'do not repeat the transcript in the prompt');
+
+    llm.onTranscribe = async () => ({ text: 'O que Deborah disse no grupo Mare?', lang: 'pt', usage: { inputTokens: 16, outputTokens: 8 } });
+    await engine.onMessage(voice('named', 2));
+    assert.deepEqual(llm.respondCalls.at(-1)!.groupNames, { [other]: 'Maré' });
+    await engine.onMessage(voice('forwarded', 2, true));
+    assert.ok(llm.respondCalls.at(-1)!.context.every(m => m.chatId === ice));
+    await engine.onMessage({ ...voice('cached', 2), quoted: { messageId: 'question', sender: { jid: ice } } });
+    const reply = llm.respondCalls.at(-1)!;
+    assert.deepEqual(reply.groupNames, { [other]: 'Maré' }, 'only the new voice names the group');
+    assert.ok(reply.context.some(m => m.waId === 'cached' && m.transcript?.includes('Mare')));
+    assert.equal(llm.transcribeCalls.length, 2);
+    assert.equal(llm.expandCalls.length, 0);
+    await engine.memory.idle();
+  });
+
+  it('skips suspended groups on repeated private requests until group activity confirms access again', async () => {
+    const { engine, groupId, wa, llm, store, clock } = setup({ ICE_ID: '5511999992222' });
+    wa.groups.set(groupId, [{ jid: ice }]);
+    await engine.onMessage(groupMsg(groupId, { senderName: 'Deborah', text: 'Enviei o contrato.' }));
+    const original = wa.getGroupParticipants.bind(wa);
+    let checks = 0;
+    wa.getGroupParticipants = async id => {
+      checks++;
+      return original(id);
+    };
+    wa.groups.set(groupId, null); // Baileys returns null on item-not-found.
+    clock.advance(180_000);
+    const ask = (id: string) => engine.onMessage(dm(id, 'DEBORAH 说什么', { timestamp: clock.now() }));
+    await ask('expired');
+    assert.equal(store.getChat(groupId)?.status, 'suspended');
+    assert.equal(checks, 1);
+    clock.advance(180_000);
+    await ask('again');
+    assert.equal(checks, 1);
+    assert.ok(llm.respondCalls.every(call => call.context.every(m => m.chatId !== groupId)));
+    assert.deepEqual(wa.leftGroups, []);
+
+    wa.groups.set(groupId, [{ jid: ice }]);
+    await engine.onMessage(groupMsg(groupId, { timestamp: clock.now(), text: 'Nova mensagem.' }));
+    await ask('restored');
+    assert.equal(checks, 2);
+    assert.ok(llm.respondCalls.at(-1)!.context.some(m => m.chatId === groupId));
+    await engine.memory.idle();
+  });
+
   it('uses a group note to recover a non-lexical original and a newer correction in the private chat', async () => {
     const { engine, groupId, wa, llm, store, clock } = setup({ ICE_ID: '5511999992222', HISTORY_WINDOW_MESSAGES: '2' });
     wa.groups.set(groupId, [{ jid: ice }]);
