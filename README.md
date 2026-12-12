@@ -33,11 +33,11 @@ Detalhes em [ARCHITECTURE.md](ARCHITECTURE.md) e auditoria do projeto de referê
 
 ## Memória pessoal de ICE
 
-A configuração opcional `ICE_ID` identifica ICE por um telefone ou LID já presente em `AUTHORIZED_NUMBERS`. Com esse vínculo, “帮我看看Deborah说什么” pode recuperar no privado a fala de Deborah, com autoria e data, em qualquer grupo autorizado com participação confirmada de ICE. O nome exibido serve para interpretar mensagens. A autorização exige a identidade resolvida. Com o campo vazio, cada conversa usa seu próprio contexto.
+A configuração opcional `ICE_ID` identifica ICE por um telefone ou LID já presente em `AUTHORIZED_NUMBERS`. Com esse vínculo, “帮我看看Deborah说什么” pode recuperar no privado a fala de Deborah, com autoria e data, em qualquer grupo autorizado com participação confirmada de ICE. Nas respostas e na consolidação, o Gemini identifica ICE pelo vínculo de identidade. O nome original no WhatsApp é preservado. Ambos os fluxos interpretam as datas no fuso de `TIMEZONE`. Com o campo vazio, cada conversa usa seu próprio contexto.
 
 A menção em grupo e a interação privada de ICE acionam a consolidação depois da resposta. O SQLite registra a origem de cada nota. Mensagens anteriores à primeira presença verificável continuam disponíveis no grupo de origem. O bot, o sandbox e a avaliação usam um único `budget.db` em `DATA_DIR`. Execute um desses processos pagos por vez. O primeiro uso importa os gastos do mês dos bancos anteriores e mantém seus registros originais. O ensaio pago `npm run eval:memory` usa apenas conversas sintéticas. [Método e medições](docs/FASE4_ENSAIO_MEMORIA.md)
 
-Uma correção recente confirmada tem precedência sobre a memória. Se houver duas referências plausíveis, ICE pode mencionar o assistente junto à mensagem no grupo correspondente. O [roteiro de revalidação em modo sombra](ROADMAP.md#revalidação-em-modo-sombra) descreve as configurações, os efeitos reais e os casos de teste.
+Uma correção recente confirmada tem precedência sobre a memória. O nome completo de um único grupo elegível restringe a consulta. Se persistir dúvida entre pessoas ou grupos, o assistente pede a ICE que o mencione junto à mensagem no grupo correspondente. O [roteiro de revalidação em modo sombra](ROADMAP.md#revalidação-em-modo-sombra) descreve as configurações, os efeitos reais e os casos de teste.
 
 ## Desenvolvimento local
 

@@ -82,7 +82,10 @@ Cada fase só começa após **aprovação explícita** do responsável pelo proj
 - [x] Testes offline de integração e ensaios isolados da precisão, tokens e latência com o Gemini.
 - [x] Revisão estrutural da recuperação e do prompt. A memória contextualiza o pedido, correções recentes podem atualizar o entendimento antes da consolidação e as fontes continuam rastreáveis. A revisão foi validada offline.
 - [x] A revalidação real confirmou a consulta privada entre grupos, a persistência da memória e a precedência de correções recentes.
-- [ ] Revalidar em sombra as consultas por voz e o comportamento durante indisponibilidade de metadados antes do piloto interativo.
+- [x] A segunda revalidação em sombra confirmou a transcrição e a eliminação das consultas repetidas a grupos suspensos. A análise do SQLite confirmou as fontes da pergunta por voz e da pergunta textual após reinício, além da revogação de acesso após a saída. [Resultados dos seis pedidos](docs/FASE4_ENSAIO_MEMORIA.md#revalidação-no-whatsapp-em-modo-sombra)
+- [x] Verificação offline da identidade contextual de ICE, dos nomes de grupo completos e inequívocos e da hora local compartilhada entre respostas e memória.
+- [ ] Repetir em sombra os casos de homônimos, grupos de mesmo nome e datas relativas no fim do dia com o prompt atualizado. O piloto interativo depende de aprovação.
+- [ ] Ao encerrar a Fase 4, preparar a limpeza dos dados de desenvolvimento preservando o histórico de consumo, as credenciais e a sessão do WhatsApp.
 
 ### Critérios de aceitação
 
@@ -108,6 +111,8 @@ Cada fase só começa após **aprovação explícita** do responsável pelo proj
 | Se ocorrer `item-not-found`, repetir o pedido privado antes de nova atividade no grupo ou reconexão. | O grupo suspenso fica fora da resposta, sem novas consultas de metadados provocadas pelo privado. O acesso volta após nova confirmação de autorização e presença de ICE. |
 | Mencionar o bot em A, aguardar `memory.updated` e depois corrigir o prazo sem menção. Perguntar no privado e em seguida mencionar o bot em A. | A correção confirmada prevalece já no privado. Uma hipótese posterior não muda a decisão. A conversa comum só entra na próxima consolidação elegível do grupo. |
 | Incluir outra Deborah no grupo B com assunto parecido. Perguntar sem grupo e depois indicar B. | Se a dúvida persistir, o assistente orienta ICE a mencioná-lo junto à mensagem no grupo. Com B identificado, não mistura as decisões de A. |
+| Usar o mesmo nome de exibição para ICE e outro participante. Fazer perguntas por texto e por voz. Repetir com dois grupos de mesmo nome e com um nome curto contido na pergunta. | O assistente distingue a conta de ICE do outro participante. Um trecho dentro de uma palavra não seleciona o grupo. Se a dúvida persistir, solicita uma menção no grupo de origem. |
+| Após a virada do dia em UTC e antes da meia-noite em São Paulo, registrar uma decisão para “amanhã”. Mencionar o bot, aguardar a consolidação e consultar de novo. | Resposta e memória usam o mesmo dia seguinte no fuso configurado. |
 | Perguntar por um detalhe exclusivo de A em B e no privado de outro autorizado. Retirar ICE de A mantendo outro autorizador. Repetir no privado de ICE e testar o reingresso. | Nenhuma informação de A aparece em B ou no outro privado. O privado de ICE perde acesso às origens de A durante a ausência. Mensagens do intervalo seguem indisponíveis após o retorno. |
 | Citar texto e áudio, repetir a consulta e encaminhar uma sequência mista dirigida a ICE. | Tradução e explicação mantêm ordem, valores, prazos e “ICE” em caracteres latinos. O assistente fala diretamente com ICE quando ele é o destinatário. O áudio concluído é reutilizado. |
 | Encerrar com Ctrl+C após a atualização, reiniciar em sombra e perguntar sobre a decisão anterior. | O contexto persiste, sem nova consolidação de um lote já processado nem nova cobrança de transcrição pelo mesmo áudio. |

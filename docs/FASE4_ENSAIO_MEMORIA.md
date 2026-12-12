@@ -41,7 +41,7 @@ Use somente as notas fornecidas para responder às dez perguntas em português, 
 
 ## Validação da implementação
 
-> As medições abaixo antecedem a revisão do prompt `2026-12-11.3` e da seleção de contexto. A revisão passou pelos testes offline. A precisão do Gemini, os tokens e a latência desta versão serão reavaliados no [roteiro em modo sombra](../ROADMAP.md#revalidação-em-modo-sombra).
+> As medições pagas abaixo antecedem as revisões `2026-12-11.3` e `2026-12-11.4`. A [revalidação em sombra](#revalidação-no-whatsapp-em-modo-sombra) registra os resultados reais e os limites da reprodução offline. O [roteiro](../ROADMAP.md#revalidação-em-modo-sombra) orienta a próxima verificação de precisão, tokens e latência.
 
 Em 11/12/2026, o motor da Fase 4 recebeu duas conversas sintéticas, três lotes por grupo e as 20 perguntas do gabarito abaixo. Uma menção após cada lote acionou a consolidação. As perguntas individuais, no privado de ICE, indicavam o grupo e pediam resposta breve em português. O adaptador Gemini usou `gemini-4-hydrogen`. O transporte foi simulado, com histórico em SQLite em memória e cobrança no ledger compartilhado. O comando pago `npm run eval:memory` reproduz o roteiro com as tabelas deste documento. Ele emite a resposta, os IDs das fontes que chegaram ao modelo, o gabarito e a latência de cada pergunta.
 
@@ -70,6 +70,29 @@ Medição com Gemini real, voz sintetizada e recepção/envio simulados. Foram t
 O lote usou uma janela de agrupamento de 40 ms e repetiu os mesmos dois áudios ao longo do ensaio. A primeira passagem incluiu transcrição. Com a janela operacional padrão de 2,5 s, o usuário também espera pelo agrupamento. Os testes offline cobrem separadamente o retorno puro de `/transcrever` por zero tokens, o compartilhamento de áudio em voo e a conclusão de lotes admitidos acima do limite. As diferenças de latência incluem variação da API. A latência da rede do WhatsApp e a qualidade em conversas reais da Fase 4 aguardam o piloto.
 
 **Contabilização.** A rodada final custou US$ 0,303514. O conjunto dos ensaios desta implementação custou US$ 1,675166 contabilizados, incluindo repetições, uma execução de latência interrompida e uma execução interrompida após dois HTTP 503, liquidados conservadoramente. Ao final, o ledger de dezembro registrava US$ 2,684916, incluindo os gastos anteriores, com zero reservas abertas. Os bancos de origem foram lidos para a migração dos totais.
+
+## Revalidação no WhatsApp em modo sombra
+
+Em 11/12/2026, o responsável confirmou a transcrição, a consulta privada entre grupos, a persistência da memória, a prioridade de correções recentes e o fim das consultas repetidas de metadados para grupos suspensos. A conta usada temporariamente como ICE tinha o mesmo nome de exibição de outro participante.
+
+A análise cruzou os pedidos, as mensagens, as notas, o estado da autorização e as chamadas liquidadas. Os estados históricos foram reconstruídos em memória a partir do SQLite e de seu diário de escrita (WAL). Cada contagem abaixo corresponde a IDs distintos em `requests.sources`. A reprodução da seleção e do prompt permitiu conferir também os originais incluídos.
+
+| Pedido | Fontes privadas | Fontes de grupo | Evidência observada |
+|---|---:|---:|---|
+| 30 | 27 | 2 | O relato indireto estava disponível. A pessoa citada não era a autora da mensagem. A cópia anterior à presença verificável ficou restrita ao grupo. |
+| 33 | 25 | 5 | A mensagem recente corrigiu o prazo ainda presente na nota. |
+| 34 | 26 | 6 | A solicitação por voz foi transcrita e recuperou a fala do outro participante. O nome exibido era idêntico ao da conta de teste. |
+| 35 | 25 | 6 | O texto recuperou as mesmas seis mensagens de grupo, cerca de 18 segundos após a confirmação da presença na reconexão. |
+| 36 | 0 | 9 | No grupo, a fala foi o alvo direto. A consolidação registrou a informação e incorporou a correção do prazo. |
+| 37 | 30 | 0 | Após a saída da conta, o grupo deixou de fornecer mensagens e notas. O outro grupo não tinha originais de períodos elegíveis. |
+
+**Verificação após os ajustes.** A reprodução offline dos seis pedidos com o motor atualizado e adaptadores simulados preservou todos os IDs e sua ordem. Nos pedidos 34 e 35, só a mensagem do outro participante conservou o nome compartilhado. Nos demais registros da conta vinculada, o remetente passou a aparecer como ICE. O nome curto de dois grupos coincidia com parte de palavras nos pedidos. Essa coincidência não mudou as fontes nesses seis casos. Testes separados cobriram nomes repetidos e caracteres especiais.
+
+A consolidação anterior usava UTC e registrou “amanhã” um dia depois do correto. A revisão identificou a mesma mudança indevida de dia nas quatro notas do grupo de teste. O ajuste pontual dessas datas ficou restrito aos dados de desenvolvimento. A versão publicada aplica o fuso ao preparar o contexto, sem migração nem reprocessamento retroativo.
+
+No teste offline, o mesmo instante corresponde a 11/12 às 23h10 em São Paulo e a 12/12 às 10h10 em Xangai. Em cada fuso, resposta e consolidação passaram a receber a mesma hora local.
+
+**Limite da avaliação.** As respostas suprimidas não ficam salvas no histórico. A reprodução verifica a seleção e a representação das fontes. A interpretação do Gemini com o prompt `2026-12-11.4` ainda requer observação em sombra. As medições pagas anteriores pertencem à versão ensaiada.
 
 ## Material sintético e gabarito
 
