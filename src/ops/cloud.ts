@@ -33,7 +33,7 @@ export async function publish(archive?: string, request: typeof fetch = fetch) {
     }] });
   }
   const result = await request(url, {
-    method: archive ? 'PUT' : 'POST', headers, body, redirect: 'error', signal: archive ? undefined : AbortSignal.timeout(15_000),
+    method: archive ? 'PUT' : 'POST', headers, body, redirect: 'error', signal: AbortSignal.timeout(archive ? 120_000 : 15_000),
   });
   if (!result.ok) throw new Error('Cloud HTTP ' + result.status);
 }

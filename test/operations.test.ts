@@ -88,6 +88,13 @@ it('publishes a complete snapshot only once per pending upload and drains on sto
     await restart();
     assert.equal(verifyState(ready)[0]!.micros, 900);
     assert.equal(sink.entries().filter(e => e.event === 'backup.ready').length, 2);
+
+    // Backup failure logs the underlying error message.
+    renameSync(ready, path.join(dir, 'uploaded2'));
+    writeFileSync(path.join(dir, 'snapshot.tmp'), 'block-dir');
+    await restart();
+    const failLog = sink.entries().find(e => e.event === 'backup.failed');
+    assert.ok(failLog && typeof failLog.error === 'string' && failLog.error.length > 0);
   } finally {
     if (previous === undefined) delete process.env.RUNTIME_DIRECTORY;
     else process.env.RUNTIME_DIRECTORY = previous;
@@ -164,12 +171,14 @@ it('uploads a create-only archive with checksum and sends a content-free heartbe
     if (calls++ === 0) {
       assert.equal(url.hostname, 'storage.googleapis.com');
       assert.equal(init?.method, 'PUT');
+      assert.ok(init?.signal instanceof AbortSignal, 'GCS upload must set an explicit timeout signal');
       assert.equal(headers.get('x-goog-if-generation-match'), '0');
       assert.match(url.pathname, /^\/example-project-sinobridge\/daily\/.+\.tar\.gz$/);
       assert.equal(headers.get('Content-MD5'), createHash('md5').update('archive').digest('base64'));
       assert.equal(await (init?.body as Blob).text(), 'archive');
     } else {
       assert.equal(init?.method, 'POST');
+      assert.ok(init?.signal instanceof AbortSignal, 'heartbeat must set an explicit timeout signal');
       assert.equal(url.hostname, 'monitoring.googleapis.com');
       const [point] = JSON.parse(String(init?.body)).timeSeries;
       assert.deepEqual(point.resource, { type: 'global', labels: { project_id: 'example-project' } });
@@ -182,4 +191,6 @@ it('uploads a create-only archive with checksum and sends a content-free heartbe
   await publish(undefined, mock);
   assert.equal(calls, 2);
   await assert.rejects(publish(file, async () => new Response('', { status: 403 })), /Metadata HTTP 403/);
+  const unit = readFileSync(path.join(process.cwd(), 'deploy/sinobridge-maintenance.service'), 'utf8');
+  assert.match(unit, /^TimeoutStartSec=3min$/m);
 });

@@ -6,6 +6,7 @@ import type {
   MemoryNote,
   ExpandQueryInput,
   ExpandQueryOutput,
+  GroupInfo,
   LlmPort,
   Logger,
   RespondInput,
@@ -55,6 +56,7 @@ export class FakeWhatsApp implements WhatsAppPort {
     name: 'SinoBridge',
   };
   readonly groups = new Map<string, PersonRef[] | null>();
+  readonly groupNames = new Map<string, string>();
   readonly metadataErrorChats = new Set<string>();
   readonly audios = new Map<string, { bytes: Uint8Array; mimeType: string }>();
   readonly downloadErrorRefs = new Set<string>();
@@ -75,9 +77,12 @@ export class FakeWhatsApp implements WhatsAppPort {
     return this.connected;
   }
 
-  async getGroupParticipants(chatId: string): Promise<PersonRef[] | null> {
+  async getGroupMetadata(chatId: string): Promise<GroupInfo | null> {
     if (this.metadataErrorChats.has(chatId)) throw new Error('metadata_fetch_failed');
-    return this.groups.has(chatId) ? (this.groups.get(chatId) ?? null) : null;
+    const participants = this.groups.get(chatId);
+    if (!participants) return null;
+    const name = this.groupNames.get(chatId);
+    return { ...(name ? { name } : {}), participants };
   }
 
   async leaveGroup(chatId: string): Promise<void> {

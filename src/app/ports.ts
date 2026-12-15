@@ -15,11 +15,16 @@ export interface Logger {
   error(event: string, data?: Record<string, unknown>): void;
 }
 
+export interface GroupInfo {
+  name?: string;
+  participants: PersonRef[];
+}
+
 export interface WhatsAppPort {
   getBotIdentity(): BotIdentity;
   isConnected(): boolean;
-  /** Returns current group participants, or null when metadata is temporarily unavailable. */
-  getGroupParticipants(chatId: string): Promise<PersonRef[] | null>;
+  /** Returns current group subject and participants, or null when metadata is temporarily unavailable. */
+  getGroupMetadata(chatId: string): Promise<GroupInfo | null>;
   leaveGroup(chatId: string): Promise<void>;
   /** Downloads an audio payload into memory (never requires persistent media files on disk). */
   downloadAudio(mediaRef: string): Promise<{ bytes: Uint8Array; mimeType: string } | null>;

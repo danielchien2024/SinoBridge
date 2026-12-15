@@ -59,13 +59,21 @@ export class BudgetLedger {
           actual_micros INTEGER,
           input_tokens INTEGER,
           output_tokens INTEGER,
+          thoughts_tokens INTEGER,
+          audio_input_tokens INTEGER,
           ref TEXT,
           settled_at INTEGER
         );
         CREATE INDEX IF NOT EXISTS idx_budget_month ON budget_ledger (month);
         CREATE INDEX IF NOT EXISTS idx_budget_reserved ON budget_ledger (status, created_at) WHERE status = 'reserved';
-        COMMIT;
       `);
+      const cols = new Set(
+        (this.db.prepare('PRAGMA table_info(budget_ledger)').all() as Array<{ name: string }>).map((c) => c.name),
+      );
+      for (const col of ['thoughts_tokens', 'audio_input_tokens']) {
+        if (!cols.has(col)) this.db.exec(`ALTER TABLE budget_ledger ADD COLUMN ${col} INTEGER`);
+      }
+      this.db.exec('COMMIT;');
     } catch (err) {
       this.db.close();
       throw err;
@@ -121,9 +129,11 @@ export class BudgetLedger {
     const actualMicros = costMicros(price, usage);
 
     const result = this.db.prepare(
-      `UPDATE budget_ledger SET status='settled', actual_micros=?, input_tokens=?, output_tokens=?, settled_at=?
+      `UPDATE budget_ledger
+       SET status='settled', actual_micros=?, input_tokens=?, output_tokens=?,
+           thoughts_tokens=?, audio_input_tokens=?, settled_at=?
        WHERE id=? AND status='reserved'`,
-    ).run(actualMicros, usage.inputTokens, usage.outputTokens, now, id);
+    ).run(actualMicros, usage.inputTokens, usage.outputTokens, usage.thoughtsTokens ?? null, usage.audioInputTokens ?? null, now, id);
     return result.changes ? actualMicros : 0;
   }
 

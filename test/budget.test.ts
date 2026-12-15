@@ -89,4 +89,55 @@ describe('budget ledger', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('adds thoughts_tokens and audio_input_tokens idempotently, persists them on settle, and keeps rollback compatibility', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'sinobridge-billing-cols-'));
+    const file = path.join(dir, 'budget.db');
+    const now = Date.UTC(2026, 11, 15);
+    try {
+      // Simulate pre-Phase-6 budget.db without thoughts_tokens / audio_input_tokens.
+      const legacy = new DatabaseSync(file);
+      legacy.exec(`
+        CREATE TABLE budget_ledger (
+          id INTEGER PRIMARY KEY, created_at INTEGER NOT NULL, day TEXT NOT NULL, month TEXT NOT NULL,
+          task TEXT NOT NULL, model TEXT NOT NULL, passive INTEGER NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('reserved', 'settled', 'released')),
+          reserved_micros INTEGER NOT NULL, actual_micros INTEGER, input_tokens INTEGER,
+          output_tokens INTEGER, ref TEXT, settled_at INTEGER
+        );
+        INSERT INTO budget_ledger (created_at, day, month, task, model, passive, status, reserved_micros, actual_micros, input_tokens, output_tokens)
+        VALUES (1000, '2026-12-12', '2026-12', 'respond', 'unit-model', 0, 'settled', 500, 120, 100, 20);
+      `);
+      legacy.close();
+
+      // Open twice to confirm idempotent migration.
+      new BudgetLedger(file, unitPrices).close();
+      const ledger = new BudgetLedger(file, unitPrices);
+      try {
+        const r1 = ledger.reserve({ task: 'transcribe', model: 'unit-model', passive: false, estimate: { inputTokens: 500, outputTokens: 50 }, now });
+        assert.ok(r1.ok);
+        ledger.settle(r1.id, 'unit-model', { inputTokens: 400, audioInputTokens: 320, outputTokens: 90, thoughtsTokens: 45 }, now + 100);
+
+        const r2 = ledger.reserve({ task: 'respond', model: 'unit-model', passive: false, estimate: { inputTokens: 200, outputTokens: 50 }, now });
+        assert.ok(r2.ok);
+        ledger.settle(r2.id, 'unit-model', { inputTokens: 150, outputTokens: 30 }, now + 200);
+
+        const rows = ledger.db.prepare('SELECT id, thoughts_tokens, audio_input_tokens FROM budget_ledger ORDER BY id').all().map((r) => ({ ...r }));
+        assert.deepEqual(rows, [
+          { id: 1, thoughts_tokens: null, audio_input_tokens: null },
+          { id: r1.id, thoughts_tokens: 45, audio_input_tokens: 320 },
+          { id: r2.id, thoughts_tokens: null, audio_input_tokens: null },
+        ]);
+
+        // Legacy writer omitting the new nullable columns continues to work (rollback compatibility).
+        ledger.db.prepare(
+          `INSERT INTO budget_ledger (created_at, day, month, task, model, passive, status, reserved_micros, actual_micros, input_tokens, output_tokens)
+           VALUES (?, '2026-12-15', '2026-12', 'respond', 'unit-model', 0, 'settled', 100, 50, 40, 10)`,
+        ).run(now + 300);
+        assert.equal(ledger.snapshot(now).monthSpentMicros, 120 + 490 + 180 + 50);
+      } finally { ledger.close(); }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

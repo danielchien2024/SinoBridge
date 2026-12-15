@@ -101,6 +101,7 @@ export function classifyInteraction(msg: InboundMessage, opts: ClassifyOptions):
   const slash = msg.isForwarded ? null : parseSlash(instruction);
 
   if (opts.chatType === 'direct') {
+    if (msg.kind === 'sticker' && !msg.quoted && instruction === '' && !mentioned) return { type: 'none' };
     if (msg.isForwarded) {
       return { type: 'request', intent: msg.kind === 'text' ? 'translate' : 'explain', instruction: '', target: { kind: 'self' } };
     }

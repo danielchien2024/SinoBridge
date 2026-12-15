@@ -236,5 +236,18 @@ describe('Gemini adapter & prompts (offline)', () => {
     assert.ok(batchPrompt.includes('明天上午十点确认'));
     const batchCtxBlock = batchPrompt.slice(batchPrompt.indexOf('<CONVERSATION_CONTEXT>'), batchPrompt.indexOf('</CONVERSATION_CONTEXT>'));
     assert.equal(batchCtxBlock.includes('明天上午十点确认'), false);
+
+    // Voice question quoting an out-of-DB message keeps BOTH WhatsApp fallback text and the voice transcript in TARGET_MESSAGES.
+    const voiceTarget = { ...original, id: 100, kind: 'audio' as const, text: null, audioSeconds: 4, transcript: 'O que ele quis dizer?' };
+    const voiceFallbackPrompt = buildRespondUserPrompt({
+      ...base,
+      targets: [voiceTarget],
+      context: [voiceTarget],
+      targetUnavailable: true,
+      quotedFallbackText: 'Prazo anterior ao reset: dia 20.',
+    });
+    assert.ok(voiceFallbackPrompt.includes('<TARGET_MESSAGES>'));
+    assert.ok(voiceFallbackPrompt.includes('Prazo anterior ao reset: dia 20.'));
+    assert.ok(voiceFallbackPrompt.includes('O que ele quis dizer?'));
   });
 });

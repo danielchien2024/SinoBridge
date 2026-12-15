@@ -37,8 +37,8 @@ export function supervise(config: Config, wa: WhatsAppPort, db: DatabaseSync, se
       await snapshot(staging, db, session, billing);
       renameSync(staging, ready);
       log.info('backup.ready');
-    } catch {
-      log.error('backup.failed');
+    } catch (err) {
+      log.error('backup.failed', { error: err instanceof Error ? err.message : String(err) });
     } finally { running = undefined; }
   }
   function beat() {

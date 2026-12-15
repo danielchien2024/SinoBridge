@@ -106,19 +106,17 @@ export function buildRespondUserPrompt(input: RespondInput, timeZone = 'America/
   }
   lines.push('</CONVERSATION_CONTEXT>');
 
-  if (targets.length) {
-    const tag = targets.length === 1 ? 'TARGET_MESSAGE' : 'TARGET_MESSAGES';
+  const fallbackLine = input.targetUnavailable
+    ? input.quotedFallbackText
+      ? `(mensagem original não está salva na memória local; trecho citado pelo WhatsApp): ${input.quotedFallbackText}`
+      : '(mensagem alvo indisponível na memória local — não invente o conteúdo)'
+    : null;
+  if (targets.length || fallbackLine) {
+    const tag = targets.length + (fallbackLine ? 1 : 0) === 1 ? 'TARGET_MESSAGE' : 'TARGET_MESSAGES';
     lines.push('', `<${tag}>`);
+    if (fallbackLine) lines.push(fallbackLine);
     for (const message of targets) lines.push(formatMessageLine(message, formatter, botName));
     lines.push(`</${tag}>`);
-  } else if (input.targetUnavailable) {
-    lines.push('', '<TARGET_MESSAGE>');
-    lines.push(
-      input.quotedFallbackText
-        ? `(mensagem original não está salva na memória local; trecho citado pelo WhatsApp): ${input.quotedFallbackText}`
-        : '(mensagem alvo indisponível na memória local — não invente o conteúdo)',
-    );
-    lines.push('</TARGET_MESSAGE>');
   }
 
   lines.push('', '<USER_INSTRUCTION>');

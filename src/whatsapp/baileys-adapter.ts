@@ -13,10 +13,9 @@ import makeWASocket, {
   type WAMessage,
   type WAMessageKey,
 } from 'baileys';
-import pino from 'pino';
 import qrcode from 'qrcode-terminal';
 import type { ParticipantChange } from '../app/auth-service.ts';
-import type { Clock, Logger, WhatsAppPort } from '../app/ports.ts';
+import type { Clock, GroupInfo, Logger, WhatsAppPort } from '../app/ports.ts';
 import { systemClock } from '../app/ports.ts';
 import type { Config } from '../config.ts';
 import { isGroupJid, normalizeJid, phoneFromJid } from '../domain/identity.ts';
@@ -53,7 +52,6 @@ export interface BaileysSocketLike {
   user?: { id?: string; lid?: string; name?: string };
   signalRepository?: {
     lidMapping?: {
-      getPNForLID(lid: string): Promise<string | null>;
       getPNsForLIDs(lids: string[]): Promise<Array<{ lid: string; pn: string }> | null>;
     };
   };
@@ -93,6 +91,17 @@ const RECONNECT_MAX_DELAY_MS = 60_000;
 const MAINTENANCE_INTERVAL_MS = 60_000;
 const MAX_RECENT_MESSAGES = 100;
 const MAX_RECENT_WA_IDS = 200;
+
+const noop = () => {};
+const SILENT_LOGGER: NonNullable<UserFacingSocketConfig['logger']> = {
+  level: 'silent',
+  child: () => SILENT_LOGGER,
+  trace: noop,
+  debug: noop,
+  info: noop,
+  warn: noop,
+  error: noop,
+};
 
 /**
  * Baileys v7 adapter implementing `WhatsAppPort`.
@@ -157,15 +166,13 @@ export class BaileysAdapter implements WhatsAppPort {
       });
     this.mediaDownloader =
       opts.mediaDownloader ??
-      (async (msg, sock) => {
-        const silentLogger = pino({ level: 'silent' });
-        return downloadMediaMessage(
+      (async (msg, sock) =>
+        downloadMediaMessage(
           msg,
           'buffer',
           {},
-          { logger: silentLogger, reuploadRequest: (m) => sock.updateMediaMessage(m) },
-        );
-      });
+          { logger: SILENT_LOGGER, reuploadRequest: (m) => sock.updateMediaMessage(m) },
+        ));
     this.onQr =
       opts.onQr ??
       ((qr) => {
@@ -197,13 +204,14 @@ export class BaileysAdapter implements WhatsAppPort {
     return { ids: this.botIds, name: this.config.botName };
   }
 
-  async getGroupParticipants(chatId: string): Promise<PersonRef[] | null> {
+  async getGroupMetadata(chatId: string): Promise<GroupInfo | null> {
     if (!this.sock || this.phase !== 'open') return null;
     try {
       const meta = await this.sock.groupMetadata(chatId);
-      if (meta.subject) this.groupNames.set(normalizeJid(chatId), meta.subject);
-      const refs = normalizeGroupParticipants(meta.participants ?? []);
-      return this.enrichFromLidMapping(refs);
+      const name = meta.subject?.trim() || undefined;
+      if (name) this.groupNames.set(normalizeJid(chatId), name);
+      const participants = await this.enrichFromLidMapping(normalizeGroupParticipants(meta.participants ?? []));
+      return { ...(name ? { name } : {}), participants };
     } catch (err) {
       this.log.warn('wa.group_metadata_failed', { chatId, error: err instanceof Error ? err.message : String(err) });
       return null;
@@ -324,13 +332,12 @@ export class BaileysAdapter implements WhatsAppPort {
       this.cleanupSocket();
       const version = await this.fetchVersion();
       if (this.stopped || !this.acceptingEvents || !this.auth) return;
-      const baileysLogger = pino({ level: 'silent' });
-      const cacheableKeys = makeCacheableSignalKeyStore(this.auth.state.keys, baileysLogger);
+      const cacheableKeys = makeCacheableSignalKeyStore(this.auth.state.keys, SILENT_LOGGER);
 
       const sock = this.socketFactory({
         auth: { creds: this.auth.state.creds, keys: cacheableKeys },
         ...(version ? { version } : {}),
-        logger: baileysLogger,
+        logger: SILENT_LOGGER,
         browser: [this.config.botName, 'Chrome', '130.0.0'],
         markOnlineOnConnect: this.config.wa.markOnline,
         syncFullHistory: false,

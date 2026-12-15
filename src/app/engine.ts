@@ -10,7 +10,7 @@ import type { AdminCommand, InboundCall, InboundMessage, Intent, Lang, StoredMes
 import { matchesTopic, retrieveContext } from '../memory/retrieval.ts';
 import { extractTerms } from '../memory/search.ts';
 import type { RequestStatus, Store } from '../memory/store.ts';
-import { audioUnavailableReply, budgetExceededReply, errorReply, statusReply, truncatedNotice } from '../ops/replies.ts';
+import { audioUnavailableReply, budgetExceededReply, errorReply, statusReply, truncatedNotice, unsupportedMediaReply } from '../ops/replies.ts';
 import { AuthService, type ParticipantChange } from './auth-service.ts';
 import { type Clock, type LlmPort, type Logger, type RespondOutput, type WhatsAppPort } from './ports.ts';
 import { Transcriber } from './transcriber.ts';
@@ -40,6 +40,10 @@ const MAX_BATCH_MESSAGES = 10;
 const MAX_BATCH_WAIT_MS = 12_000;
 const MAX_CONCURRENT_REQUESTS = 3;
 const FOLLOW_UP_WINDOW_MS = 5 * 60_000;
+
+function isUnsupportedMedia(m: StoredMessage): boolean {
+  return m.kind !== 'text' && m.kind !== 'audio' && !m.text?.trim();
+}
 
 interface PendingForwardBatch {
   chatId: string;
@@ -107,7 +111,7 @@ export class SinoBridgeEngine {
       isPaused: paused,
       onCompleted: (msg) => {
         const scope = this.store.getChat(msg.chatId)?.memoryScope;
-        if (scope) this.memory.wake(scope);
+        if (scope && !(msg.isForwarded && scope.startsWith('ice:'))) this.memory.wake(scope);
       },
       isChatActive: (chatId) => this.auth.isChatAuthorized(chatId),
     });
@@ -200,7 +204,7 @@ export class SinoBridgeEngine {
       this.store.ensureChat(msg.chatId, 'direct', msg.chatName ?? msg.senderName ?? null, now);
       this.store.setChatStatus(msg.chatId, 'active', null, null, now);
     } else {
-      const status = await this.auth.checkGroupForMessage(msg.chatId, msg.chatName);
+      const status = await this.auth.checkGroupForMessage(msg.chatId, msg.chatName, msg.offline ? undefined : msg.timestamp);
       if (status !== 'active') return { status: 'ignored', reason: `group_${status}` };
       senderId = this.store.resolve(msg.sender, now).personId;
     }
@@ -457,13 +461,13 @@ export class SinoBridgeEngine {
     const requesterIsIce = this.auth.isIce({ jid: senderId });
     const privateIce = msg.chatType === 'direct' && requesterIsIce && this.auth.isIce({ jid: msg.chatId });
     const memoryScope = privateIce ? this.auth.iceMemoryScope : msg.chatType === 'group' ? msg.chatId : undefined;
-    const activate = memoryScope && (privateIce || mentionsBot(msg, this.wa.getBotIdentity())) ? memoryScope : undefined;
+    const activate = memoryScope && (privateIce ? !msg.isForwarded : mentionsBot(msg, this.wa.getBotIdentity())) ? memoryScope : undefined;
     const isBatch = !!batchTargetIds?.length;
-    const single = isBatch ? null : this.resolveTarget(msg.chatId, triggerMessage, senderId, targetRef);
+    const single = isBatch ? null : this.resolveTarget(msg.chatId, triggerMessage, senderId, targetRef, intent);
     let targets = (isBatch ? batchTargetIds.map(id => this.store.getMessage(id)) : [single])
       .filter((m): m is StoredMessage => !!m && m.chatId === msg.chatId);
     // A spoken reply has both a quoted message and a new voice request.
-    if (privateIce && targetRef.kind === 'quoted' && msg.kind === 'audio') targets.push(triggerMessage);
+    if (!isBatch && targetRef.kind === 'quoted' && msg.kind === 'audio' && !msg.isForwarded) targets.push(triggerMessage);
 
     // Ensure target audio(s) are transcribed once (reusing stored transcripts & SHA-256 cache).
     let skippedAudioCount = 0;
@@ -476,12 +480,6 @@ export class SinoBridgeEngine {
 
       if (item.transcriptStatus === 'skipped') {
         skippedAudioCount++;
-        if (!isBatch && targets.length === 1 && targetRef.kind === 'previous' && intent !== 'transcribe' && instruction !== '') {
-          // Implicit previous message was a skipped audio, while user wrote an explicit instruction: don't hijack it.
-          targets = [];
-          skippedAudioCount = 0;
-          break;
-        }
         continue;
       }
 
@@ -498,7 +496,7 @@ export class SinoBridgeEngine {
       }
     }
 
-    // A voice request is already a prompt target. Use its transcript for lookup only.
+    // A voice request is already a prompt target. Use its transcript for lookup and language detection.
     const voice = !msg.isForwarded && targets.find(m => m.id === triggerId)?.transcript;
     const queryText = instruction || voice || '';
     const localOnly = !msg.quoted && (intent === 'transcribe' || intent === 'translate' || msg.isForwarded);
@@ -529,18 +527,32 @@ export class SinoBridgeEngine {
         ? (targets.map((t) => t.transcriptLang ?? t.lang).find((l) => l === 'pt' || l === 'zh') ?? primaryTarget.lang)
         : detectLang(safeFallback);
     const requesterProfile = this.store.getProfile(senderId);
-    const responseLang = resolveResponseLang({ ...langInput, requesterProfile, targetLang });
+    const responseLang = resolveResponseLang({ ...langInput, instruction: queryText, requesterProfile, targetLang });
 
     const reply = {
       activate, requestId, chatId: msg.chatId, replyToWaId: msg.messageId, responseLang,
       targetMessageId: primaryTarget?.id ?? null,
     };
 
+    // Short-circuit captionless unsupported media without instruction (0 tokens, no memory activation).
+    if (queryText === '' && targets.length > 0 && targets.every(isUnsupportedMedia)) {
+      return this.finishWithReply({
+        ...reply,
+        activate: undefined,
+        text: unsupportedMediaReply(responseLang),
+        reason: 'unsupported_media',
+        sources: targets.map((t) => t.id),
+        costMicros: work.costMicros,
+      });
+    }
+
     // Skip generation for unavailable audio or a verbatim transcript.
-    if (targets.length > 0 && skippedAudioCount === targets.length && (instruction === '' || intent === 'transcribe' || targetRef.kind !== 'previous')) {
+    const triggerAudioSkipped = targets.some((t) => t.id === triggerId && t.kind === 'audio' && t.transcriptStatus === 'skipped');
+    if (targets.length > 0 && (skippedAudioCount === targets.length || triggerAudioSkipped)) {
       const skipReason = this.config.audio.mode === 'off' ? 'disabled' : 'too_long';
       return this.finishWithReply({
         ...reply,
+        activate: undefined,
         text: audioUnavailableReply(responseLang, skipReason),
         reason: `audio_${skipReason}`,
         sources: targets.map((t) => t.id),
@@ -548,10 +560,11 @@ export class SinoBridgeEngine {
       });
     }
 
+    const triggerAudioFailed = targets.some((t) => t.id === triggerId && t.kind === 'audio' && !t.transcript);
     if (
       targets.length > 0 &&
       failedAudioCount > 0 &&
-      (intent === 'transcribe' || (instruction === '' && targets.every((t) => t.kind === 'audio' && !t.transcript)))
+      (intent === 'transcribe' || triggerAudioFailed || (instruction === '' && targets.every((t) => t.kind === 'audio' && !t.transcript)))
     ) {
       const sent = await this.sendAndStoreReply(msg.chatId, audioUnavailableReply(responseLang, 'unavailable'), msg.messageId);
       if (sent.status === 'unauthorized') return finish('denied', this.unauthorizedReason(), { targetMessageId: primaryTarget?.id ?? null, responseLang });
@@ -559,6 +572,17 @@ export class SinoBridgeEngine {
         targetMessageId: primaryTarget?.id ?? null,
         responseLang,
         responseMessageId: sent.status === 'sent' ? sent.id : null,
+      });
+    }
+
+    if (intent === 'transcribe' && instruction === '' && !targets.some((t) => t.kind === 'audio')) {
+      return this.finishWithReply({
+        ...reply,
+        activate: undefined,
+        text: audioUnavailableReply(responseLang, 'unavailable'),
+        reason: 'audio_unavailable',
+        sources: targets.map((t) => t.id),
+        costMicros: work.costMicros,
       });
     }
 
@@ -587,6 +611,7 @@ export class SinoBridgeEngine {
       this.store.countMessages(msg.chatId) > this.config.retrieval.recentMessages + 1;
     if (needsExpansion) {
       const expandMaxOutput = 1024;
+      const expandStartedAt = this.clock.now();
       const exp = await callPaid(this.budget, this.clock, () => this.auth.isChatAuthorized(msg.chatId), work,
         {
           task: 'expand',
@@ -600,7 +625,17 @@ export class SinoBridgeEngine {
       if (!exp.ok && exp.kind === 'unauthorized') {
         return finish('denied', this.unauthorizedReason(), { targetMessageId: primaryTarget?.id ?? null, responseLang });
       }
-      if (exp.ok) expandedTerms = exp.output.terms;
+      if (exp.ok) {
+        expandedTerms = exp.output.terms;
+        this.log.info('request.expanded', {
+          requestId,
+          chatId: msg.chatId,
+          termCount: expandedTerms.length,
+          latencyMs: this.clock.now() - expandStartedAt,
+          ...exp.output.usage,
+          costMicros: exp.costMicros,
+        });
+      }
     }
 
     const ctx = retrieveContext(this.store, this.config.retrieval, {
@@ -767,11 +802,11 @@ export class SinoBridgeEngine {
     return bot.has(sender.jid) || bot.has(sender.personId) ? null : msg.quoted.text;
   }
 
-  private resolveTarget(chatId: string, trigger: StoredMessage, senderId: string, ref: TargetRef): StoredMessage | null {
+  private resolveTarget(chatId: string, trigger: StoredMessage, senderId: string, ref: TargetRef, intent: Intent): StoredMessage | null {
     if (ref.kind === 'none') return null;
     if (ref.kind === 'self') return trigger;
     if (ref.kind === 'quoted') return this.store.getMessageByWaId(chatId, ref.waId);
-    return this.store.findPreviousRelevant(chatId, trigger.id, senderId);
+    return this.store.findPreviousRelevant(chatId, trigger.id, senderId, intent === 'transcribe');
   }
 
   /** Centralized reply boundary: verifies authorization/connection, handles send errors, isolates shadow mode. */

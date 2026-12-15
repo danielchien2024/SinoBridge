@@ -118,6 +118,15 @@ describe('domain/interaction', () => {
     });
     assert.deepEqual(classifyInteraction(msg({ chatType: 'direct', text: '/pausar' }), dmOpts), { type: 'admin', command: 'pause' });
     assert.equal(classifyInteraction(msg({ chatType: 'direct', text: '/pausar' }), { ...dmOpts, senderIsAdmin: false }).type, 'request');
+
+    // Lone stickers in DM (normal or forwarded) without text or quote are ignored silently.
+    assert.deepEqual(classifyInteraction(msg({ chatType: 'direct', kind: 'sticker', text: '' }), dmOpts), { type: 'none' });
+    assert.deepEqual(classifyInteraction(msg({ chatType: 'direct', kind: 'sticker', text: '', isForwarded: true }), dmOpts), { type: 'none' });
+    // Sticker quoting a message still targets the quoted message.
+    assert.deepEqual(
+      classifyInteraction(msg({ chatType: 'direct', kind: 'sticker', text: '', quoted: { messageId: 'q_s1' } }), dmOpts),
+      { type: 'request', intent: 'explain', instruction: '', target: { kind: 'quoted', waId: 'q_s1' } },
+    );
   });
 
   it('resolves default response language simply (opposite for group translate/lone mention, requester/instruction for questions, dmLang for DM)', () => {

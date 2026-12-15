@@ -28,7 +28,6 @@ class FakeBaileysSocket implements BaileysSocketLike {
   readonly lidPnMap = new Map<string, string>();
   signalRepository = {
     lidMapping: {
-      getPNForLID: async (lid: string) => this.lidPnMap.get(lid) ?? null,
       getPNsForLIDs: async (lids: string[]) => {
         const out: Array<{ lid: string; pn: string }> = [];
         for (const lid of lids) {
@@ -327,7 +326,9 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
       clock,
       authHandle,
       fetchVersion: async () => [2, 3000, 1],
-      socketFactory: () => {
+      socketFactory: (cfg) => {
+        assert.equal(cfg.logger?.level, 'silent');
+        assert.equal(cfg.logger?.child({ class: 'test' }).level, 'silent');
         const s = new FakeBaileysSocket();
         sockets.push(s);
         return s;
@@ -397,6 +398,8 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
     });
     await new Promise((r) => setTimeout(r, 40));
 
+    assert.equal(store.getChat(groupId)?.name, 'Despacho Santos', 'group subject must be persisted on first evaluation');
+    assert.equal(llm.respondCalls[0]?.chatName, 'Despacho Santos');
     assert.equal(store.getMessageByWaId(groupId, 'm_aud_1')?.transcript, 'Amostra pronta para embarque');
     assert.equal(store.getMessageByWaId(groupId, 'm_aud_1')?.mediaRef, null);
     assert.equal(sock.sent.length, 0, 'shadow mode must send 0 real WhatsApp messages');

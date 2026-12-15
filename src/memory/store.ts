@@ -109,8 +109,13 @@ export class Store {
   }
 
   setIcePresence(chatId: string, principal: string | null, now: number): void {
+    const since = principal ? now - (now % 1000) : null;
     this.run(`UPDATE chats SET ice_member=?, ice_since=CASE WHEN ice_member IS ? THEN ice_since ELSE ? END
-      WHERE id=?`, principal, principal, now, chatId);
+      WHERE id=?`, principal, principal, since, chatId);
+  }
+
+  clearIcePresence(): void {
+    this.run('UPDATE chats SET ice_member=NULL, ice_since=NULL WHERE ice_member IS NOT NULL');
   }
 
   hasIcePresence(chatId: string, principal: string): boolean {
@@ -130,14 +135,15 @@ export class Store {
   activateMemory(scope: string, chatId: string, recent: number, sources: readonly number[]): void {
     const previous = this.get('SELECT memory_through FROM chats WHERE id=? AND memory_scope=?', chatId, scope);
     const through = Number(previous?.memory_through ?? 0);
+    const ownOnly = scope.startsWith('ice:') ? 1 : 0;
     this.run(`INSERT OR IGNORE INTO memory_changes(scope,message_id)
-      SELECT ?,id FROM (SELECT id FROM messages WHERE chat_id=? AND is_bot=0 AND id>?
+      SELECT ?,id FROM (SELECT id FROM messages WHERE chat_id=? AND is_bot=0 AND (?=0 OR is_forwarded=0) AND id>?
         AND (text IS NOT NULL OR transcript IS NOT NULL) ORDER BY id DESC LIMIT ?) ORDER BY id`,
-      scope, chatId, through, previous ? -1 : recent);
+      scope, chatId, ownOnly, through, previous ? -1 : recent);
     if (!previous) {
       this.run(`INSERT OR IGNORE INTO memory_changes(scope,message_id)
-        SELECT ?, id FROM messages WHERE chat_id=? AND is_bot=0 AND id IN (SELECT value FROM json_each(?))
-          AND (text IS NOT NULL OR transcript IS NOT NULL) ORDER BY id`, scope, chatId, JSON.stringify(sources));
+        SELECT ?, id FROM messages WHERE chat_id=? AND is_bot=0 AND (?=0 OR is_forwarded=0) AND id IN (SELECT value FROM json_each(?))
+          AND (text IS NOT NULL OR transcript IS NOT NULL) ORDER BY id`, scope, chatId, ownOnly, JSON.stringify(sources));
     }
     this.run(`UPDATE chats SET memory_scope=?,memory_through=(SELECT COALESCE(MAX(id),0) FROM messages WHERE chat_id=?)
       WHERE id=?`, scope, chatId, chatId);
@@ -293,13 +299,18 @@ export class Store {
       chatId, beforeId, audience ?? null, audience ?? null, limit).map(toMessage).reverse();
   }
 
-  /** The message a lone mention most likely refers to: last non-bot message by someone else. */
-  findPreviousRelevant(chatId: string, beforeId: number, excludeSenderId: string): StoredMessage | null {
+  /** The message a lone mention most likely refers to: last non-bot message with text or audio (audio-only for /transcrever). */
+  findPreviousRelevant(chatId: string, beforeId: number, excludeSenderId: string, audioOnly = false): StoredMessage | null {
+    const eligible = audioOnly ? "kind = 'audio'" : "(kind = 'audio' OR (text IS NOT NULL AND trim(text) <> ''))";
     const r =
       this.get(
-        'SELECT * FROM messages WHERE chat_id = ? AND id < ? AND is_bot = 0 AND sender_id <> ? ORDER BY ts DESC, id DESC LIMIT 1',
+        `SELECT * FROM messages WHERE chat_id = ? AND id < ? AND is_bot = 0 AND ${eligible} AND sender_id <> ? ORDER BY ts DESC, id DESC LIMIT 1`,
         chatId, beforeId, excludeSenderId,
-      ) ?? this.get('SELECT * FROM messages WHERE chat_id = ? AND id < ? AND is_bot = 0 ORDER BY ts DESC, id DESC LIMIT 1', chatId, beforeId);
+      ) ??
+      this.get(
+        `SELECT * FROM messages WHERE chat_id = ? AND id < ? AND is_bot = 0 AND ${eligible} ORDER BY ts DESC, id DESC LIMIT 1`,
+        chatId, beforeId,
+      );
     return r ? toMessage(r) : null;
   }
 
@@ -400,6 +411,20 @@ export class Store {
            transcript_status = 'done', transcript_next_retry_at = NULL, media_ref = NULL WHERE id = ?`,
         transcript, lang, model, audioSha256 ?? null, id,
       );
+      const dropped = this.get(
+        `DELETE FROM memory_changes WHERE message_id = ? AND scope LIKE 'ice:%'
+           AND EXISTS (SELECT 1 FROM messages WHERE id = ? AND is_forwarded = 1)
+         RETURNING scope`,
+        id, id,
+      );
+      if (dropped?.['scope']) {
+        const scope = String(dropped['scope']);
+        this.run(
+          `UPDATE memories SET wanted = MAX(cursor, COALESCE((SELECT MAX(seq) FROM memory_changes WHERE scope = ?), 0))
+           WHERE scope = ?`,
+          scope, scope,
+        );
+      }
       this.reindex(id);
     });
   }

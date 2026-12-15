@@ -20,6 +20,8 @@ export interface ParticipantChange {
 const STATUS_RECHECK_TTL_MS = 2 * 60_000;
 /** Window compensating for WhatsApp's eventually-consistent `groupMetadata` right after add/remove. */
 const TRANSIENT_OVERRIDE_TTL_MS = 60_000;
+/** Tolerance for network/audio-upload delay on a group's very first live evaluation. */
+const FIRST_CHECK_ICE_SLACK_MS = 60_000;
 
 interface TransientGroupState {
   removed: Map<string, number>;
@@ -69,11 +71,17 @@ export class AuthService {
     return this.config.iceId ? 'ice:' + this.config.iceId : undefined;
   }
 
-  isIce(ref: PersonRef): boolean {
+  private resolveIce(now: number): ResolvedIdentity | null {
     const principal = this.config.iceId;
-    if (!principal) return false;
-    const resolved = this.store.resolve(ref, this.clock.now());
-    const ice = this.store.resolve({ jid: principal.includes('@') ? principal : phoneJid(principal) }, this.clock.now());
+    if (!principal) return null;
+    return this.store.resolve({ jid: principal.includes('@') ? principal : phoneJid(principal) }, now);
+  }
+
+  isIce(ref: PersonRef): boolean {
+    const now = this.clock.now();
+    const ice = this.resolveIce(now);
+    if (!ice) return false;
+    const resolved = this.store.resolve(ref, now);
     return resolved.jid === ice.jid || resolved.personId === ice.personId;
   }
 
@@ -157,7 +165,7 @@ export class AuthService {
   }
 
   /** Fast path for inbound group messages: awaits in-flight eval and reuses fresh status within TTL. */
-  async checkGroupForMessage(chatId: string, chatName?: string): Promise<ChatStatus> {
+  async checkGroupForMessage(chatId: string, chatName?: string, liveMessageTs?: number): Promise<ChatStatus> {
     if (!this.isConnected()) return 'suspended';
     await this.inFlightEval.get(chatId);
     if (!this.isConnected()) return 'suspended';
@@ -167,13 +175,13 @@ export class AuthService {
       if (chatName && existing.name !== chatName) this.store.ensureChat(chatId, 'group', chatName, this.clock.now());
       return existing.status;
     }
-    return this.evaluateGroup(chatId, { chatName });
+    return this.evaluateGroup(chatId, { chatName, liveMessageTs });
   }
 
   /** Evaluates a group's membership (serialized per chat) and persists its status. */
   async evaluateGroup(
     chatId: string,
-    opts: { chatName?: string; ignoreTransientOverrides?: boolean; trigger?: string } = {},
+    opts: { chatName?: string; liveMessageTs?: number; ignoreTransientOverrides?: boolean; trigger?: string } = {},
   ): Promise<ChatStatus> {
     return this.enqueueEval(chatId, () => this.runEvaluateGroup(chatId, opts));
   }
@@ -216,7 +224,7 @@ export class AuthService {
   /** Invalidates active group freshness on disconnect/startup so stale presence is never trusted. */
   onDisconnect(): void {
     this.evalGeneration++;
-    this.store.db.exec("UPDATE chats SET ice_member=NULL, ice_since=NULL WHERE ice_member IS NOT NULL");
+    this.store.clearIcePresence();
     for (const s of this.transient.values()) s.added.clear();
     this.store.invalidateActiveGroups();
   }
@@ -267,7 +275,7 @@ export class AuthService {
 
   private async runEvaluateGroup(
     chatId: string,
-    opts: { chatName?: string; ignoreTransientOverrides?: boolean; trigger?: string },
+    opts: { chatName?: string; liveMessageTs?: number; ignoreTransientOverrides?: boolean; trigger?: string },
   ): Promise<ChatStatus> {
     const now = this.clock.now();
     const gen = this.evalGeneration;
@@ -275,13 +283,17 @@ export class AuthService {
     if (!this.isConnected()) return 'suspended';
 
     let rawParticipants: readonly PersonRef[] | null;
+    let subject: string | null = null;
     try {
-      rawParticipants = await this.wa.getGroupParticipants(chatId);
+      const meta = await this.wa.getGroupMetadata(chatId);
+      rawParticipants = meta?.participants ?? null;
+      subject = meta?.name?.trim() || null;
     } catch (err) {
       this.log.warn('auth.metadata_error', { chatId, error: err instanceof Error ? err.message : String(err) });
       rawParticipants = null;
     }
     if (this.evalGeneration !== gen || !this.isConnected()) return 'suspended';
+    if (subject && subject !== prev.name) this.store.ensureChat(chatId, 'group', subject, now);
 
     const { access, participantCount, staleRemovedFiltered, staleAddedMerged } = this.evaluateParticipants(
       chatId,
@@ -290,9 +302,14 @@ export class AuthService {
       opts.ignoreTransientOverrides === true,
     );
     const ice = this.config.iceId;
-    const canonicalIce = ice && this.store.resolve({ jid: ice.includes('@') ? ice : phoneJid(ice) }, now);
+    const canonicalIce = this.resolveIce(now);
+    const firstLive = prev.status === 'unknown' && prev.evaluatedAt === null && opts.liveMessageTs !== undefined;
+    const iceSince =
+      firstLive && opts.liveMessageTs! <= now && now - opts.liveMessageTs! <= FIRST_CHECK_ICE_SLACK_MS
+        ? opts.liveMessageTs!
+        : now;
     this.store.setIcePresence(chatId, access.status === 'authorized' && canonicalIce &&
-      access.authorizers.includes(canonicalIce.phone ?? canonicalIce.jid) ? ice : null, now);
+      access.authorizers.includes(canonicalIce.phone ?? canonicalIce.jid) ? ice : null, iceSince);
     const trigger = opts.trigger ?? 'evaluate';
 
     if (staleRemovedFiltered > 0 || staleAddedMerged > 0) {

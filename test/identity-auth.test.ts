@@ -211,11 +211,11 @@ describe('identity & presence-based authorization', () => {
     assert.equal(await auth.isChatAuthorized(groupId), false);
     assert.equal(await auth.checkGroupForMessage(groupId), 'suspended');
 
-    // In-flight getGroupParticipants resolving AFTER a disconnect must NOT cache active status.
+    // In-flight getGroupMetadata resolving AFTER a disconnect must NOT cache active status.
     wa.connected = true;
     let releaseMeta!: () => void;
-    const origGet = wa.getGroupParticipants.bind(wa);
-    wa.getGroupParticipants = async (id: string) => {
+    const origGet = wa.getGroupMetadata.bind(wa);
+    wa.getGroupMetadata = async (id: string) => {
       await new Promise<void>((r) => {
         releaseMeta = r;
       });
@@ -271,10 +271,10 @@ describe('identity & presence-based authorization', () => {
     assert.equal(store.getChat(groupId)?.status, 'left');
 
     // 4. WhatsApp delivers the bot's own removal event after leaveGroup:
-    //    MUST NOT call getGroupParticipants (would fail with forbidden) and MUST preserve `left`!
+    //    MUST NOT call getGroupMetadata (would fail with forbidden) and MUST preserve `left`!
     let metadataCallsAfterLeave = 0;
-    const origGet = wa.getGroupParticipants.bind(wa);
-    wa.getGroupParticipants = async (id: string) => {
+    const origGet = wa.getGroupMetadata.bind(wa);
+    wa.getGroupMetadata = async (id: string) => {
       metadataCallsAfterLeave++;
       return origGet(id);
     };

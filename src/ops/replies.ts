@@ -19,6 +19,12 @@ export function audioUnavailableReply(lang: Lang, reason: 'too_long' | 'disabled
   return 'Não consegui obter ou transcrever esse áudio (pode ter expirado ou ser anterior à minha entrada no grupo).';
 }
 
+export function unsupportedMediaReply(lang: Lang): string {
+  return lang === 'zh'
+    ? '目前仅支持解读文字和语音消息，暂不支持图片、视频或文件。'
+    : 'Interpreto apenas mensagens de texto e áudio; não leio imagens, vídeos ou arquivos.';
+}
+
 export function errorReply(lang: Lang): string {
   return lang === 'zh'
     ? '处理这条请求时遇到了临时故障，请稍后再试。'
