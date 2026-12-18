@@ -1,8 +1,14 @@
-import type { BudgetSnapshot } from '../budget/ledger.ts';
-import { microsToUsd } from '../budget/pricing.ts';
 import type { Lang } from '../domain/types.ts';
 
-const usd = (micros: number): string => `US$ ${microsToUsd(micros).toFixed(2)}`;
+export function introReply(botName: string): string {
+  return [
+    `Olá! Sou o ${botName}, intérprete bilíngue (português ⇄ chinês) para texto e áudio.`,
+    `• *@${botName}* — explica a última mensagem ou a mensagem respondida no contexto do grupo`,
+    `• *<texto> @${botName} t* ou *@${botName} t* — traduz direto (o texto escrito, a mensagem respondida ou a última mensagem)`,
+    `• *@${botName} <pergunta>* — tira dúvidas (ou responda a uma mensagem minha para continuar)`,
+    `• *@${botName} help* — mostra esta mensagem novamente`,
+  ].join('\n');
+}
 
 export function budgetExceededReply(lang: Lang): string {
   return lang === 'zh' ? '本月 API 预算余额不足，无法开始新的请求。' : 'O saldo mensal da API é insuficiente para iniciar este pedido.';
@@ -35,22 +41,4 @@ export function truncatedNotice(lang: Lang): string {
   return lang === 'zh'
     ? '\n\n（提示：回复达到长度上限，可能未完整显示，如需后续请直接回复继续。）'
     : '\n\n_(Aviso: a resposta atingiu o limite de tamanho e pode estar incompleta — responda pedindo para continuar se precisar do restante.)_';
-}
-
-export function statusReply(input: {
-  botName: string;
-  paused: boolean;
-  budget: BudgetSnapshot;
-  activeGroups: number;
-  suspendedGroups: number;
-  pendingLeaveGroups: number;
-  pendingTranscripts: number;
-}): string {
-  const { paused, budget, botName } = input;
-  return [
-    `${botName} — ${paused ? 'PAUSADO' : 'ATIVO'}`,
-    `Mês (${budget.month}): ${usd(budget.monthSpentMicros)} / ${usd(budget.monthlyLimitMicros)} · saldo ${usd(budget.monthlyRemainingMicros)}`,
-    `Grupos: ${input.activeGroups} ativos · ${input.suspendedGroups} suspensos · ${input.pendingLeaveGroups} aguardando saída`,
-    `Transcrições pendentes: ${input.pendingTranscripts}`,
-  ].join('\n');
 }

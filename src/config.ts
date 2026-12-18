@@ -13,10 +13,8 @@ export interface Config {
   botName: string;
   /** Phone digits and/or LID JIDs whose presence authorizes a group or DM. */
   authorizers: ReadonlySet<string>;
-  /** Configured personal-memory principal, independently of admin privileges. */
+  /** Configured personal-memory principal. */
   iceId: string | null;
-  /** Subset allowed to run admin commands in DM. */
-  admins: ReadonlySet<string>;
   dmLang: Lang;
   unauthorizedGroupAction: 'leave' | 'ignore';
   leaveConfirmDelayMs: number;
@@ -124,9 +122,6 @@ export function loadConfig(env: Env = process.env, platform: NodeJS.Platform = p
   const dataDir = str('DATA_DIR', defaultDataDir(env, platform, home));
   const pathApi = platform === 'win32' ? path.win32 : path.posix;
   const authorizers = people('AUTHORIZED_NUMBERS');
-  const adminsRaw = people('ADMIN_NUMBERS');
-  const admins = adminsRaw.size > 0 ? adminsRaw : new Set(authorizers);
-  for (const a of admins) if (!authorizers.has(a)) problems.push(`ADMIN_NUMBERS: ${a} must also be listed in AUTHORIZED_NUMBERS`);
 
   const iceIds = people('ICE_ID');
   const iceId = [...iceIds][0] ?? null;
@@ -148,7 +143,6 @@ export function loadConfig(env: Env = process.env, platform: NodeJS.Platform = p
     botName: str('BOT_NAME', 'ICEstente'),
     authorizers,
     iceId,
-    admins,
     dmLang: oneOf('DM_DEFAULT_LANG', ['pt', 'zh'] as const, 'pt'),
     unauthorizedGroupAction: oneOf('UNAUTHORIZED_GROUP_ACTION', ['leave', 'ignore'] as const, 'leave'),
     leaveConfirmDelayMs: num('LEAVE_CONFIRM_DELAY_MS', 10 * 60_000, { int: true }),

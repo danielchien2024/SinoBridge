@@ -87,6 +87,8 @@ export interface RespondInput {
   /** True when the requested target message/audio could not be recovered locally. */
   targetUnavailable: boolean;
   context: readonly StoredMessage[];
+  /** When true, asks the model to return structured `{ shouldConsolidate, reply }`. */
+  checkMemory?: boolean;
   model: string;
   maxOutputTokens: number;
 }
@@ -95,6 +97,7 @@ export interface RespondOutput {
   text: string;
   usage: TokenUsage;
   truncated?: boolean;
+  shouldConsolidate?: boolean;
 }
 
 /**

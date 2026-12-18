@@ -33,7 +33,7 @@ export function retrieveContext(store: Store, cfg: Config['retrieval'], input: R
   const { chatId } = triggerMessage;
   const readable = input.readable ?? ((m: StoredMessage) => m.chatId === chatId);
   const target = targets[0];
-  const history = intent !== 'translate' && intent !== 'transcribe';
+  const history = intent !== 'translate';
   const picked = new Map<number, StoredMessage>();
   const evidence = new Set<number>();
   const memory: string[] = [];

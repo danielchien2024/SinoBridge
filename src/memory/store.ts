@@ -131,26 +131,62 @@ export class Store {
     return row ? { notes: JSON.parse(String(row.notes)), cursor: Number(row.cursor), wanted: Number(row.wanted), chatId: String(row.chat_id) } : null;
   }
 
-  /** Called in the transaction that completes the interaction. Ordinary traffic stays in messages. */
-  activateMemory(scope: string, chatId: string, recent: number, sources: readonly number[]): void {
-    const previous = this.get('SELECT memory_through FROM chats WHERE id=? AND memory_scope=?', chatId, scope);
-    const through = Number(previous?.memory_through ?? 0);
+  /** Called in the transaction that completes the interaction or silent threshold. Ordinary traffic stays in messages. */
+  activateMemory(scope: string, chatId: string, recent: number, sources: readonly number[], extraIds: readonly number[] = []): void {
+    const chat = this.get('SELECT memory_scope, memory_through FROM chats WHERE id=?', chatId);
+    const through = Number(chat?.memory_through ?? 0);
+    const firstUse = !chat?.memory_scope && through === 0;
     const ownOnly = scope.startsWith('ice:') ? 1 : 0;
+    const include = firstUse ? sources : extraIds;
     this.run(`INSERT OR IGNORE INTO memory_changes(scope,message_id)
-      SELECT ?,id FROM (SELECT id FROM messages WHERE chat_id=? AND is_bot=0 AND (?=0 OR is_forwarded=0) AND id>?
-        AND (text IS NOT NULL OR transcript IS NOT NULL) ORDER BY id DESC LIMIT ?) ORDER BY id`,
-      scope, chatId, ownOnly, through, previous ? -1 : recent);
-    if (!previous) {
-      this.run(`INSERT OR IGNORE INTO memory_changes(scope,message_id)
-        SELECT ?, id FROM messages WHERE chat_id=? AND is_bot=0 AND (?=0 OR is_forwarded=0) AND id IN (SELECT value FROM json_each(?))
-          AND (text IS NOT NULL OR transcript IS NOT NULL) ORDER BY id`, scope, chatId, ownOnly, JSON.stringify(sources));
-    }
+      SELECT ?, id FROM (
+        SELECT id FROM (
+          SELECT id FROM messages WHERE chat_id=? AND is_bot=0 AND (?=0 OR is_forwarded=0) AND id>?
+            AND (text IS NOT NULL OR transcript IS NOT NULL) ORDER BY id DESC LIMIT ?
+        )
+        UNION
+        SELECT id FROM messages WHERE chat_id=? AND is_bot=0 AND (?=0 OR is_forwarded=0)
+          AND id IN (SELECT value FROM json_each(?))
+          AND (text IS NOT NULL OR transcript IS NOT NULL)
+      ) ORDER BY id`,
+      scope, chatId, ownOnly, through, firstUse ? recent : -1, chatId, ownOnly, JSON.stringify(include));
     this.run(`UPDATE chats SET memory_scope=?,memory_through=(SELECT COALESCE(MAX(id),0) FROM messages WHERE chat_id=?)
       WHERE id=?`, scope, chatId, chatId);
     this.run(`INSERT INTO memories(scope,chat_id,cursor,wanted)
       VALUES(?,?,0,(SELECT COALESCE(MAX(seq),0) FROM memory_changes WHERE scope=?))
       ON CONFLICT(scope) DO UPDATE SET wanted=MAX(memories.wanted,excluded.wanted), chat_id=excluded.chat_id`,
       scope, chatId, scope);
+  }
+
+  /** Advances `memory_through` without enqueuing consolidation, stopping before any still-pending audio. */
+  markMemorySeen(chatId: string, ownOnly = false): void {
+    const ownFlag = ownOnly ? 1 : 0;
+    this.run(
+      `UPDATE chats
+       SET memory_through = MAX(
+         memory_through,
+         COALESCE(
+           (SELECT MIN(id) - 1 FROM messages
+            WHERE chat_id = ? AND is_bot = 0 AND (? = 0 OR is_forwarded = 0)
+              AND transcript_status IN ('pending', 'processing')),
+           (SELECT COALESCE(MAX(id), 0) FROM messages WHERE chat_id = ?)
+         )
+       )
+       WHERE id = ?`,
+      chatId, ownFlag, chatId, chatId,
+    );
+  }
+
+  /** Counts human messages stored after `chats.memory_through` (unseen by memory consolidation). */
+  countUnseenHumanMessages(chatId: string): number {
+    return Number(
+      this.get(
+        `SELECT COUNT(*) AS c FROM messages
+         WHERE chat_id = ? AND is_bot = 0
+           AND id > COALESCE((SELECT memory_through FROM chats WHERE id = ?), 0)`,
+        chatId, chatId,
+      )?.['c'] ?? 0,
+    );
   }
 
   pendingMemories(): string[] {
@@ -187,10 +223,6 @@ export class Store {
   /** Sets the key only if absent. Returns true when this call created it. */
   setKvOnce(key: string, value: string, now: number): boolean {
     return this.run('INSERT OR IGNORE INTO kv (key, value, updated_at) VALUES (?, ?, ?)', key, value, now).changes === 1;
-  }
-
-  deleteKv(key: string): void {
-    this.run('DELETE FROM kv WHERE key = ?', key);
   }
 
   // ---------------------------------------------------------------- chats
@@ -299,9 +331,9 @@ export class Store {
       chatId, beforeId, audience ?? null, audience ?? null, limit).map(toMessage).reverse();
   }
 
-  /** The message a lone mention most likely refers to: last non-bot message with text or audio (audio-only for /transcrever). */
-  findPreviousRelevant(chatId: string, beforeId: number, excludeSenderId: string, audioOnly = false): StoredMessage | null {
-    const eligible = audioOnly ? "kind = 'audio'" : "(kind = 'audio' OR (text IS NOT NULL AND trim(text) <> ''))";
+  /** The message a lone mention most likely refers to: last non-bot message with text or audio. */
+  findPreviousRelevant(chatId: string, beforeId: number, excludeSenderId: string): StoredMessage | null {
+    const eligible = "(kind = 'audio' OR (text IS NOT NULL AND trim(text) <> ''))";
     const r =
       this.get(
         `SELECT * FROM messages WHERE chat_id = ? AND id < ? AND is_bot = 0 AND ${eligible} AND sender_id <> ? ORDER BY ts DESC, id DESC LIMIT 1`,
@@ -454,10 +486,6 @@ export class Store {
        WHERE transcript_status = 'processing'`,
       targetStatus,
     ).changes;
-  }
-
-  countTranscripts(status: TranscriptStatus): number {
-    return Number(this.get('SELECT COUNT(*) AS c FROM messages WHERE transcript_status = ?', status)?.['c'] ?? 0);
   }
 
   // ---------------------------------------------------------------- requests

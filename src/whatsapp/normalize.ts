@@ -31,6 +31,7 @@ const IGNORED_CONTENT_TYPES = new Set<string>([
   'bcallMessage',
   'groupStatusMessage',
   'groupStatusMessageV2',
+  'stickerMessage',
 ]);
 
 /** Converts Baileys v7 JID + optional alternate JID (LID or PN) into a clean PersonRef. */
@@ -133,7 +134,6 @@ function extractContextInfo(content: WAMessageContent): WAContextInfo | undefine
     content.audioMessage?.contextInfo ??
     content.videoMessage?.contextInfo ??
     content.documentMessage?.contextInfo ??
-    content.stickerMessage?.contextInfo ??
     undefined
   );
 }
@@ -144,7 +144,6 @@ function mapKind(contentType: string): MessageKind {
   if (contentType === 'imageMessage') return 'image';
   if (contentType === 'videoMessage') return 'video';
   if (contentType === 'documentMessage') return 'document';
-  if (contentType === 'stickerMessage') return 'sticker';
   return 'other';
 }
 

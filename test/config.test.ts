@@ -41,7 +41,6 @@ describe('config', () => {
     );
     assert.equal(cfg.authorizers.has('5511999991111'), true);
     assert.equal(cfg.authorizers.has('123456789@lid'), true);
-    assert.equal(cfg.admins.size, 2);
     assert.equal(cfg.hasApiKey, true);
     assert.equal(cfg.iceId, '123456789@lid');
     // Secret value itself must never appear in serialized config.
@@ -53,14 +52,13 @@ describe('config', () => {
       () =>
         loadConfig({
           AUTHORIZED_NUMBERS: '5511999991111',
-          ADMIN_NUMBERS: '5511888887777',
           ICE_ID: '5511000000000',
           TIMEZONE: 'Mars/Olympus',
           DM_DEFAULT_LANG: 'en',
         }),
       (err: unknown) => {
         assert.ok(err instanceof ConfigError);
-        assert.ok(err.problems.length >= 4);
+        assert.ok(err.problems.length >= 3);
         return true;
       },
     );

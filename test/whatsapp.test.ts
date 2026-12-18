@@ -208,10 +208,11 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
     assert.equal(replyMsg.quoted?.messageId, 'wa_a1');
     assert.equal(replyMsg.quoted?.text, '合同明天签');
 
-    // Status, newsletter, and protocol messages are ignored.
+    // Status, newsletter, protocol, and sticker messages are ignored at entry.
     assert.equal(normalizeMessage({ key: { remoteJid: 'status@broadcast', id: 's1' }, message: { conversation: 'hi' } } as WAMessage), null);
     assert.equal(normalizeMessage({ key: { remoteJid: '123@newsletter', id: 'n1' }, message: { conversation: 'hi' } } as WAMessage), null);
     assert.equal(normalizeMessage({ key: { remoteJid: '1203630100@g.us', id: 'p1' }, message: { reactionMessage: { text: '👍' } } } as WAMessage), null);
+    assert.equal(normalizeMessage({ key: { remoteJid: '1203630100@g.us', id: 'stk1' }, message: { stickerMessage: { mimetype: 'image/webp' } } } as WAMessage), null);
 
     // Identity helpers & participants
     assert.equal(buildPersonRef('111@lid', '5511999991111@s.whatsapp.net').phone, '5511999991111');
@@ -465,7 +466,6 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
     // Exact number as recognized by WhatsApp (no implicit 9th-digit rewriting).
     const config = makeTestConfig({
       AUTHORIZED_NUMBERS: '554188881111',
-      ADMIN_NUMBERS: '554188881111',
       WA_SHADOW_MODE: 'true',
       AUDIO_TRANSCRIPTION: 'eager',
     });
@@ -927,5 +927,76 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
     await wa.stop();
     authHandle.close();
     db.close();
+  });
+
+  it('sends automatic pt-BR group intro on bot add only when authorized and respects shadow mode', async () => {
+    const clock = new FakeClock('2026-12-09T19:00:00Z');
+    const groupId = '1203630123@g.us';
+
+    for (const shadow of [true, false]) {
+      const db = openDatabase(':memory:');
+      const store = new Store(db);
+      const config = makeTestConfig({ BOT_NAME: 'ICEstente', WA_SHADOW_MODE: String(shadow) });
+      const sink = new FakeLogSink({ clock });
+      const budget = new BudgetLedger(':memory:');
+      const llm = new FakeLlm();
+      const authHandle = createSqliteAuthState(':memory:');
+      const sockets: FakeBaileysSocket[] = [];
+
+      const wa = new BaileysAdapter({
+        config, store, log: sink.logger, clock, authHandle,
+        fetchVersion: async () => [2, 3000, 1],
+        socketFactory: () => {
+          const s = new FakeBaileysSocket();
+          s.groups.set(groupId, {
+            id: groupId, subject: 'Grupo Intro', owner: undefined,
+            participants: [
+              { id: '999000111@lid' },
+              { id: '5511999991111@s.whatsapp.net' },
+            ],
+          });
+          sockets.push(s);
+          return s;
+        },
+      });
+      const engine = new SinoBridgeEngine({ store, wa, llm, budget, config, clock, log: sink.logger });
+      wa.bindHooks({
+        onMessage: (m) => engine.onMessage(m),
+        onCall: (c) => engine.onCall(c),
+        onParticipantsChanged: (id, change) => engine.onParticipantsChanged(id, change),
+        onDisconnect: () => engine.onDisconnect(),
+        onReconnect: () => engine.onReconnect(),
+        registerIdentities: (refs) => engine.auth.registerIdentities(refs),
+        processPendingLeaves: () => engine.processPendingLeaves(),
+        drainTranscriptions: () => engine.drainTranscriptions(),
+      });
+
+      await wa.start();
+      const sock = sockets[0]!;
+      sock.emit('connection.update', { connection: 'open' });
+      await new Promise((r) => setTimeout(r, 15));
+
+      sock.emit('group-participants.update', {
+        id: groupId,
+        author: '5511999991111@s.whatsapp.net',
+        participants: [{ id: '999000111@lid' }],
+        action: 'add',
+      });
+      await wa.waitForInFlight();
+      await engine.flushBatches();
+
+      assert.equal(store.getChat(groupId)?.status, 'active');
+      if (shadow) {
+        assert.equal(sock.sent.length, 0, 'shadow mode must suppress automatic group intro');
+        assert.ok(sink.entries().some((e) => e.event === 'wa.shadow_suppressed_send'));
+      } else {
+        assert.equal(sock.sent.length, 1);
+        assert.match(sock.sent[0]!.text, /@ICEstente help/);
+      }
+
+      await wa.stop();
+      authHandle.close();
+      db.close();
+    }
   });
 });

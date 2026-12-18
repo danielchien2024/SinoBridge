@@ -1,19 +1,20 @@
-import { detectLang, fold, hasHan, otherLang } from './text.ts';
+import { detectLang, hasHan, otherLang } from './text.ts';
 import { jidUser, normalizeJid, refIds } from './identity.ts';
-import type { AdminCommand, ChatType, InboundMessage, Intent, Lang, TargetRef } from './types.ts';
+import type { ChatType, InboundMessage, Intent, Lang, TargetRef } from './types.ts';
 
 /**
  * Minimal deterministic trigger classifier (0 AI calls):
- * - Group: responds ONLY to @mention, reply to a bot message, or slash command.
- * - Direct (authorized senders only): every message triggers a request (admin commands for admins).
+ * - Stickers are always ignored.
+ * - Group: responds ONLY to @mention (`@bot`, `<text> @bot t`, `@bot help`, `@bot <question>`) or reply to a bot message.
+ * - Direct (authorized senders only): responds to messages (`<text> t` / `t` for direct translation, forwards, natural questions).
  * - Natural-language interpretation (language directives, tone, audience like "pro ICE", doubts)
  *   is delegated directly to Gemini via `<USER_INSTRUCTION>` and `<CONVERSATION_CONTEXT>`.
  */
 
 export type Interaction =
   | { type: 'none' }
-  | { type: 'request'; intent: Intent; instruction: string; target: TargetRef }
-  | { type: 'admin'; command: AdminCommand };
+  | { type: 'help' }
+  | { type: 'request'; intent: Intent; instruction: string; target: TargetRef };
 
 export interface BotIdentity {
   /** Normalized JIDs of the bot (phone JID and LID). */
@@ -24,26 +25,20 @@ export interface BotIdentity {
 export interface ClassifyOptions {
   bot: BotIdentity;
   chatType: ChatType;
-  senderIsAdmin: boolean;
 }
 
-const COMMANDS: Record<string, Intent> = {
-  t: 'translate', tr: 'translate', traduzir: 'translate', translate: 'translate', '翻译': 'translate',
-  transcrever: 'transcribe', transcribe: 'transcribe', '转写': 'transcribe',
-  e: 'explain', explicar: 'explain', explain: 'explain', '解释': 'explain',
-  p: 'ask', ask: 'ask', '问': 'ask',
-};
+function escapeRegex(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
-const ADMIN_COMMANDS: Record<string, AdminCommand> = {
-  status: 'status', '状态': 'status',
-  pausar: 'pause', pause: 'pause', '暂停': 'pause',
-  retomar: 'resume', resume: 'resume', '恢复': 'resume',
-};
-
-function parseSlash(text: string): { word: string; rest: string } | null {
-  const m = /^[/／]([^\s]+)\s*([\s\S]*)$/u.exec(text.trim());
-  if (!m || m[1] === undefined) return null;
-  return { word: fold(m[1]), rest: (m[2] ?? '').trim() };
+function botMentionPatterns(bot: BotIdentity): string[] {
+  const pats: string[] = [];
+  for (const id of bot.ids) {
+    const user = jidUser(id);
+    if (user) pats.push(`@${escapeRegex(user)}(?!\\d)`);
+  }
+  pats.push(`@${escapeRegex(bot.name)}(?![\\p{L}\\p{N}])`);
+  return pats;
 }
 
 function isBotRef(jid: string | undefined, bot: BotIdentity): boolean {
@@ -53,20 +48,28 @@ function isBotRef(jid: string | undefined, bot: BotIdentity): boolean {
 function stripBotMentions(text: string, bot: BotIdentity): { text: string; mentioned: boolean } {
   let mentioned = false;
   let out = text;
-  for (const id of bot.ids) {
-    const re = new RegExp(`@${jidUser(id)}\\b`, 'g');
+  for (const pat of botMentionPatterns(bot)) {
+    const re = new RegExp(`(?<![A-Za-z0-9._%+-])${pat}`, 'giu');
     if (re.test(out)) {
       mentioned = true;
       out = out.replace(re, ' ');
     }
   }
-  const escaped = bot.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const nameRe = new RegExp(`@${escaped}(?![\\p{L}\\p{N}])`, 'giu');
-  if (nameRe.test(out)) {
-    mentioned = true;
-    out = out.replace(nameRe, ' ');
-  }
   return { text: out.replace(/\s+/g, ' ').trim(), mentioned };
+}
+
+function parseGroupTranslate(raw: string, bot: BotIdentity): string | null {
+  const pats = botMentionPatterns(bot);
+  const re = new RegExp(`^([\\s\\S]*?)(?<![A-Za-z0-9._%+-])(?:${pats.join('|')})\\s+t$`, 'iu');
+  const m = re.exec(raw);
+  if (!m) return null;
+  return stripBotMentions(m[1] ?? '', bot).text;
+}
+
+function parseDirectTranslate(instruction: string): string | null {
+  const m = /^(?:([\s\S]*?)\s+)?t$/iu.exec(instruction);
+  if (!m) return null;
+  return (m[1] ?? '').trim();
 }
 
 export function mentionsBot(msg: InboundMessage, bot: BotIdentity, textMention = stripBotMentions(msg.text ?? '', bot).mentioned): boolean {
@@ -77,14 +80,8 @@ function targetFor(msg: InboundMessage, fallback: TargetRef): TargetRef {
   return msg.quoted ? { kind: 'quoted', waId: msg.quoted.messageId } : fallback;
 }
 
-function slashTarget(msg: InboundMessage, intent: Intent, rest: string): TargetRef {
-  const fallback: TargetRef =
-    intent === 'ask' ? { kind: 'none' } : intent === 'transcribe' || rest === '' ? { kind: 'previous' } : { kind: 'self' };
-  return targetFor(msg, fallback);
-}
-
 export function classifyInteraction(msg: InboundMessage, opts: ClassifyOptions): Interaction {
-  if (msg.fromMe) return { type: 'none' };
+  if (msg.fromMe || msg.kind === 'sticker') return { type: 'none' };
   const { bot } = opts;
   const raw = (msg.text ?? '').trim();
   const stripped = stripBotMentions(raw, bot);
@@ -98,19 +95,19 @@ export function classifyInteraction(msg: InboundMessage, opts: ClassifyOptions):
       return isBotRef(ids.jid, bot) || isBotRef(ids.lid ?? undefined, bot);
     })();
 
-  const slash = msg.isForwarded ? null : parseSlash(instruction);
-
   if (opts.chatType === 'direct') {
-    if (msg.kind === 'sticker' && !msg.quoted && instruction === '' && !mentioned) return { type: 'none' };
     if (msg.isForwarded) {
       return { type: 'request', intent: msg.kind === 'text' ? 'translate' : 'explain', instruction: '', target: { kind: 'self' } };
     }
-    if (slash && opts.senderIsAdmin && ADMIN_COMMANDS[slash.word]) {
-      return { type: 'admin', command: ADMIN_COMMANDS[slash.word]! };
-    }
-    if (slash && COMMANDS[slash.word]) {
-      const intent = COMMANDS[slash.word]!;
-      return { type: 'request', intent, instruction: slash.rest, target: slashTarget(msg, intent, slash.rest) };
+    if (mentioned && /^help$/i.test(instruction)) return { type: 'help' };
+    const translateText = parseDirectTranslate(instruction);
+    if (translateText !== null) {
+      return {
+        type: 'request',
+        intent: 'translate',
+        instruction: translateText,
+        target: targetFor(msg, translateText ? { kind: 'self' } : { kind: 'previous' }),
+      };
     }
     if (replyToBot) return { type: 'request', intent: 'continue', instruction, target: targetFor(msg, { kind: 'none' }) };
     if (msg.quoted) return { type: 'request', intent: instruction ? 'ask' : 'explain', instruction, target: targetFor(msg, { kind: 'none' }) };
@@ -119,10 +116,17 @@ export function classifyInteraction(msg: InboundMessage, opts: ClassifyOptions):
     return { type: 'request', intent: 'ask', instruction, target: { kind: 'none' } };
   }
 
-  // Group chat: silent unless explicitly invoked via slash command, @mention, or reply to bot.
-  if (slash && COMMANDS[slash.word]) {
-    const intent = COMMANDS[slash.word]!;
-    return { type: 'request', intent, instruction: slash.rest, target: slashTarget(msg, intent, slash.rest) };
+  // Group chat: silent on forwarded messages and unless invoked via @mention or reply to bot.
+  if (msg.isForwarded) return { type: 'none' };
+  if (mentioned && /^help$/i.test(instruction)) return { type: 'help' };
+  const translateText = parseGroupTranslate(raw, bot);
+  if (translateText !== null) {
+    return {
+      type: 'request',
+      intent: 'translate',
+      instruction: translateText,
+      target: targetFor(msg, translateText ? { kind: 'self' } : { kind: 'previous' }),
+    };
   }
   if (mentioned) {
     if (instruction === '') return { type: 'request', intent: 'explain', instruction: '', target: targetFor(msg, { kind: 'previous' }) };
@@ -149,8 +153,8 @@ export interface ResponseLangInput {
 /**
  * Lightweight default response language (used for system notices and as Gemini's fallback
  * when `<USER_INSTRUCTION>` does not specify a target language or audience):
- * - Direct: inline `/t <text>` flips to opposite; text written in pt/zh replies in that language; otherwise `dmLang`.
- * - Group: `/t` or lone `@mention` flips to opposite of target (`pt ⇄ zh`); otherwise instruction language →
+ * - Direct: inline `<text> t` flips to opposite; text written in pt/zh replies in that language; otherwise `dmLang`.
+ * - Group: `@bot t` or lone `@mention` flips to opposite of target (`pt ⇄ zh`); otherwise instruction language →
  *   requester's predominant language → opposite of target → `dmLang`.
  */
 export function resolveResponseLang(input: ResponseLangInput): Lang {

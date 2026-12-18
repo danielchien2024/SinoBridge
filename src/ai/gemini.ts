@@ -21,6 +21,7 @@ import {
   messageTimeFormatter,
   EXPAND_QUERY_JSON_SCHEMA,
   EXPAND_QUERY_SYSTEM_PROMPT,
+  RESPOND_MEMORY_JSON_SCHEMA,
   TRANSCRIBE_JSON_SCHEMA,
   TRANSCRIBE_SYSTEM_PROMPT,
 } from './prompts.ts';
@@ -110,10 +111,59 @@ function parseJsonObject(raw: string | undefined, task: string): Record<string, 
   }
 }
 
+/**
+ * Recovers `{ shouldConsolidate, text }` when a structured `respond` JSON output is cut off by `MAX_TOKENS`,
+ * unescaping the partial `"reply"` literal without leaking raw JSON syntax.
+ */
+export function extractTruncatedRespondJson(raw: string): { text: string; shouldConsolidate: boolean } | null {
+  const flagMatch = /"shouldConsolidate"\s*:\s*(true|false)/.exec(raw);
+  const shouldConsolidate = flagMatch?.[1] === 'true';
+  const replyMatch = /"reply"\s*:\s*"/.exec(raw);
+  if (!replyMatch) return null;
+
+  let out = '';
+  let i = replyMatch.index + replyMatch[0].length;
+  while (i < raw.length) {
+    const ch = raw[i]!;
+    if (ch === '"') break;
+    if (ch === '\\') {
+      if (i + 1 >= raw.length) break;
+      const esc = raw[i + 1]!;
+      if (esc === 'n') { out += '\n'; i += 2; continue; }
+      if (esc === 'r') { out += '\r'; i += 2; continue; }
+      if (esc === 't') { out += '\t'; i += 2; continue; }
+      if (esc === 'b') { out += '\b'; i += 2; continue; }
+      if (esc === 'f') { out += '\f'; i += 2; continue; }
+      if (esc === '"' || esc === '\\' || esc === '/') { out += esc; i += 2; continue; }
+      if (esc === 'u') {
+        const hex = raw.slice(i + 2, i + 6);
+        if (hex.length === 4 && /^[0-9a-fA-F]{4}$/.test(hex)) {
+          out += String.fromCharCode(parseInt(hex, 16));
+          i += 6;
+          continue;
+        }
+        break;
+      }
+      out += esc;
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  if (out.length > 0) {
+    const lastCode = out.charCodeAt(out.length - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) out = out.slice(0, -1);
+  }
+  const text = out.trim();
+  return text ? { text, shouldConsolidate } : null;
+}
+
 export class GeminiLlmAdapter implements LlmPort {
   private readonly models: GeminiModelsClient;
   private readonly botName: string;
   private readonly respondSystemPrompt: string;
+  private readonly respondMemorySystemPrompt: string;
   private readonly timeZone: string;
 
   constructor(opts: GeminiAdapterOptions = {}) {
@@ -126,7 +176,8 @@ export class GeminiLlmAdapter implements LlmPort {
       this.models = ai.models as unknown as GeminiModelsClient;
     }
     this.botName = opts.botName ?? 'ICEstente';
-    this.respondSystemPrompt = buildRespondSystemPrompt(this.botName);
+    this.respondSystemPrompt = buildRespondSystemPrompt(this.botName, false);
+    this.respondMemorySystemPrompt = buildRespondSystemPrompt(this.botName, true);
     this.timeZone = opts.timeZone ?? 'America/Sao_Paulo';
   }
 
@@ -240,30 +291,64 @@ export class GeminiLlmAdapter implements LlmPort {
 
   async respond(input: RespondInput): Promise<RespondOutput> {
     const userPrompt = buildRespondUserPrompt(input, this.timeZone, this.botName);
+    const systemInstruction = input.checkMemory ? this.respondMemorySystemPrompt : this.respondSystemPrompt;
 
     const res = await this.call({
       model: input.model,
       contents: [{ text: userPrompt }],
       config: {
-        systemInstruction: this.respondSystemPrompt,
+        systemInstruction,
         maxOutputTokens: input.maxOutputTokens,
         temperature: input.intent === 'translate' ? 0.15 : 0.35,
+        ...(input.checkMemory
+          ? { responseMimeType: 'application/json', responseJsonSchema: RESPOND_MEMORY_JSON_SCHEMA }
+          : {}),
       },
     });
 
-    const text = res.text?.trim() ?? '';
-    if (!text) throw new LlmError('Empty text response from Gemini', { retryable: true, possiblyBilled: true });
     const truncated = finishReasonOf(res) === 'MAX_TOKENS';
+    let text: string;
+    let shouldConsolidate: boolean | undefined;
+
+    if (input.checkMemory) {
+      const raw = res.text?.trim() ?? '';
+      if (truncated) {
+        let parsed: Record<string, unknown> | null = null;
+        try {
+          parsed = parseJsonObject(raw, 'respond');
+        } catch {
+          parsed = null;
+        }
+        if (parsed && typeof parsed['reply'] === 'string' && parsed['reply'].trim()) {
+          text = parsed['reply'].trim();
+          shouldConsolidate = parsed['shouldConsolidate'] === true;
+        } else {
+          const recovered = extractTruncatedRespondJson(raw);
+          if (!recovered) throw new LlmError('Response truncated (MAX_TOKENS)', { retryable: true, possiblyBilled: true });
+          text = recovered.text;
+          shouldConsolidate = recovered.shouldConsolidate;
+        }
+      } else {
+        const parsed = parseJsonObject(raw, 'respond');
+        text = typeof parsed['reply'] === 'string' ? parsed['reply'].trim() : '';
+        if (!text) throw new LlmError('Empty text response from Gemini', { retryable: true, possiblyBilled: true });
+        shouldConsolidate = parsed['shouldConsolidate'] === true;
+      }
+    } else {
+      text = res.text?.trim() ?? '';
+      if (!text) throw new LlmError('Empty text response from Gemini', { retryable: true, possiblyBilled: true });
+    }
 
     const usage = extractUsage(res, {
-      inputTokens: estimateTokens(this.respondSystemPrompt) + estimateTokens(userPrompt),
-      outputTokens: Math.max(64, estimateTokens(text)),
+      inputTokens: estimateTokens(systemInstruction) + estimateTokens(userPrompt),
+      outputTokens: Math.max(64, estimateTokens(res.text ?? text)),
     });
 
     return {
       text,
       usage,
       ...(truncated ? { truncated: true } : {}),
+      ...(shouldConsolidate !== undefined ? { shouldConsolidate } : {}),
     };
   }
 

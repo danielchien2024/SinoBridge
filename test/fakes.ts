@@ -135,6 +135,7 @@ export class FakeLlm implements LlmPort {
   onRespond: (input: RespondInput) => Promise<RespondOutput> = async (input) => ({
     text: input.responseLang === 'zh' ? `模拟回复(${input.intent})` : `Resposta simulada (${input.intent})`,
     usage: { inputTokens: 500, outputTokens: 80 },
+    ...(input.checkMemory ? { shouldConsolidate: true } : {}),
   });
 
   async transcribe(input: TranscribeInput): Promise<TranscribeOutput> {
@@ -159,7 +160,6 @@ export function makeTestConfig(envOverrides: Record<string, string | undefined> 
       NODE_ENV: 'test',
       BOT_NAME: 'SinoBridge',
       AUTHORIZED_NUMBERS: '5511999991111,5511999992222',
-      ADMIN_NUMBERS: '5511999991111',
       FORWARD_BATCH_WINDOW_MS: '0',
       ...envOverrides,
     },

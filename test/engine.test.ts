@@ -109,7 +109,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     );
     assert.equal(rAudio.status, 'stored_silent');
 
-    // Start passive drain; while it is in flight, user asks for /transcrever quoting that audio!
+    // Start passive drain; while it is in flight, user mentions bot quoting that audio!
     const drainPromise = engine.drainTranscriptions();
     await started;
 
@@ -117,7 +117,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
       groupMsg(groupId, {
         messageId: 'q_tr',
         sender: { jid: '5511999991111@s.whatsapp.net' },
-        text: '/transcrever',
+        text: '@SinoBridge',
         quoted: { messageId: 'a1' },
       }),
     );
@@ -127,10 +127,9 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
 
     assert.equal(drained, 1);
     assert.equal(llm.transcribeCalls.length, 1, 'audio must be transcribed exactly once even under concurrent demand');
-    assert.equal(llm.respondCalls.length, 0, 'pure /transcrever reuses stored transcript with 0 extra LLM calls');
+    assert.equal(llm.respondCalls.length, 1);
+    assert.equal(llm.respondCalls[0]?.targets[0]?.transcript, '明天上午十点在公司楼下见');
     assert.equal(trReply.status, 'replied');
-    if (trReply.status === 'replied') assert.equal(trReply.costMicros, 0);
-    assert.equal(wa.sent.at(-1)?.text, '明天上午十点在公司楼下见');
     assert.equal(store.getMessageByWaId(groupId, 'a1')?.mediaRef, null, 'mediaRef must be cleared after transcription');
 
     // Later cross-language question finds the transcribed audio in memory without re-transcribing.
@@ -254,7 +253,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal(await engine.onCall({ callId: 'c3', from: { jid: '5511777770000@s.whatsapp.net' }, chatId: '1203630100@g.us', isGroup: true, isVideo: true }), false);
   });
 
-  it('allows rapid legitimate requests without rate drops, enforces budget limits, admin commands and crash recovery', async () => {
+  it('allows rapid legitimate requests without rate drops, enforces budget limits and crash recovery', async () => {
     const { engine, wa, llm, store, budget, clock, groupId } = setup();
 
     // Rapid consecutive requests from the same user succeed with zero cooldown drops.
@@ -318,26 +317,6 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     const noticeCountAfter = wa.sent.filter((m) => m.chatId === groupId && m.text.includes('saldo mensal')).length;
     assert.equal(noticeCountAfter, 1);
 
-    // Admin DM commands: /status, /pausar, /retomar.
-    const adminDm = (id: string, text: string): InboundMessage => ({
-      chatId: '5511999991111@s.whatsapp.net',
-      chatType: 'direct',
-      messageId: id,
-      sender: { jid: '5511999991111@s.whatsapp.net', phone: '5511999991111' },
-      timestamp: clock.now(),
-      kind: 'text',
-      text,
-      mentions: [],
-      isForwarded: false,
-      fromMe: false,
-    });
-    assert.equal((await engine.onMessage(adminDm('adm1', '/status'))).status, 'admin_handled');
-    assert.ok(wa.sent.at(-1)?.text.includes('ATIVO'));
-    assert.equal((await engine.onMessage(adminDm('adm2', '/pausar'))).status, 'admin_handled');
-    assert.equal(engine.isPaused(), true);
-    assert.equal((await engine.onMessage(adminDm('adm3', '/retomar'))).status, 'admin_handled');
-    assert.equal(engine.isPaused(), false);
-
     // Crash recovery: stale processing transcript & stale reservation & stale pending request.
     const stuckAudio = store.insertMessage(
       {
@@ -383,7 +362,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
       groupMsg(groupId, {
         messageId: 'ask_big',
         sender: { jid: '5511999991111@s.whatsapp.net' },
-        text: '/transcrever',
+        text: '@SinoBridge',
         quoted: { messageId: 'big_a' },
       }),
     );
@@ -618,10 +597,6 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal((await engine.onMessage(dmMsg(dm2, '5511999992222', 'other_dm', { text: '单独的私聊消息' }))).status, 'batched');
     assert.equal((await engine.onMessage(groupMsg(groupId, { messageId: 'g_silent', text: '群里普通消息', isForwarded: true }))).status, 'stored_silent');
 
-    // Admin command runs immediately even while a forward batch is open.
-    assert.equal((await engine.onMessage(dmMsg(dm1, '5511999991111', 'adm_now', { isForwarded: false, text: '/status' }))).status, 'admin_handled');
-    assert.equal(llm.respondCalls.length, 0);
-
     // Wait for debounce window to flush dm1 and dm2 independently.
     await new Promise((r) => setTimeout(r, 90));
     await engine.flushBatches();
@@ -649,7 +624,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal((await engine.onMessage(dmMsg(dm1, '5511999991111', 'f1', { text: '合同价格改为12万人民币' }))).status, 'batched');
     assert.equal((await engine.onMessage(dmMsg(dm1, '5511999991111', 'f2', { text: '付款条件30%定金' }))).status, 'batched');
     const independent = await engine.onMessage(
-      dmMsg(dm1, '5511999991111', 'indep_tr', { isForwarded: false, text: '/t Bom dia, tudo certo?' }),
+      dmMsg(dm1, '5511999991111', 'indep_tr', { isForwarded: false, text: 'Bom dia, tudo certo? t' }),
     );
     assert.equal(independent.status, 'replied');
     const prevBatchCall = llm.respondCalls.at(-2)!;
@@ -658,6 +633,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal(indepCall.intent, 'translate');
     assert.equal(indepCall.instruction, 'Bom dia, tudo certo?');
     assert.equal(indepCall.targets.length, 1, 'independent command must NOT be merged into the forward batch');
+    assert.equal(indepCall.targets[0]?.text, 'Bom dia, tudo certo?', 'inline translation target strips trailing `t`');
   });
 
   it('aborts in-flight group requests upon authorization loss and serializes concurrent requests without drops', async () => {
@@ -1129,7 +1105,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
         sender: { jid: dm, phone: '5511999991111' },
         timestamp: sFail.clock.now(),
         kind: 'text',
-        text: '/t Tudo bem?',
+        text: 'Tudo bem? t',
         mentions: [],
         isForwarded: false,
         fromMe: false,
@@ -1156,7 +1132,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
       await engine.onMessage(groupMsg(groupId, { messageId: `ip_${i}`, sender: ice, senderName: 'ICE', text: `第${i}条中文消息，确认一下`, timestamp: clock.now() + 10_000 + i * 1000 }));
     }
 
-    // 1. Daniel quotes a Portuguese message and calls /t or bare @ICEstente -> default responseLang is zh (opposite)!
+    // 1. Daniel quotes a Portuguese message and calls `@ICEstente t` -> default responseLang is zh (opposite)!
     const ptMsg = 'O despachante confirmou que o contêiner foi liberado no Canal Verde.';
     await engine.onMessage(groupMsg(groupId, { messageId: 'pt_target', sender: daniel, senderName: 'Daniel', text: ptMsg, timestamp: clock.now() + 20_000 }));
     const rPtToZh = await engine.onMessage(
@@ -1164,7 +1140,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
         messageId: 'ask_pt_to_zh',
         sender: daniel,
         senderName: 'Daniel',
-        text: '/t',
+        text: '@ICEstente t',
         quoted: { messageId: 'pt_target' },
         timestamp: clock.now() + 21_000,
       }),
@@ -1187,12 +1163,13 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal(rZhToPt.status, 'replied');
     if (rZhToPt.status === 'replied') assert.equal(rZhToPt.responseLang, 'pt');
 
-    // 3. Inline `/traduzir 明天开会` strips command prefix so target is pure zh -> replies in pt!
+    // 3. Inline `明天下午三点开会 @ICEstente t` strips suffix so target is pure zh -> replies in pt!
     const rInline = await engine.onMessage(
-      groupMsg(groupId, { messageId: 'inline_tr', sender: daniel, senderName: 'Daniel', text: '/traduzir 明天下午三点开会', timestamp: clock.now() + 24_000 }),
+      groupMsg(groupId, { messageId: 'inline_tr', sender: daniel, senderName: 'Daniel', text: '明天下午三点开会 @ICEstente t', timestamp: clock.now() + 24_000 }),
     );
     assert.equal(rInline.status, 'replied');
     if (rInline.status === 'replied') assert.equal(rInline.responseLang, 'pt');
+    assert.equal(llm.respondCalls.at(-1)?.targets[0]?.text, '明天下午三点开会');
 
     // 4. Natural-language instruction ("@ICEstente traduza pro ICE") is passed cleanly to Gemini with quoted target.
     const rNatural = await engine.onMessage(
@@ -1209,25 +1186,18 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal(llm.respondCalls.at(-1)?.instruction, 'traduza pro ICE');
     assert.equal(llm.respondCalls.at(-1)?.targets[0]?.waId, 'pt_target');
 
-    // 5. Visible name ICEstente appears in admin /status, /pausar, /retomar replies.
-    const adminDm = (id: string, text: string): InboundMessage => ({
-      chatId: daniel.jid,
-      chatType: 'direct',
-      messageId: id,
-      sender: daniel,
-      timestamp: clock.now() + 30_000,
-      kind: 'text',
-      text,
-      mentions: [],
-      isForwarded: false,
-      fromMe: false,
-    });
-    await engine.onMessage(adminDm('ice_st', '/status'));
-    assert.ok(wa.sent.at(-1)?.text.startsWith('ICEstente — ATIVO'));
-    await engine.onMessage(adminDm('ice_pa', '/pausar'));
-    assert.ok(wa.sent.at(-1)?.text.startsWith('ICEstente pausado.'));
-    await engine.onMessage(adminDm('ice_re', '/retomar'));
-    assert.ok(wa.sent.at(-1)?.text.startsWith('ICEstente retomado.'));
+    // 5. Visible name ICEstente appears in `@ICEstente help` intro reply.
+    const rHelp = await engine.onMessage(
+      groupMsg(groupId, {
+        messageId: 'ice_help',
+        sender: daniel,
+        senderName: 'Daniel',
+        text: '@ICEstente help',
+        timestamp: clock.now() + 30_000,
+      }),
+    );
+    assert.equal(rHelp.status, 'help_replied');
+    assert.ok(wa.sent.at(-1)?.text.includes('ICEstente'));
   });
 
   it('grounds the requester in their WhatsApp identity when group messages address or refer to ICE without a mention', async () => {
@@ -1245,7 +1215,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
 
     // The request has only a LID. The same participant previously supplied a display name.
     await engine.onMessage(groupMsg(groupId, {
-      sender: { jid: ice.jid }, senderName: undefined, text: '/e', quoted: { messageId: 'to_ice' },
+      sender: { jid: ice.jid }, senderName: undefined, text: '@SinoBridge', quoted: { messageId: 'to_ice' },
     }));
     const [first] = llm.respondCalls;
     assert.equal(first?.requesterName, 'ICE');
@@ -1255,7 +1225,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
 
     // Another authorized participant requests the forwarded text, with no known name.
     await engine.onMessage(groupMsg(groupId, {
-      sender: { jid: '5511999991111@s.whatsapp.net' }, senderName: undefined, text: '/e', quoted: { messageId: 'about_ice' },
+      sender: { jid: '5511999991111@s.whatsapp.net' }, senderName: undefined, text: '@SinoBridge', quoted: { messageId: 'about_ice' },
     }));
     const second = llm.respondCalls[1]!;
     assert.equal(second.requesterName, null);
@@ -1822,8 +1792,6 @@ describe('Phase 4 contextual memory', () => {
     assert.ok(budget.snapshot(clock.now()).monthSpentMicros > 10_000_000);
     await engine.onMessage(audio('cached', 1));
     assert.equal((await engine.flushBatches())[0]?.status, 'denied');
-    const reused = await engine.onMessage(dm('pure', '/transcrever', { quoted: { messageId: 'cached' } }));
-    assert.equal(reused.status, 'replied');
     assert.equal(llm.transcribeCalls.length, 2);
     assert.equal(llm.respondCalls.length, 1);
     await engine.memory.idle();
@@ -1982,14 +1950,22 @@ describe('Phase 4 contextual memory', () => {
     assert.equal(grpCall.targets[1]?.transcript, '可以再确认一下具体几点装柜吗？');
   });
 
-  it('handles unsupported media and lone DM stickers at 0 tokens without memory activation, and filters findPreviousRelevant', async () => {
+  it('ignores all stickers at entry, handles unsupported media at 0 tokens without memory activation, and filters findPreviousRelevant', async () => {
     const { engine, wa, llm, store, clock, groupId } = setup({ ICE_ID: '5511999992222', DM_DEFAULT_LANG: 'pt' });
     const dmIce = (id: string, overrides: Partial<InboundMessage>) =>
       dm(id, '', { timestamp: clock.now(), ...overrides });
 
-    // 1. Lone DM sticker -> stored_silent, 0 tokens, no reply.
-    const stickerRes = await engine.onMessage(dmIce('dm_stk', { kind: 'sticker', text: undefined }));
-    assert.equal(stickerRes.status, 'stored_silent');
+    // 1. Stickers in DM, group, forwarded, or quoting are always ignored at entry (never stored, 0 tokens).
+    for (const [id, m] of [
+      ['dm_stk', dmIce('dm_stk', { kind: 'sticker', text: undefined })],
+      ['dm_stk_q', dmIce('dm_stk_q', { kind: 'sticker', text: undefined, quoted: { messageId: 'any' } })],
+      ['grp_stk', groupMsg(groupId, { messageId: 'grp_stk', kind: 'sticker', text: undefined, timestamp: clock.now() })],
+      ['grp_stk_bot', groupMsg(groupId, { messageId: 'grp_stk_bot', kind: 'sticker', text: undefined, quoted: { messageId: 'b1', sender: { jid: '999000111@lid' } }, timestamp: clock.now() })],
+    ] as const) {
+      const res = await engine.onMessage(m);
+      assert.deepEqual(res, { status: 'ignored', reason: 'sticker' }, id);
+      assert.equal(store.getMessageByWaId(m.chatId, id), null, `${id} must not be stored`);
+    }
     assert.equal(wa.sent.length, 0);
     assert.equal(llm.respondCalls.length, 0);
 
@@ -2018,27 +1994,15 @@ describe('Phase 4 contextual memory', () => {
     await engine.memory.idle();
     assert.equal(store.memory(groupId), null);
 
-    // 4. findPreviousRelevant skips captionless image/sticker; /transcrever requires audio even after text.
-    wa.audios.set('prev_aud', { bytes: Uint8Array.of(9), mimeType: 'audio/ogg' });
-    llm.onTranscribe = async () => ({ text: 'Áudio anterior', lang: 'pt', usage: { inputTokens: 80, audioInputTokens: 60, outputTokens: 15 } });
-    await engine.onMessage(groupMsg(groupId, { messageId: 'g_prev_aud', kind: 'audio', audio: { seconds: 2, mimeType: 'audio/ogg', mediaRef: 'prev_aud' }, timestamp: clock.now() + 3000 }));
+    // 4. findPreviousRelevant skips captionless image and targets previous text.
     await engine.onMessage(groupMsg(groupId, { messageId: 'g_prev_txt', text: 'Fatura enviada hoje.', timestamp: clock.now() + 4000 }));
     await engine.onMessage(groupMsg(groupId, { messageId: 'g_prev_img', kind: 'image', text: undefined, timestamp: clock.now() + 5000 }));
-    await engine.onMessage(groupMsg(groupId, { messageId: 'g_prev_stk', kind: 'sticker', text: undefined, timestamp: clock.now() + 6000 }));
 
-    // Lone @mention skips sticker + captionless image and targets g_prev_txt.
     const prevExplain = await engine.onMessage(groupMsg(groupId, {
       messageId: 'g_lone_prev', sender: { jid: '5511999991111@s.whatsapp.net' }, text: '@SinoBridge', timestamp: clock.now() + 7000,
     }));
     assert.equal(prevExplain.status, 'replied');
     assert.equal(llm.respondCalls.at(-1)?.targets[0]?.waId, 'g_prev_txt');
-
-    // Unquoted /transcrever skips sticker, image AND text to find g_prev_aud.
-    const prevTr = await engine.onMessage(groupMsg(groupId, {
-      messageId: 'g_tr_prev', sender: { jid: '5511999991111@s.whatsapp.net' }, text: '/transcrever', timestamp: clock.now() + 8000,
-    }));
-    assert.equal(prevTr.status, 'replied');
-    assert.equal(wa.sent.at(-1)?.text, 'Áudio anterior');
 
     // Image WITH caption still goes to Gemini normally.
     const capImg = await engine.onMessage(dmIce('dm_img_cap', { kind: 'image', text: '这个报价单对吗？', isForwarded: true }));
@@ -2120,32 +2084,10 @@ describe('Phase 4 contextual memory', () => {
     assert.equal(g2Row.ice_since, replayTs + 8_000);
   });
 
-  it('short-circuits /transcrever with no local audio at 0 tokens and forwards WhatsApp quoted text on voice questions after --fresh', async () => {
-    const { engine, wa, llm, store, clock, groupId } = setup({ ICE_ID: '5511999992222' });
+  it('forwards WhatsApp quoted text alongside voice questions referencing messages prior to --fresh', async () => {
+    const { engine, wa, llm, clock } = setup({ ICE_ID: '5511999992222' });
     const admin = { jid: '5511999991111@s.whatsapp.net' };
 
-    // 1. /transcrever quoting an audio prior to --fresh (not in local DB) -> 0 tokens, unavailable reply, no memory activation.
-    const trMissing = await engine.onMessage(groupMsg(groupId, {
-      messageId: 'tr_pre_fresh', sender: admin, text: '/transcrever', quoted: { messageId: 'pre_fresh_audio' }, timestamp: clock.now(),
-    }));
-    assert.equal(trMissing.status, 'replied');
-    if (trMissing.status === 'replied') {
-      assert.equal(trMissing.costMicros, 0);
-      assert.equal(store.getRequest(trMissing.requestId)?.statusReason, 'audio_unavailable');
-    }
-    assert.match(wa.sent.at(-1)!.text, /Não consegui obter ou transcrever/);
-    assert.equal(llm.respondCalls.length, 0);
-    await engine.memory.idle();
-    assert.equal(store.memory(groupId), null);
-
-    // Unquoted /transcrever in fresh DM with no audio -> also 0 tokens, no memory activation.
-    const trDmEmpty = await engine.onMessage(dm('tr_dm_empty', '/transcrever', { timestamp: clock.now() + 1000 }));
-    assert.equal(trDmEmpty.status, 'replied');
-    assert.equal(llm.respondCalls.length, 0);
-    await engine.memory.idle();
-    assert.equal(store.memory('ice:5511999992222'), null);
-
-    // 2. Voice question quoting an out-of-DB text message carries quotedFallbackText alongside the transcribed voice target.
     wa.audios.set('voice_q_old', { bytes: Uint8Array.of(7, 7), mimeType: 'audio/ogg' });
     llm.onTranscribe = async () => ({ text: 'Esse valor está confirmado?', lang: 'pt', usage: { inputTokens: 100, audioInputTokens: 80, outputTokens: 15 } });
     const voiceQuoteOld = await engine.onMessage(dm('vq_old', '', {
@@ -2204,5 +2146,195 @@ describe('Phase 4 contextual memory', () => {
     await engine.onMessage(groupMsg(groupId, { messageId: 'grp_ask_1', text: '@SinoBridge resumo', timestamp: clock.now() + 1000 }));
     await engine.memory.idle();
     assert.ok(llm.consolidateCalls.at(-1)!.messages.some((m) => m.waId === 'grp_fwd_1'));
+  });
+
+  it('sends concise pt-BR intro only when the bot itself is added to an authorized group and answers @bot help at 0 cost', async () => {
+    const { engine, wa, llm, store, clock, groupId } = setup({ BOT_NAME: 'ICEstente', ICE_ID: '5511999992222' });
+    wa.bot = { ids: wa.bot.ids, name: 'ICEstente' };
+    const botRef = { jid: '999000111@lid', lid: '999000111@lid' };
+    const authRef = { jid: '5511999991111@s.whatsapp.net', phone: '5511999991111' };
+    const friendRef = { jid: '8613800138000@s.whatsapp.net', phone: '8613800138000' };
+
+    // 1. Bot added to unauthorized group -> NO intro.
+    const unauthGroup = 'unauth_intro@g.us';
+    wa.groups.set(unauthGroup, [botRef, friendRef]);
+    assert.equal(await engine.onParticipantsChanged(unauthGroup, { action: 'add', participants: [botRef] }), 'pending_leave');
+    assert.equal(wa.sent.length, 0);
+
+    // 2. Bot added to authorized group -> sends concise pt-BR intro once at 0 AI calls / 0 memory.
+    const authGroup = 'auth_intro@g.us';
+    wa.groups.set(authGroup, [botRef, authRef, friendRef]);
+    assert.equal(await engine.onParticipantsChanged(authGroup, { action: 'add', participants: [botRef] }), 'active');
+    assert.equal(wa.sent.length, 1);
+    const intro = wa.sent[0]!.text;
+    assert.match(intro, /@ICEstente/);
+    assert.match(intro, /@ICEstente t/);
+    assert.match(intro, /@ICEstente help/);
+    assert.equal(/resumindo/i.test(intro), false);
+    assert.equal(llm.respondCalls.length, 0);
+    assert.equal(llm.consolidateCalls.length, 0);
+    assert.equal(store.memory(authGroup), null);
+
+    // 3. Duplicate add for bot OR adding another participant while active -> NO duplicate intro.
+    assert.equal(await engine.onParticipantsChanged(authGroup, { action: 'add', participants: [botRef] }), 'active');
+    assert.equal(await engine.onParticipantsChanged(authGroup, { action: 'add', participants: [friendRef] }), 'active');
+    assert.equal(wa.sent.length, 1);
+
+    // 4. Bot removed and later re-added to authorized group -> sends intro again.
+    await engine.onParticipantsChanged(authGroup, { action: 'remove', participants: [botRef] });
+    assert.equal(store.getChat(authGroup)?.status, 'left');
+    assert.equal(await engine.onParticipantsChanged(authGroup, { action: 'add', participants: [botRef] }), 'active');
+    assert.equal(wa.sent.length, 2);
+
+    // 5. @ICEstente help in group replies with exact same intro at 0 cost and 0 memory activation.
+    await engine.onMessage(groupMsg(groupId, { messageId: 'h_chatter', text: 'Oi pessoal', timestamp: clock.now() }));
+    const helpRes = await engine.onMessage(groupMsg(groupId, {
+      messageId: 'h_cmd', sender: authRef, text: '@ICEstente help', timestamp: clock.now() + 1000,
+    }));
+    assert.equal(helpRes.status, 'help_replied');
+    assert.equal(wa.sent.at(-1)?.text, intro);
+    assert.equal(llm.respondCalls.length, 0);
+    assert.equal(llm.consolidateCalls.length, 0);
+    await engine.memory.idle();
+    assert.equal(store.memory(groupId), null);
+  });
+
+  it('decides consolidation dynamically in respond, marks non-fact traffic as seen, and handles MAX_TOKENS retry with checkMemory', async () => {
+    const { engine, wa, llm, store, clock, groupId } = setup({ BOT_NAME: 'ICEstente', ICE_ID: '5511999992222' });
+    wa.bot = { ids: wa.bot.ids, name: 'ICEstente' };
+    wa.groups.set(groupId, [{ jid: '5511999991111@s.whatsapp.net' }, { jid: ice }]);
+
+    // 1. Small talk + translation with shouldConsolidate=false -> 0 consolidation AND advances memory_through.
+    llm.onRespond = async (input) => {
+      assert.equal(input.checkMemory, true);
+      return { text: '你好！', shouldConsolidate: false, usage: { inputTokens: 200, outputTokens: 20 } };
+    };
+    await engine.onMessage(groupMsg(groupId, { messageId: 'chat_1', text: 'Oi pessoal, bom dia!', timestamp: clock.now() }));
+    const rTrivial = await engine.onMessage(groupMsg(groupId, {
+      messageId: 'chat_2', text: 'ola como vc esta @ICEstente t', timestamp: clock.now() + 1000,
+    }));
+    assert.equal(rTrivial.status, 'replied');
+    await engine.memory.idle();
+    assert.equal(llm.consolidateCalls.length, 0);
+    assert.equal(store.memory(groupId), null);
+    assert.equal(store.countUnseenHumanMessages(groupId), 0, 'non-fact reply must mark prior messages as seen');
+
+    // 2. Single message containing a concrete decision inside a translation (shouldConsolidate=true) -> consolidates ONLY new message!
+    llm.onRespond = async (input) => {
+      assert.equal(input.checkMemory, true);
+      return { text: '船期改到周五，运费4200美元。', shouldConsolidate: true, usage: { inputTokens: 220, outputTokens: 30 } };
+    };
+    const rFact = await engine.onMessage(groupMsg(groupId, {
+      messageId: 'fact_tr', text: 'Embarque mudou para sexta, frete US$ 4200 @ICEstente t', timestamp: clock.now() + 2000,
+    }));
+    assert.equal(rFact.status, 'replied');
+    await engine.memory.idle();
+    assert.equal(llm.consolidateCalls.length, 1);
+    assert.deepEqual(
+      llm.consolidateCalls[0]!.messages.map((m) => m.waId),
+      ['fact_tr'],
+      'already-seen chatter must not be dragged into later consolidation',
+    );
+
+    // 3. Follow-up question to bot with shouldConsolidate=false -> marks seen, 0 extra consolidation.
+    const botWaId = rFact.status === 'replied' ? rFact.responseWaId : '';
+    llm.onRespond = async (input) => {
+      assert.equal(input.checkMemory, true);
+      return { text: 'Sim, inclui taxas locais.', shouldConsolidate: false, usage: { inputTokens: 200, outputTokens: 25 } };
+    };
+    await engine.onMessage(groupMsg(groupId, {
+      messageId: 'cont_q', text: 'isso já inclui taxas?', quoted: { messageId: botWaId, sender: { jid: '999000111@lid' } }, timestamp: clock.now() + 3000,
+    }));
+    await engine.memory.idle();
+    assert.equal(llm.consolidateCalls.length, 1);
+    assert.equal(store.countUnseenHumanMessages(groupId), 0);
+
+    // 4. dm_ice non-forwarded uses checkMemory=true; dm_ice forwarded and dm_other use checkMemory=false.
+    const seenFlags: Array<{ id: string; checkMemory: boolean | undefined }> = [];
+    llm.onRespond = async (input) => {
+      seenFlags.push({ id: input.instruction || input.targets[0]?.waId || '', checkMemory: input.checkMemory });
+      return { text: 'ok', shouldConsolidate: false, usage: { inputTokens: 100, outputTokens: 10 } };
+    };
+    await engine.onMessage(dm('ice_q_nofact', 'Qual horário em São Paulo agora?', { timestamp: clock.now() + 4000 }));
+    assert.equal(store.countUnseenHumanMessages(ice), 0);
+    await engine.onMessage(dm('ice_fwd_nocheck', 'Texto encaminhado', { isForwarded: true, timestamp: clock.now() + 5000 }));
+    await engine.onMessage({
+      chatId: '5511999991111@s.whatsapp.net', chatType: 'direct', messageId: 'other_dm_nocheck',
+      sender: { jid: '5511999991111@s.whatsapp.net', phone: '5511999991111' }, timestamp: clock.now() + 6000,
+      kind: 'text', text: 'Olá', mentions: [], isForwarded: false, fromMe: false,
+    });
+    await engine.memory.idle();
+    assert.deepEqual(seenFlags, [
+      { id: 'Qual horário em São Paulo agora?', checkMemory: true },
+      { id: 'ice_fwd_nocheck', checkMemory: false },
+      { id: 'Olá', checkMemory: false },
+    ]);
+    assert.equal(store.memory('ice:5511999992222'), null);
+
+    // 5. MAX_TOKENS LlmError on attempt 1 with checkMemory doubles maxOutputTokens (2048 -> 4096) and succeeds.
+    const caps: number[] = [];
+    llm.onRespond = async (input) => {
+      caps.push(input.maxOutputTokens);
+      if (caps.length === 1) throw new LlmError('Response truncated (MAX_TOKENS)', { retryable: true, possiblyBilled: true });
+      return { text: 'Resposta longa completa.', shouldConsolidate: false, usage: { inputTokens: 200, outputTokens: 500 } };
+    };
+    const rMax = await engine.onMessage(groupMsg(groupId, {
+      messageId: 'max_retry', text: '@ICEstente explica detalhado', timestamp: clock.now() + 7000,
+    }));
+    assert.equal(rMax.status, 'replied');
+    assert.deepEqual(caps, [2048, 4096]);
+    assert.equal(wa.sent.at(-1)?.text, 'Resposta longa completa.');
+  });
+
+  it('triggers 1 background consolidation after 30 unseen human messages in an active ICE group only', async () => {
+    const { engine, wa, llm, store, clock, groupId } = setup({ ICE_ID: '5511999992222', HISTORY_WINDOW_MESSAGES: '30' });
+    const admin = { jid: '5511999991111@s.whatsapp.net' };
+    const noIceGroup = 'no_ice_30@g.us';
+    wa.groups.set(groupId, [admin, { jid: ice }]);
+    wa.groups.set(noIceGroup, [admin]);
+
+    // 1. Active group WITHOUT ICE: 30 silent human messages -> 0 consolidations.
+    for (let i = 1; i <= 30; i++) {
+      await engine.onMessage(groupMsg(noIceGroup, { messageId: `noice_${i}`, text: `Msg ${i}`, timestamp: clock.now() + i * 1000 }));
+    }
+    await engine.memory.idle();
+    assert.equal(llm.consolidateCalls.length, 0);
+
+    // 2. Active group WITH ICE: 29 silent human messages -> 0 consolidations.
+    for (let i = 1; i <= 29; i++) {
+      await engine.onMessage(groupMsg(groupId, { messageId: `ice_s_${i}`, text: `Atualização ${i}`, timestamp: clock.now() + i * 1000 }));
+    }
+    await engine.memory.idle();
+    assert.equal(llm.consolidateCalls.length, 0);
+    assert.equal(store.countUnseenHumanMessages(groupId), 29);
+
+    // 30th unseen human message triggers 1 background consolidation of the 30-message block.
+    await engine.onMessage(groupMsg(groupId, { messageId: 'ice_s_30', text: 'Atualização 30', timestamp: clock.now() + 30_000 }));
+    await engine.memory.idle();
+    assert.equal(llm.consolidateCalls.length, 1);
+    assert.equal(llm.consolidateCalls[0]!.messages.length, 30);
+    assert.equal(store.countUnseenHumanMessages(groupId), 0);
+
+    // 31st message does NOT re-trigger consolidation.
+    await engine.onMessage(groupMsg(groupId, { messageId: 'ice_s_31', text: 'Atualização 31', timestamp: clock.now() + 31_000 }));
+    await engine.memory.idle();
+    assert.equal(llm.consolidateCalls.length, 1);
+    assert.equal(store.countUnseenHumanMessages(groupId), 1);
+
+    // 3. After 15 messages + a non-fact reply (shouldConsolidate=false), 15 more messages (only 15 unseen) do NOT trigger consolidation.
+    llm.onRespond = async () => ({ text: 'ok', shouldConsolidate: false, usage: { inputTokens: 100, outputTokens: 10 } });
+    for (let i = 1; i <= 15; i++) {
+      await engine.onMessage(groupMsg(groupId, { messageId: `mid_a_${i}`, text: `Conversa A ${i}`, timestamp: clock.now() + 40_000 + i * 1000 }));
+    }
+    await engine.onMessage(groupMsg(groupId, { messageId: 'mid_ask', text: '@SinoBridge tudo certo?', timestamp: clock.now() + 60_000 }));
+    await engine.memory.idle();
+    assert.equal(store.countUnseenHumanMessages(groupId), 0);
+
+    for (let i = 1; i <= 15; i++) {
+      await engine.onMessage(groupMsg(groupId, { messageId: `mid_b_${i}`, text: `Conversa B ${i}`, timestamp: clock.now() + 70_000 + i * 1000 }));
+    }
+    await engine.memory.idle();
+    assert.equal(llm.consolidateCalls.length, 1, 'messages marked seen must reset the 30-message counter');
+    assert.equal(store.countUnseenHumanMessages(groupId), 15);
   });
 });

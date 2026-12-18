@@ -4,17 +4,16 @@ O **ICEstente** interpreta conversas em português brasileiro e chinês simplifi
 
 ## Como usar
 
-Em um grupo autorizado, mencione o assistente, responda a uma mensagem dele ou use um comando. Uma menção isolada explica a mensagem citada ou procura a fala anterior de outro participante. As demais mensagens podem alimentar o contexto sem gerar respostas.
+Em um grupo autorizado, o assistente envia automaticamente uma apresentação curta em português apenas ao ser adicionado. Para interagir, mencione o assistente ou responda a uma mensagem dele. Uma menção isolada explica a mensagem citada ou a fala anterior relevante. Figurinhas são ignoradas.
 
-| Pedido | Exemplo |
+| Pedido | Exemplo no grupo |
 | --- | --- |
-| Traduzir | `/t 请确认发票金额` ou `/翻译` em resposta a um texto |
-| Explicar | `/e` ou `/解释` em resposta a um áudio |
-| Transcrever no idioma original | `/transcrever` ou `/转写` em resposta a um áudio |
-| Consultar o contexto | `/p Qual foi o prazo confirmado?` ou `/问 最后确认的日期是哪天？` |
-| Pedir uma reformulação | Responda ao assistente com “não entendi” ou “没听懂” |
+| Explicar no contexto | `@ICEstente` (sozinho ou respondendo a uma mensagem/áudio) |
+| Traduzir direto | `Olá, como você está? @ICEstente t` ou `@ICEstente t` (respondendo ou sobre a última mensagem) |
+| Tirar dúvida / continuar | `@ICEstente qual foi o prazo confirmado?` ou responder a uma mensagem do assistente |
+| Ver orientações de uso | `@ICEstente help` (sem custo de IA) |
 
-No privado, os autorizadores podem escrever, falar ou encaminhar mensagens sem menção. Um texto encaminhado sozinho pede tradução. Uma sequência de encaminhamentos próximos recebe uma explicação conjunta. Administradores usam `/status`, `/pausar` e `/retomar` no privado.
+No privado, os autorizadores podem escrever, falar ou encaminhar mensagens sem menção. Use `<texto> t` ou `t` (citando ou sobre a anterior) para tradução direta. Um texto encaminhado sozinho pede tradução; uma sequência de encaminhamentos próximos recebe uma explicação conjunta.
 
 **Só ICE pode consultar outros grupos no privado.** Uma pergunta como “帮我看看 Deborah 说什么” pode recuperar falas de Deborah nos grupos autorizados em que ICE está presente. Se houver dúvida sobre a pessoa ou o assunto, mencione o assistente junto à mensagem no grupo correspondente. Cada grupo recebe respostas com o contexto do próprio grupo.
 
@@ -31,7 +30,7 @@ npm run typecheck
 Crie `.env` a partir de [`.env.example`](.env.example) somente na primeira instalação. O ambiente do processo tem precedência. Mantenha as credenciais fora do Git e do armazenamento sincronizado.
 
 - `AUTHORIZED_NUMBERS` aceita telefones com DDI ou LIDs separados por vírgulas. Confira os identificadores reconhecidos pelo WhatsApp. Uma lista vazia impede o atendimento e pode provocar saídas de grupos.
-- `ICE_ID` identifica uma única conta estável dessa lista. Vazio desativa a memória pessoal e as consultas entre grupos. `ADMIN_NUMBERS` restringe a administração a um subconjunto da lista. Vazio permite todos os autorizadores.
+- `ICE_ID` identifica uma única conta estável dessa lista. Vazio desativa a memória pessoal e as consultas entre grupos.
 - `GEMINI_API_KEY` habilita os recursos de IA. `TIMEZONE` define o horário das mensagens e das notas. `DM_DEFAULT_LANG` define o idioma de referência no privado (`pt` ou `zh`).
 - `AUDIO_TRANSCRIPTION` aceita `eager` para transcrever ao receber, `lazy` sob demanda ou `off`. O limite padrão é 600 segundos. `FORWARD_BATCH_WINDOW_MS` agrupa encaminhamentos por 2,5 segundos por padrão. Zero desativa o agrupamento temporal.
 

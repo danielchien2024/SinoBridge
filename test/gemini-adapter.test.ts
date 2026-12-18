@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { ApiError, type GenerateContentResponse } from '@google/genai';
-import { extractUsage, GeminiLlmAdapter, mapGeminiError, type GeminiModelsClient } from '../src/ai/gemini.ts';
+import { extractTruncatedRespondJson, extractUsage, GeminiLlmAdapter, mapGeminiError, type GeminiModelsClient } from '../src/ai/gemini.ts';
 import { buildRespondSystemPrompt, buildRespondUserPrompt, TRANSCRIBE_SYSTEM_PROMPT } from '../src/ai/prompts.ts';
 import { LlmError, type RespondInput } from '../src/app/ports.ts';
 import { GEMINI_MODEL } from '../src/budget/pricing.ts';
@@ -249,5 +249,67 @@ describe('Gemini adapter & prompts (offline)', () => {
     assert.ok(voiceFallbackPrompt.includes('<TARGET_MESSAGES>'));
     assert.ok(voiceFallbackPrompt.includes('Prazo anterior ao reset: dia 20.'));
     assert.ok(voiceFallbackPrompt.includes('O que ele quis dizer?'));
+  });
+
+  it('uses structured JSON for checkMemory respond calls and safely recovers truncated MAX_TOKENS replies', async () => {
+    const seenConfigs: Array<Record<string, unknown>> = [];
+    const responses: Array<GenerateContentResponse> = [
+      fakeResponse(JSON.stringify({ shouldConsolidate: false, reply: 'Olá! Como você está?' }), {
+        promptTokenCount: 400, candidatesTokenCount: 20, thoughtsTokenCount: 15,
+      }),
+      fakeResponse(JSON.stringify({ shouldConsolidate: true, reply: 'Confirmado para sexta por R$ 80 mil.' }), {
+        promptTokenCount: 420, candidatesTokenCount: 25,
+      }),
+      {
+        text: '{"shouldConsolidate":true,"reply":"Resumo longo:\\n1. Item \\"A\\"\\n2. Texto cortado\\',
+        candidates: [{ finishReason: 'MAX_TOKENS' }],
+      } as unknown as GenerateContentResponse,
+      {
+        text: '{"shouldConsolidate":true,"reply":"',
+        candidates: [{ finishReason: 'MAX_TOKENS' }],
+      } as unknown as GenerateContentResponse,
+    ];
+    let idx = 0;
+    const client: GeminiModelsClient = {
+      async generateContent(params) {
+        seenConfigs.push((params.config ?? {}) as Record<string, unknown>);
+        return responses[idx++]!;
+      },
+    };
+    const adapter = new GeminiLlmAdapter({ client });
+
+    const r1 = await adapter.respond({ ...base, checkMemory: true });
+    assert.equal(r1.text, 'Olá! Como você está?');
+    assert.equal(r1.shouldConsolidate, false);
+    assert.equal(r1.truncated, undefined);
+    assert.equal(seenConfigs[0]?.['responseMimeType'], 'application/json');
+    assert.deepEqual((seenConfigs[0]?.['responseJsonSchema'] as { propertyOrdering?: string[] })?.propertyOrdering, ['shouldConsolidate', 'reply']);
+    assert.ok(String(seenConfigs[0]?.['systemInstruction']).includes('shouldConsolidate'));
+
+    const r2 = await adapter.respond({ ...base, checkMemory: true });
+    assert.equal(r2.text, 'Confirmado para sexta por R$ 80 mil.');
+    assert.equal(r2.shouldConsolidate, true);
+
+    const r3 = await adapter.respond({ ...base, checkMemory: true });
+    assert.equal(r3.truncated, true);
+    assert.equal(r3.shouldConsolidate, true);
+    assert.equal(r3.text, 'Resumo longo:\n1. Item "A"\n2. Texto cortado');
+    assert.equal(r3.text.includes('shouldConsolidate'), false);
+
+    await assert.rejects(
+      () => adapter.respond({ ...base, checkMemory: true }),
+      (err: unknown) => err instanceof LlmError && err.retryable === true && err.message.includes('MAX_TOKENS'),
+    );
+
+    // Direct helper edge cases: unicode escape, incomplete escape, trailing high surrogate, missing reply.
+    assert.deepEqual(
+      extractTruncatedRespondJson('{"shouldConsolidate":false,"reply":"Caf\\u00e9 e \\u00'),
+      { text: 'Café e', shouldConsolidate: false },
+    );
+    assert.deepEqual(
+      extractTruncatedRespondJson('{"shouldConsolidate":true,"reply":"Oi \\ud83d'),
+      { text: 'Oi', shouldConsolidate: true },
+    );
+    assert.equal(extractTruncatedRespondJson('{"shouldConsolidate":true}'), null);
   });
 });

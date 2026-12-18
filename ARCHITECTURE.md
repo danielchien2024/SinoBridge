@@ -20,7 +20,7 @@ Os adaptadores implementam [`WhatsAppPort` e `LlmPort`](src/app/ports.ts). Os te
 
 - Um autorizador confirmado ativa o grupo para todos os participantes. Falta de metadados ou identidade incerta suspende o processamento. Ausência confirmada inicia a espera para saída, com nova verificação após o prazo configurado. A opção `ignore` mantém o bot inativo no grupo.
 - Eventos de participantes invalidam a avaliação anterior. Desconexões e reinícios exigem nova confirmação. Grupos suspensos ficam fora das consultas privadas até a reavaliação por atividade ou reconexão.
-- O privado aceita apenas autorizadores. Administração e acesso à memória pessoal são permissões distintas. A conta de ICE depende de `ICE_ID`, estável na instalação.
+- O privado aceita apenas autorizadores. A conta de ICE depende de `ICE_ID`, estável na instalação, e libera memória pessoal e consulta entre grupos.
 - A autorização é determinística. O motor verifica o acesso antes de cada tentativa paga e antes do envio. O modo sombra registra a solicitação e suas fontes sem inserir uma resposta simulada no histórico.
 
 ## ADR-005 · Persistência
@@ -35,7 +35,7 @@ Na recuperação, solicitações interrompidas expiram e transcrições em proce
 
 ## ADR-006 · Interação e áudio
 
-[`engine.ts`](src/app/engine.ts) classifica a interação sem IA, ordena os pedidos por conversa e permite até três solicitações concorrentes. Mensagens de sincronização podem compor o contexto, sem disparar respostas. A lista de alvos representa tanto uma citação quanto um lote. Uma instrução explícita pode definir idioma, formato e destinatário.
+[`engine.ts`](src/app/engine.ts) classifica a interação sem IA, ordena os pedidos por conversa e permite até três solicitações concorrentes. Figurinhas são descartadas na entrada sem gravação no banco. Em grupos, o bot responde apenas a `@menção` (incluindo sufixo `t` para tradução direta e `@bot help` a custo zero) ou resposta ao próprio bot; no privado, aceita também `<texto> t` / `t`, encaminhamentos e perguntas naturais. Ao ser adicionado a um grupo autorizado, envia automaticamente uma mensagem curta de apresentação em português (respeitando o modo sombra). Mensagens de sincronização podem compor o contexto, sem disparar respostas. A lista de alvos representa tanto uma citação quanto um lote. Uma instrução explícita pode definir idioma, formato e destinatário.
 
 [`transcriber.ts`](src/app/transcriber.ts) atende a fila e as solicitações imediatas. A reserva da mensagem é atômica. Trabalhos em andamento e o hash SHA-256 do áudio evitam transcrições repetidas. Cada cópia conserva a própria origem e permissão. O arquivo de mídia é processado em memória. Conclusão ou falha definitiva descarta `media_ref`. A fila aguarda 30 e 90 segundos antes das duas novas tentativas em falhas transitórias.
 
@@ -63,7 +63,11 @@ Uma VM `e2-micro` com Debian 13 em `us-east1` mantém o processo, a conexão do 
 
 ### Atualização incremental
 
-Após uma resposta no privado de ICE ou uma menção atendida em grupo, a conclusão do pedido e a marcação do trabalho de memória ficam na mesma transação. A primeira ativação seleciona a janela recente e as fontes humanas locais utilizadas. As seguintes incluem mensagens comuns acumuladas desde a última ativação. Conversas sem menção continuam elegíveis para busca privada quando autorizadas.
+A consolidação de memória é decidida dinamicamente. Ao responder em grupo ou no privado de ICE (exceto encaminhamentos), o Gemini retorna JSON estruturado `{ shouldConsolidate, reply }`:
+
+- Quando `shouldConsolidate` é `true` (fatos novos duradouros ou alterações relevantes — decisões, prazos, valores, papéis ou correções, mesmo em uma única mensagem ou dentro de uma tradução), a conclusão do pedido e a marcação do trabalho de memória ocorrem na mesma transação. Em caso de `MAX_TOKENS`, o texto parcial é extraído com segurança para retry com limite dobrado ou aviso de truncamento sem expor JSON.
+- Quando `shouldConsolidate` é `false` (perguntas, conversa fiada, traduções sem fato novo), o motor apenas avança `chats.memory_through` sem disparar consolidação (parando antes de eventuais áudios ainda em transcrição).
+- Em grupos ativos com presença confirmada de ICE, acumular 30 mensagens humanas não vistas sem chamadas ao bot aciona uma consolidação em segundo plano do bloco antes de sair da janela recente.
 
 [`MemoryWorker`](src/app/memory-worker.ts) processa os lotes fora da resposta, sem calendário fixo. O Gemini recebe notas anteriores e novidades, preserva fatos úteis com IDs de origem e pode sinalizar ausência de mudança. A memória pessoal usa declarações de ICE. Cada grupo mantém suas próprias notas.
 
@@ -74,6 +78,6 @@ Após uma resposta no privado de ICE ou uma menção atendida em grupo, a conclu
 [`retrieval.ts`](src/memory/retrieval.ts) combina notas, mensagens recentes e originais sob orçamento de contexto. Reserva espaço para a atualização humana mais recente. Uma correção confirmada prevalece sobre a nota anterior. Resposta e consolidação projetam a identidade resolvida de ICE e o horário local sem alterar os registros originais.
 
 1. Cada grupo e cada privado comum consultam apenas a própria conversa. No privado de ICE, todos os grupos ativos com sua presença confirmada são elegíveis. Para usar uma mensagem, a presença também precisa estar registrada na origem.
-2. A pergunta escrita ou a transcrição da pergunta falada fornece termos. A busca privada prioriza autoria direta e atividade das últimas 24 horas, mantendo fontes antigas elegíveis. Traduções, transcrições e encaminhamentos avulsos sem citação ficam locais.
+2. A pergunta escrita ou a transcrição da pergunta falada fornece termos. A busca privada prioriza autoria direta e atividade das últimas 24 horas, mantendo fontes antigas elegíveis. Traduções e encaminhamentos avulsos sem citação ficam locais.
 3. Um nome completo e inequívoco pode restringir os grupos. O Gemini recebe as origens identificadas e, diante de ambiguidade persistente, pede que ICE mencione o assistente no grupo. A expansão bilíngue paga fica restrita a perguntas em grupos com histórico além da janela, sem alvo, continuação ou nota temática.
 4. Notas derivadas de conteúdo restrito ficam no grupo. O motor verifica as fontes das notas e das respostas privadas anteriores, inclusive nas continuações. A saída de ICE bloqueia o acesso privado ao grupo mesmo se outro autorizador permanecer. O retorno não libera mensagens do período de ausência.

@@ -7,7 +7,6 @@ import type { Clock, Logger, WhatsAppPort } from './ports.ts';
 
 export interface DirectAuthResult {
   authorized: boolean;
-  admin: boolean;
   identity: ResolvedIdentity;
 }
 
@@ -64,7 +63,7 @@ export class AuthService {
     const identity = this.store.resolve(sender, this.clock.now());
     const person: ResolvedPerson = { jid: identity.jid, phone: identity.phone };
     const authorized = isAuthorizer(person, this.config.authorizers);
-    return { authorized, admin: authorized && isAuthorizer(person, this.config.admins), identity };
+    return { authorized, identity };
   }
 
   get iceMemoryScope(): string | undefined {
@@ -398,7 +397,7 @@ export class AuthService {
     return { access: evaluateGroupAccess(others, this.config.authorizers), participantCount: others.length, staleRemovedFiltered, staleAddedMerged };
   }
 
-  private includesBot(refs: readonly PersonRef[], now: number): boolean {
+  includesBot(refs: readonly PersonRef[], now = this.clock.now()): boolean {
     const botIds = this.wa.getBotIdentity().ids;
     return botIds.size > 0 && refs.some((ref) => this.identityKeys(ref, this.store.resolve(ref, now)).some((k) => botIds.has(k)));
   }

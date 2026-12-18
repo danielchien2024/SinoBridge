@@ -83,8 +83,7 @@ export interface StoredMessage {
 }
 
 /** What the user wants. Default implicit intent is contextual explanation. */
-export type Intent = 'explain' | 'translate' | 'transcribe' | 'ask' | 'continue';
-export type AdminCommand = 'status' | 'pause' | 'resume';
+export type Intent = 'explain' | 'translate' | 'ask' | 'continue';
 
 export type TargetRef =
   | { kind: 'quoted'; waId: string }
