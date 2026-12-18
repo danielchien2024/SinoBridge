@@ -13,7 +13,7 @@ A estimativa de infraestrutura é **US$ 0 por mês dentro das franquias disponí
 | [Cloud Storage](https://cloud.google.com/storage/pricing) | Standard regional em `us-east1`, na região da VM. Conferir 5 GB-mês, 5.000 operações A e 50.000 B na [camada gratuita](https://cloud.google.com/free/docs/free-cloud-features). Projetar a ocupação média com cerca de sete cópias diárias comprimidas. A exclusão é assíncrona e o excedente pode gerar cobrança. |
 | [Cloud Monitoring](https://cloud.google.com/products/observability/pricing) | Um ponto a cada cinco minutos, cerca de 8.640 em 30 dias. Conferir os primeiros 150 MiB gratuitos da conta. O Google prevê cobrança de alertas a partir de 01/09/2027, no mínimo US$ 0,35/mês por referência de métrica, mais consultas. Reavaliar antes dessa data e desativar a política se o custo não for aprovado. |
 
-Sem Cloud NAT, balanceador, snapshots de disco ou agente de logs. O limite mensal de US$ 10 do Gemini regula a admissão de novos trabalhos na aplicação, separadamente da infraestrutura. Trabalhos já admitidos podem terminar.
+Sem Cloud NAT, balanceador, snapshots de disco ou agente de logs. O limite mensal configurável (`MONTHLY_BUDGET_USD`, padrão US$ 100; `0` registra sem bloquear) regula a admissão de novos trabalhos na aplicação, separadamente da infraestrutura. Trabalhos já admitidos podem terminar.
 
 ### Por que Cloud Storage
 

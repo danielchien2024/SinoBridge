@@ -4,7 +4,7 @@ import { ApiError, type GenerateContentResponse } from '@google/genai';
 import { extractTruncatedRespondJson, extractUsage, GeminiLlmAdapter, mapGeminiError, type GeminiModelsClient } from '../src/ai/gemini.ts';
 import { buildRespondSystemPrompt, buildRespondUserPrompt, TRANSCRIBE_SYSTEM_PROMPT } from '../src/ai/prompts.ts';
 import { LlmError, type RespondInput } from '../src/app/ports.ts';
-import { GEMINI_MODEL } from '../src/budget/pricing.ts';
+import { GEMINI_MEDIA_MODEL, GEMINI_MODEL } from '../src/budget/pricing.ts';
 import type { StoredMessage } from '../src/domain/types.ts';
 
 const systemPrompt = buildRespondSystemPrompt();
@@ -12,6 +12,7 @@ const original: StoredMessage = {
   id: 1, waId: 'w1', chatId: 'test@g.us', senderId: 'wei@lid', senderName: 'Wei',
   timestamp: Date.UTC(2026, 11, 10), kind: 'text', text: '辛苦了！', lang: 'zh',
   quotedWaId: null, quotedText: null, isBot: false, isForwarded: false, audioSeconds: null, mediaRef: null,
+  mediaMime: null, mediaName: null, mediaBytes: null, mediaStatus: 'none', mediaExtract: null,
   transcript: null, transcriptLang: null, transcriptStatus: 'none', transcriptAttempts: 0,
 };
 const base: RespondInput = {
@@ -311,5 +312,83 @@ describe('Gemini adapter & prompts (offline)', () => {
       { text: 'Oi', shouldConsolidate: true },
     );
     assert.equal(extractTruncatedRespondJson('{"shouldConsolidate":true}'), null);
+  });
+
+  it('extracts native inlineData and UTF-8 text media with gemini-4-neon, selects <= 3 files with hydrogen, and preserves caption + extract', async () => {
+    const calls: Array<{ model: string; contents: unknown; config?: Record<string, unknown> }> = [];
+    const client: GeminiModelsClient = {
+      async generateContent(params) {
+        calls.push({ model: params.model, contents: params.contents, config: params.config as Record<string, unknown> });
+        if (params.config?.responseMimeType === 'application/json') {
+          return fakeResponse(JSON.stringify({ selectedIds: [10, 999, 11, 12, 13] }), { promptTokenCount: 200, candidatesTokenCount: 15 });
+        }
+        return fakeResponse('Tipo: Planilha\nValores/Itens: Total US$ 4.200', { promptTokenCount: 900, candidatesTokenCount: 60 });
+      },
+    };
+    const adapter = new GeminiLlmAdapter({ client });
+
+    // 1. Native inlineData extraction (.xlsx) on gemini-4-neon
+    const xlsxRes = await adapter.extractMedia({
+      kind: 'document',
+      mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      fileName: 'Frete.xlsx',
+      caption: 'Planilha revisada',
+      data: new Uint8Array([80, 75, 3, 4]),
+      model: GEMINI_MEDIA_MODEL,
+      maxOutputTokens: 2048,
+    });
+    assert.equal(calls[0]?.model, GEMINI_MEDIA_MODEL);
+    assert.equal(calls[0]?.config?.['temperature'], 0);
+    assert.ok(JSON.stringify(calls[0]?.contents).includes('spreadsheetml.sheet'));
+    assert.ok(xlsxRes.extract.includes('US$ 4.200'));
+
+    // 2. UTF-8 text extraction (.csv) with truncation alert (no inlineData)
+    await adapter.extractMedia({
+      kind: 'document',
+      mimeType: 'text/csv',
+      fileName: 'itens.csv',
+      caption: null,
+      textContent: 'item,valor\nA,100',
+      textTruncated: true,
+      textStats: { keptLines: 2, totalLines: 900, keptChars: 16, totalChars: 50_000 },
+      model: GEMINI_MEDIA_MODEL,
+      maxOutputTokens: 2048,
+    });
+    assert.equal(JSON.stringify(calls[1]?.contents).includes('inlineData'), false);
+    assert.ok(JSON.stringify(calls[1]?.contents).includes('truncado'));
+
+    // 3. Contextual selection on gemini-4-hydrogen clamps to max 3 valid IDs and drops hallucinated 999
+    const sel = await adapter.selectMedia({
+      query: 'qual o valor do frete?',
+      recentContext: ['[#1 | Ana] mandei os arquivos'],
+      candidates: [
+        { id: 10, date: '2026-12-18 10:00', sender: 'Ana', kind: 'document', fileName: 'a.pdf', mimeType: 'application/pdf', bytes: 1000, caption: null },
+        { id: 11, date: '2026-12-18 10:01', sender: 'Ana', kind: 'document', fileName: 'b.xlsx', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', bytes: 2000, caption: null },
+        { id: 12, date: '2026-12-18 10:02', sender: 'Ana', kind: 'image', fileName: null, mimeType: 'image/jpeg', bytes: 3000, caption: 'foto' },
+        { id: 13, date: '2026-12-18 10:03', sender: 'Ana', kind: 'document', fileName: 'c.txt', mimeType: 'text/plain', bytes: 400, caption: null },
+      ],
+      maxSelect: 3,
+      model: GEMINI_MODEL,
+      maxOutputTokens: 256,
+    });
+    assert.equal(calls[2]?.model, GEMINI_MODEL);
+    assert.deepEqual(sel.selectedIds, [10, 11, 12]);
+
+    // 4. Respond prompt keeps fileName, original caption, AND extracted content together
+    const docMsg: StoredMessage = {
+      ...original,
+      id: 50,
+      kind: 'document',
+      text: 'Segue a fatura final',
+      mediaName: 'Fatura_14.pdf',
+      mediaMime: 'application/pdf',
+      mediaBytes: 204_800,
+      mediaStatus: 'done',
+      mediaExtract: 'Tipo: Fatura\nValores/Itens: US$ 12.500',
+    };
+    const prompt = buildRespondUserPrompt({ ...base, targets: [docMsg], context: [docMsg] });
+    assert.ok(prompt.includes('Fatura_14.pdf'));
+    assert.ok(prompt.includes('[legenda]: Segue a fatura final'));
+    assert.ok(prompt.includes('[conteúdo extraído]: Tipo: Fatura'));
   });
 });

@@ -25,7 +25,7 @@ import type { Store } from '../memory/store.ts';
 import { createSqliteAuthState, type SqliteAuthHandle } from './auth-store.ts';
 import {
   buildPersonRef,
-  deserializeAudioMediaRef,
+  deserializeMediaRef,
   extractIdentityRefFromLidMapping,
   extractIdentityRefsFromContacts,
   extractIdentityRefsFromKey,
@@ -225,13 +225,25 @@ export class BaileysAdapter implements WhatsAppPort {
   }
 
   async downloadAudio(mediaRef: string): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
+    return this.downloadStoredMedia(mediaRef, 'audio/ogg');
+  }
+
+  async downloadMedia(mediaRef: string): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
+    return this.downloadStoredMedia(mediaRef, 'application/octet-stream');
+  }
+
+  private async downloadStoredMedia(mediaRef: string, fallbackMime: string): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
     if (!this.sock || this.phase !== 'open') throw new Error('WhatsApp socket is not connected');
-    const raw = deserializeAudioMediaRef(mediaRef);
+    const raw = deserializeMediaRef(mediaRef);
     if (!raw) return null;
     const buf = await this.mediaDownloader(raw, this.sock);
     const inner = normalizeMessageContent(raw.message);
-    const rawMime = inner?.audioMessage?.mimetype ?? 'audio/ogg';
-    const mimeType = rawMime.split(';')[0]?.trim() || 'audio/ogg';
+    const rawMime =
+      inner?.audioMessage?.mimetype ??
+      inner?.imageMessage?.mimetype ??
+      inner?.documentMessage?.mimetype ??
+      fallbackMime;
+    const mimeType = rawMime.split(';')[0]?.trim() || fallbackMime;
     return { bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength), mimeType };
   }
 

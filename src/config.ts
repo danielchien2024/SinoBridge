@@ -30,6 +30,8 @@ export interface Config {
     contextTokenBudget: number;
   };
   hasApiKey: boolean;
+  /** Monthly Gemini API spend cap in USD (0 tracks spend without blocking). */
+  monthlyBudgetUsd: number;
   budgetDbPath: string;
   wa: {
     sessionDbPath: string;
@@ -157,6 +159,7 @@ export function loadConfig(env: Env = process.env, platform: NodeJS.Platform = p
       contextTokenBudget: num('CONTEXT_TOKEN_BUDGET', 6000, { min: 500, int: true }),
     },
     hasApiKey: Boolean(env['GEMINI_API_KEY']?.trim()),
+    monthlyBudgetUsd: num('MONTHLY_BUDGET_USD', 100, { min: 0 }),
     budgetDbPath: pathApi.join(dataDir, 'budget.db'),
     wa: {
       sessionDbPath: pathApi.join(dataDir, 'wa-session.db'),

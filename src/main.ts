@@ -15,7 +15,7 @@ import { BaileysAdapter } from './whatsapp/baileys-adapter.ts';
 function createDisabledLlm(): LlmPort {
   const err = () => new LlmError('GEMINI_API_KEY is not configured', { retryable: false, possiblyBilled: false });
   const disabled = async () => { throw err(); };
-  return { consolidate: disabled, transcribe: disabled, expandQuery: disabled, respond: disabled };
+  return { consolidate: disabled, transcribe: disabled, extractMedia: disabled, selectMedia: disabled, expandQuery: disabled, respond: disabled };
 }
 
 /**
@@ -43,7 +43,7 @@ async function main(): Promise<void> {
 
   const db = openDatabase(config.dbPath);
   const store = new Store(db);
-  const budget = new BudgetLedger(config.budgetDbPath);
+  const budget = new BudgetLedger(config.budgetDbPath, { monthlyBudgetUsd: config.monthlyBudgetUsd });
 
   const authHandle = createSqliteAuthState(config.wa.sessionDbPath);
   if (resetSession) {

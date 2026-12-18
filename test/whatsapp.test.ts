@@ -214,6 +214,61 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
     assert.equal(normalizeMessage({ key: { remoteJid: '1203630100@g.us', id: 'p1' }, message: { reactionMessage: { text: '👍' } } } as WAMessage), null);
     assert.equal(normalizeMessage({ key: { remoteJid: '1203630100@g.us', id: 'stk1' }, message: { stickerMessage: { mimetype: 'image/webp' } } } as WAMessage), null);
 
+    // Image <= 6 MB keeps minimal mediaRef (without jpegThumbnail); > 6 MB rejected without mediaRef.
+    const okImg = normalizeMessage({
+      key: { remoteJid: '1203630100@g.us', id: 'img_ok', participant: '8613800138000@s.whatsapp.net' },
+      messageTimestamp: 1765280020,
+      message: {
+        imageMessage: {
+          mimetype: 'image/jpeg',
+          fileLength: 500_000,
+          directPath: '/v/img',
+          mediaKey: new Uint8Array([1, 2, 3]),
+          jpegThumbnail: new Uint8Array([9, 9, 9, 9]),
+          caption: 'Comprovante',
+        },
+      },
+    } as unknown as WAMessage);
+    assert.ok(okImg?.media?.mediaRef);
+    assert.equal(okImg.media.mimeType, 'image/jpeg');
+    assert.equal(okImg.media.fileBytes, 500_000);
+    assert.equal(okImg.media.mediaRef.includes('jpegThumbnail'), false);
+    assert.equal(okImg.text, 'Comprovante');
+
+    const bigImg = normalizeMessage({
+      key: { remoteJid: '1203630100@g.us', id: 'img_big', participant: '8613800138000@s.whatsapp.net' },
+      messageTimestamp: 1765280021,
+      message: { imageMessage: { mimetype: 'image/png', fileLength: 7 * 1024 * 1024, directPath: '/v/big' } },
+    } as unknown as WAMessage);
+    assert.equal(bigImg?.media?.skipReason, 'too_large');
+    assert.equal(bigImg?.media?.mediaRef, undefined);
+
+    // Document .xlsx / .docx with generic application/octet-stream normalizes MIME from fileName; > 12 MB or .zip rejected.
+    const xlsxDoc = normalizeMessage({
+      key: { remoteJid: '1203630100@g.us', id: 'doc_xlsx', participant: '8613800138000@s.whatsapp.net' },
+      messageTimestamp: 1765280022,
+      message: {
+        documentMessage: {
+          mimetype: 'application/octet-stream',
+          fileName: 'Custos_Dezembro.xlsx',
+          fileLength: 2_000_000,
+          directPath: '/v/xlsx',
+          mediaKey: new Uint8Array([4, 5]),
+        },
+      },
+    } as unknown as WAMessage);
+    assert.equal(xlsxDoc?.media?.mimeType, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    assert.equal(xlsxDoc?.media?.fileName, 'Custos_Dezembro.xlsx');
+    assert.ok(xlsxDoc?.media?.mediaRef);
+
+    const zipDoc = normalizeMessage({
+      key: { remoteJid: '1203630100@g.us', id: 'doc_zip', participant: '8613800138000@s.whatsapp.net' },
+      messageTimestamp: 1765280023,
+      message: { documentMessage: { mimetype: 'application/zip', fileName: 'backup.zip', fileLength: 1000 } },
+    } as unknown as WAMessage);
+    assert.equal(zipDoc?.media?.skipReason, 'unsupported_format');
+    assert.equal(zipDoc?.media?.mediaRef, undefined);
+
     // Identity helpers & participants
     assert.equal(buildPersonRef('111@lid', '5511999991111@s.whatsapp.net').phone, '5511999991111');
     assert.equal(extractIdentityRefFromLidMapping({ lid: '111@lid', pn: '5511999991111@s.whatsapp.net' })?.phone, '5511999991111');

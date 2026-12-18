@@ -5,13 +5,24 @@ import { GEMINI_MODEL } from '../budget/pricing.ts';
 import type { Config } from '../config.ts';
 import { callPaid } from './paid-call.ts';
 import { classifyInteraction, resolveResponseLang } from '../domain/interaction.ts';
+import { isMediaAttachmentKind } from '../domain/media.ts';
 import { detectLang, estimateTokens, fold, truncate } from '../domain/text.ts';
 import type { InboundCall, InboundMessage, Intent, Lang, StoredMessage, TargetRef, TranscriptStatus } from '../domain/types.ts';
 import { matchesTopic, retrieveContext } from '../memory/retrieval.ts';
 import { extractTerms } from '../memory/search.ts';
 import type { ChatStatus, RequestStatus, Store } from '../memory/store.ts';
-import { audioUnavailableReply, budgetExceededReply, errorReply, introReply, truncatedNotice, unsupportedMediaReply } from '../ops/replies.ts';
+import {
+  audioUnavailableReply,
+  budgetExceededReply,
+  errorReply,
+  introReply,
+  mediaTooLargeReply,
+  mediaUnavailableReply,
+  truncatedNotice,
+  unsupportedMediaReply,
+} from '../ops/replies.ts';
 import { AuthService, type ParticipantChange } from './auth-service.ts';
+import { initialMediaMeta, MediaExtractor, mergeExtractedContext } from './media-extractor.ts';
 import { type Clock, type LlmPort, type Logger, type RespondOutput, type WhatsAppPort } from './ports.ts';
 import { Transcriber } from './transcriber.ts';
 
@@ -28,6 +39,7 @@ export type MessageOutcome =
 export interface RecoveryReport {
   staleReservationsSettled: number;
   staleTranscriptsRequeued: number;
+  staleMediaRequeued: number;
   staleRequestsExpired: number;
 }
 
@@ -46,7 +58,9 @@ type MemoryAction =
   | { mode: 'seen'; ownOnly: boolean };
 
 function isUnsupportedMedia(m: StoredMessage): boolean {
-  return m.kind !== 'text' && m.kind !== 'audio' && !m.text?.trim();
+  if (m.kind === 'text' || m.kind === 'audio') return false;
+  if (m.text?.trim() || m.mediaExtract) return false;
+  return m.kind === 'video' || m.kind === 'other' || m.mediaStatus === 'skipped';
 }
 
 interface PendingForwardBatch {
@@ -78,6 +92,7 @@ export class SinoBridgeEngine {
   readonly memory: MemoryWorker;
   readonly auth: AuthService;
   readonly transcriber: Transcriber;
+  readonly media: MediaExtractor;
   private readonly store: Store;
   private readonly wa: WhatsAppPort;
   private readonly llm: LlmPort;
@@ -119,17 +134,19 @@ export class SinoBridgeEngine {
       },
       isChatActive: (chatId) => this.auth.isChatAuthorized(chatId),
     });
+    this.media = new MediaExtractor(deps);
   }
 
-  /** Startup recovery (single instance): reconciles all orphaned reservations, transcripts, requests, and active groups. */
+  /** Startup recovery (single instance): reconciles all orphaned reservations, transcripts, media, requests, and active groups. */
   recover(): RecoveryReport {
     const now = this.clock.now();
     this.auth.onDisconnect();
     const staleReservationsSettled = this.budget.reconcileStale(now);
     const staleTranscriptsRequeued = this.store.recoverStaleTranscripts(this.config.audio.mode === 'eager' ? 'pending' : 'none');
+    const staleMediaRequeued = this.store.recoverStaleMedia();
     const staleRequestsExpired = this.store.expirePendingRequests(now, 'interrupted_on_restart');
-    this.log.info('engine.recovered', { staleReservationsSettled, staleTranscriptsRequeued, staleRequestsExpired });
-    return { staleReservationsSettled, staleTranscriptsRequeued, staleRequestsExpired };
+    this.log.info('engine.recovered', { staleReservationsSettled, staleTranscriptsRequeued, staleMediaRequeued, staleRequestsExpired });
+    return { staleReservationsSettled, staleTranscriptsRequeued, staleMediaRequeued, staleRequestsExpired };
   }
 
   /** Rejects 1:1, group, and video calls when possible; silently ignores otherwise. */
@@ -192,6 +209,7 @@ export class SinoBridgeEngine {
       await Promise.allSettled([...this.chatChains.values()]);
     }
     await this.transcriber.waitForInFlight();
+    await this.media.waitForInFlight();
     await this.memory.idle();
     return outcomes;
   }
@@ -244,6 +262,7 @@ export class SinoBridgeEngine {
     const text = msg.text?.trim() ? msg.text : null;
     const lang = detectLang(text);
     const transcriptStatus = this.initialTranscriptStatus(msg);
+    const mediaMeta = initialMediaMeta(msg, transcriptStatus);
     const inserted = this.store.insertMessage(
       {
         chatId: msg.chatId,
@@ -259,7 +278,11 @@ export class SinoBridgeEngine {
         isBot: false,
         isForwarded: msg.isForwarded,
         audioSeconds: msg.audio?.seconds ?? null,
-        mediaRef: transcriptStatus === 'skipped' ? null : (msg.audio?.mediaRef ?? null),
+        mediaRef: mediaMeta.mediaRef,
+        mediaMime: mediaMeta.mediaMime,
+        mediaName: mediaMeta.mediaName,
+        mediaBytes: mediaMeta.mediaBytes,
+        mediaStatus: mediaMeta.mediaStatus,
         transcriptStatus,
       },
       now,
@@ -466,8 +489,10 @@ export class SinoBridgeEngine {
     const single = isBatch ? null : this.resolveTarget(msg.chatId, triggerMessage, senderId, targetRef);
     let targets = (isBatch ? batchTargetIds.map(id => this.store.getMessage(id)) : [single])
       .filter((m): m is StoredMessage => !!m && m.chatId === msg.chatId);
-    // A spoken reply has both a quoted message and a new voice request.
-    if (!isBatch && targetRef.kind === 'quoted' && msg.kind === 'audio' && !msg.isForwarded) targets.push(triggerMessage);
+    // A spoken or attached-media reply has both a quoted message and a new request payload.
+    if (!isBatch && targetRef.kind === 'quoted' && (msg.kind === 'audio' || isMediaAttachmentKind(msg.kind)) && !msg.isForwarded) {
+      targets.push(triggerMessage);
+    }
 
     // Ensure target audio(s) are transcribed once (reusing stored transcripts & SHA-256 cache).
     let skippedAudioCount = 0;
@@ -496,6 +521,19 @@ export class SinoBridgeEngine {
       }
     }
 
+    // Extract directly targeted images/documents on demand via gemini-4-neon (1 at a time, SHA-256 cached).
+    const directMedia = await this.media.extractTargets(targets, work, () => this.auth.isChatAuthorized(msg.chatId));
+    targets = directMedia.targets;
+    const extractedIds = [...directMedia.extractedIds];
+    if (directMedia.unauthorized) {
+      return finish('denied', this.unauthorizedReason(), { targetMessageId: targets[0]?.id ?? null });
+    }
+    if (directMedia.budgetDenied) {
+      const responseLang = resolveResponseLang({ ...langInput, requesterProfile: this.store.getProfile(senderId), targetLang: null });
+      await this.maybeSendBudgetNotice(msg.chatId, responseLang, directMedia.budgetDenied, msg.messageId);
+      return finish('denied', directMedia.budgetDenied, { targetMessageId: targets[0]?.id ?? null, responseLang });
+    }
+
     // A voice request is already a prompt target. Use its transcript for lookup and language detection.
     const voice = !msg.isForwarded && targets.find(m => m.id === triggerId)?.transcript;
     const queryText = instruction || voice || '';
@@ -520,7 +558,8 @@ export class SinoBridgeEngine {
       : targets.find(m => m.isBot);
 
     const primaryTarget = targets[0] ?? null;
-    const isSelfInline = targetRef.kind === 'self' && instruction !== '' && primaryTarget?.id === triggerMessage.id;
+    const isSelfInline =
+      targetRef.kind === 'self' && instruction !== '' && primaryTarget?.id === triggerMessage.id && triggerMessage.kind === 'text';
     const targetLang = isSelfInline
       ? detectLang(instruction)
       : primaryTarget
@@ -534,7 +573,21 @@ export class SinoBridgeEngine {
       targetMessageId: primaryTarget?.id ?? null,
     };
 
-    // Short-circuit captionless unsupported media without instruction (0 tokens, no memory activation).
+    // Short-circuit oversized or unsupported media without calling Gemini (0 tokens, no memory activation).
+    if (
+      directMedia.tooLargeMaxMb !== null &&
+      targets.length > 0 &&
+      targets.every((t) => isMediaAttachmentKind(t.kind) && t.mediaStatus === 'skipped')
+    ) {
+      return this.finishWithReply({
+        ...reply,
+        text: mediaTooLargeReply(responseLang, directMedia.tooLargeMaxMb),
+        reason: 'media_too_large',
+        sources: targets.map((t) => t.id),
+        costMicros: work.costMicros,
+      });
+    }
+
     if (queryText === '' && targets.length > 0 && targets.every(isUnsupportedMedia)) {
       return this.finishWithReply({
         ...reply,
@@ -542,6 +595,20 @@ export class SinoBridgeEngine {
         reason: 'unsupported_media',
         sources: targets.map((t) => t.id),
         costMicros: work.costMicros,
+      });
+    }
+
+    if (
+      targets.length > 0 &&
+      directMedia.failedCount > 0 &&
+      targets.every((t) => isMediaAttachmentKind(t.kind) && !t.mediaExtract)
+    ) {
+      const sent = await this.sendAndStoreReply(msg.chatId, mediaUnavailableReply(responseLang), msg.messageId);
+      if (sent.status === 'unauthorized') return finish('denied', this.unauthorizedReason(), { targetMessageId: primaryTarget?.id ?? null, responseLang });
+      return finish('failed', 'media_extract_failed', {
+        targetMessageId: primaryTarget?.id ?? null,
+        responseLang,
+        responseMessageId: sent.status === 'sent' ? sent.id : null,
       });
     }
 
@@ -619,6 +686,40 @@ export class SinoBridgeEngine {
       triggerMessage, intent, targets, priorReply, notes, terms, expandedTerms, readable,
       ice: privateIce && this.config.iceId ? { id: this.config.iceId, groups, named: named.map(g => g.id) } : undefined,
     });
+
+    // Contextual media selection & extraction for unquoted questions (max 3 files, strictly ICE-isolated).
+    if (!msg.quoted && !msg.isForwarded && intent !== 'translate' && queryText !== '' && !targets.some((t) => isMediaAttachmentKind(t.kind))) {
+      const contextual = await this.media.selectAndExtractContextual({
+        requestId,
+        chatId: msg.chatId,
+        triggerId,
+        query: queryText,
+        context: ctx.messages,
+        groupNames: Object.fromEntries(groups),
+        candidateChatIds: privateIce ? [msg.chatId, ...groups.keys()] : [msg.chatId],
+        iceAudience: privateIce && this.config.iceId ? { chatId: msg.chatId, iceId: this.config.iceId } : undefined,
+        readable,
+        formatSender: (m) => {
+          const cm = this.auth.contextMessage(m);
+          return cm.senderName || (cm.isBot ? this.config.botName : cm.senderId);
+        },
+        authorizedForIds: (ids) =>
+          privateIce ? this.auth.canUseIceSources(msg.chatId, groups, ids) : this.auth.isChatAuthorized(msg.chatId),
+        work,
+      });
+      if (contextual.status === 'unauthorized') {
+        return finish('denied', this.unauthorizedReason(), { targetMessageId: primaryTarget?.id ?? null, responseLang });
+      }
+      if (contextual.status === 'budget_denied' && contextual.budgetReason) {
+        await this.maybeSendBudgetNotice(msg.chatId, responseLang, contextual.budgetReason, msg.messageId);
+        return finish('denied', contextual.budgetReason, { targetMessageId: primaryTarget?.id ?? null, responseLang });
+      }
+      if (contextual.updatedMessages.length > 0) {
+        mergeExtractedContext(ctx, contextual.updatedMessages, groups);
+        for (const id of contextual.extractedIds) extractedIds.push(id);
+      }
+    }
+
     const evidenceAuthorized = privateIce
       ? () => this.auth.canUseIceSources(msg.chatId, groups, ctx.sourceIds)
       : () => this.auth.isChatAuthorized(msg.chatId);
@@ -702,10 +803,15 @@ export class SinoBridgeEngine {
 
     if (!finalOut) return finish('failed', 'exhausted_attempts', { targetMessageId: primaryTarget?.id ?? null, responseLang });
 
-    const extraMemoryIds =
-      targetRef.kind === 'quoted' && single && !single.isBot && !notes.some((n) => n.sources.includes(single.id))
-        ? [single.id]
-        : [];
+    const extraMemoryIds: number[] = [];
+    if (targetRef.kind === 'quoted' && single && !single.isBot && !notes.some((n) => n.sources.includes(single.id))) {
+      extraMemoryIds.push(single.id);
+    }
+    for (const id of extractedIds) {
+      if (!extraMemoryIds.includes(id) && this.store.getMessage(id)?.chatId === msg.chatId && !notes.some((n) => n.sources.includes(id))) {
+        extraMemoryIds.push(id);
+      }
+    }
     const memoryAction: MemoryAction | undefined = checkMemory
       ? finalOut.shouldConsolidate
         ? { mode: 'activate', scope: memoryScope!, extraIds: extraMemoryIds }

@@ -4,7 +4,7 @@ import type { Db } from './database.ts';
 import { transaction } from './database.ts';
 import { toIndexText } from './search.ts';
 import { phoneJid, refIds } from '../domain/identity.ts';
-import type { ChatType, DetectedLang, Intent, MessageKind, PersonRef, StoredMessage, TranscriptStatus } from '../domain/types.ts';
+import type { ChatType, DetectedLang, Intent, MediaStatus, MessageKind, PersonRef, StoredMessage, TranscriptStatus } from '../domain/types.ts';
 
 export type ChatStatus = 'unknown' | 'active' | 'suspended' | 'pending_leave' | 'unauthorized' | 'left';
 
@@ -19,7 +19,15 @@ export interface ChatRow {
   memoryScope: string | null;
 }
 
-type NewMessage = Omit<StoredMessage, 'id' | 'transcript' | 'transcriptLang' | 'transcriptAttempts'>;
+type NewMessage = Omit<
+  StoredMessage,
+  'id' | 'transcript' | 'transcriptLang' | 'transcriptAttempts' | 'mediaMime' | 'mediaName' | 'mediaBytes' | 'mediaStatus' | 'mediaExtract'
+> & {
+  mediaMime?: string | null;
+  mediaName?: string | null;
+  mediaBytes?: number | null;
+  mediaStatus?: MediaStatus;
+};
 
 export type RequestStatus = 'pending' | 'done' | 'denied' | 'failed' | 'expired';
 
@@ -52,6 +60,11 @@ function toMessage(r: Row): StoredMessage {
     isForwarded: Number(r['is_forwarded']) === 1,
     audioSeconds: n(r['audio_seconds']),
     mediaRef: s(r['media_ref']),
+    mediaMime: s(r['media_mime']),
+    mediaName: s(r['media_name']),
+    mediaBytes: n(r['media_bytes']),
+    mediaStatus: (s(r['media_status']) ?? 'none') as MediaStatus,
+    mediaExtract: s(r['media_extract']),
     transcript: s(r['transcript']),
     transcriptLang: s(r['transcript_lang']) as DetectedLang | null,
     transcriptStatus: String(r['transcript_status']) as TranscriptStatus,
@@ -142,12 +155,12 @@ export class Store {
       SELECT ?, id FROM (
         SELECT id FROM (
           SELECT id FROM messages WHERE chat_id=? AND is_bot=0 AND (?=0 OR is_forwarded=0) AND id>?
-            AND (text IS NOT NULL OR transcript IS NOT NULL) ORDER BY id DESC LIMIT ?
+            AND (text IS NOT NULL OR transcript IS NOT NULL OR media_extract IS NOT NULL) ORDER BY id DESC LIMIT ?
         )
         UNION
         SELECT id FROM messages WHERE chat_id=? AND is_bot=0 AND (?=0 OR is_forwarded=0)
           AND id IN (SELECT value FROM json_each(?))
-          AND (text IS NOT NULL OR transcript IS NOT NULL)
+          AND (text IS NOT NULL OR transcript IS NOT NULL OR media_extract IS NOT NULL)
       ) ORDER BY id`,
       scope, chatId, ownOnly, through, firstUse ? recent : -1, chatId, ownOnly, JSON.stringify(include));
     this.run(`UPDATE chats SET memory_scope=?,memory_through=(SELECT COALESCE(MAX(id),0) FROM messages WHERE chat_id=?)
@@ -296,19 +309,22 @@ export class Store {
   /** Inserts a message; duplicates (same chat + WhatsApp id) are ignored. */
   insertMessage(m: NewMessage, now: number): { id: number; inserted: boolean } {
     return transaction(this.db, () => {
+      const mediaStatus: MediaStatus = m.mediaStatus ?? 'none';
       const r = this.run(
         `INSERT OR IGNORE INTO messages (chat_id, wa_id, sender_id, sender_name, ts, kind, text, lang, quoted_wa_id, quoted_text,
-           is_bot, is_forwarded, audio_seconds, media_ref, transcript_status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           is_bot, is_forwarded, audio_seconds, media_ref, media_mime, media_name, media_bytes, media_status, transcript_status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         m.chatId, m.waId, m.senderId, m.senderName, m.timestamp, m.kind, m.text, m.lang, m.quotedWaId, m.quotedText,
-        m.isBot ? 1 : 0, m.isForwarded ? 1 : 0, m.audioSeconds, m.mediaRef, m.transcriptStatus, now,
+        m.isBot ? 1 : 0, m.isForwarded ? 1 : 0, m.audioSeconds, m.mediaRef,
+        m.mediaMime ?? null, m.mediaName ?? null, m.mediaBytes ?? null, mediaStatus, m.transcriptStatus, now,
       );
       if (r.changes === 0) {
         const existing = this.get('SELECT id FROM messages WHERE chat_id = ? AND wa_id = ?', m.chatId, m.waId);
         return { id: Number(existing?.['id']), inserted: false };
       }
       const id = r.lastInsertRowid;
-      if (!m.isBot && m.text?.trim()) this.reindex(id);
+      const indexableMedia = (m.kind === 'image' || m.kind === 'document') && mediaStatus !== 'skipped' && m.mediaRef !== null;
+      if (!m.isBot && (m.text?.trim() || m.mediaName?.trim() || indexableMedia)) this.reindex(id);
       return { id, inserted: true };
     });
   }
@@ -331,9 +347,10 @@ export class Store {
       chatId, beforeId, audience ?? null, audience ?? null, limit).map(toMessage).reverse();
   }
 
-  /** The message a lone mention most likely refers to: last non-bot message with text or audio. */
+  /** The message a lone mention most likely refers to: last non-bot message with text, audio, or eligible image/document. */
   findPreviousRelevant(chatId: string, beforeId: number, excludeSenderId: string): StoredMessage | null {
-    const eligible = "(kind = 'audio' OR (text IS NOT NULL AND trim(text) <> ''))";
+    const eligible =
+      "(kind = 'audio' OR (kind IN ('image', 'document') AND (media_status = 'done' OR (COALESCE(media_status, 'none') = 'none' AND media_ref IS NOT NULL))) OR (text IS NOT NULL AND trim(text) <> ''))";
     const r =
       this.get(
         `SELECT * FROM messages WHERE chat_id = ? AND id < ? AND is_bot = 0 AND ${eligible} AND sender_id <> ? ORDER BY ts DESC, id DESC LIMIT 1`,
@@ -371,18 +388,139 @@ export class Store {
     ).map(toMessage);
   }
 
-  /** Rebuilds the FTS entry of a message from its sender name, media kind, original text and transcript. */
+  /** Rebuilds the FTS entry of a message from its sender name, media metadata, original text, transcript, and extract. */
   private reindex(id: number): void {
     this.run('DELETE FROM message_fts WHERE rowid = ?', id);
-    const r = this.get('SELECT sender_name, kind, text, transcript, is_bot FROM messages WHERE id = ?', id);
+    const r = this.get(
+      'SELECT sender_name, kind, text, transcript, media_name, media_mime, media_status, media_ref, media_extract, is_bot FROM messages WHERE id = ?',
+      id,
+    );
     if (!r || Number(r['is_bot']) === 1) return;
+    const kind = String(r['kind']);
     const text = s(r['text']);
     const transcript = s(r['transcript']);
-    // Only index messages that have searchable text or transcript content.
-    if (!text?.trim() && !transcript?.trim()) return;
-    const kindMarker = String(r['kind']) === 'audio' ? 'audio voz 语音' : null;
-    const body = [s(r['sender_name']), kindMarker, text, transcript].filter(Boolean).join('\n');
+    const mediaName = s(r['media_name']);
+    const mediaMime = s(r['media_mime']);
+    const mediaStatus = s(r['media_status']) ?? 'none';
+    const mediaExtract = s(r['media_extract']);
+    const hasSearchableMedia =
+      (kind === 'image' || kind === 'document') &&
+      mediaStatus !== 'skipped' &&
+      (mediaStatus === 'done' || r['media_ref'] !== null);
+    if (!text?.trim() && !transcript?.trim() && !mediaName?.trim() && !mediaExtract?.trim() && !hasSearchableMedia) return;
+
+    let kindMarker: string | null = null;
+    if (kind === 'audio') {
+      kindMarker = 'audio voz 语音';
+    } else if (kind === 'image' && hasSearchableMedia) {
+      kindMarker = 'imagem foto print captura image 图片 照片 截图';
+    } else if (kind === 'document' && hasSearchableMedia) {
+      const base = 'documento arquivo anexo document file 文件 文档';
+      if (mediaMime === 'application/pdf') kindMarker = `${base} pdf`;
+      else if (mediaMime === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet') kindMarker = `${base} xlsx excel planilha tabela 表格`;
+      else if (mediaMime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') kindMarker = `${base} docx word`;
+      else if (mediaMime === 'text/csv') kindMarker = `${base} csv planilha tabela 表格`;
+      else if (mediaMime === 'text/plain') kindMarker = `${base} txt texto`;
+      else kindMarker = base;
+    }
+
+    const cleanName = mediaName ? `${mediaName} ${mediaName.replace(/[_\-.]+/g, ' ')}` : null;
+    const body = [s(r['sender_name']), kindMarker, cleanName, text, transcript, mediaExtract].filter(Boolean).join('\n');
     this.run('INSERT INTO message_fts (rowid, body) VALUES (?, ?)', id, toIndexText(body));
+  }
+
+  // ---------------------------------------------------------------- media (images & documents)
+  /** Atomically claims an eligible unopened image/document for on-demand extraction. */
+  claimMedia(id: number): StoredMessage | null {
+    const row = this.get(
+      `UPDATE messages SET media_status = 'processing'
+       WHERE id = ? AND kind IN ('image', 'document')
+         AND COALESCE(media_status, 'none') = 'none' AND media_ref IS NOT NULL
+       RETURNING *`,
+      id,
+    );
+    return row ? toMessage(row) : null;
+  }
+
+  /** Releases a claimed media item back to `none` (preserving `media_ref` for retry). */
+  releaseMedia(id: number, status: MediaStatus = 'none'): void {
+    this.run("UPDATE messages SET media_status = ? WHERE id = ? AND media_status = 'processing'", status, id);
+  }
+
+  /** Looks up an already-extracted result for an identical file SHA-256 hash. */
+  findMediaExtractByHash(sha256: string): { extract: string; model: string } | null {
+    const r = this.get(
+      `SELECT media_extract, media_model FROM messages
+       WHERE media_sha256 = ? AND media_status = 'done' AND media_extract IS NOT NULL
+       ORDER BY id DESC LIMIT 1`,
+      sha256,
+    );
+    if (!r) return null;
+    return { extract: String(r['media_extract']), model: s(r['media_model']) ?? 'reused' };
+  }
+
+  /** Saves structured extraction without overwriting caption (`text`), clears `media_ref`, and reindexes FTS. */
+  completeMediaExtract(id: number, extract: string, model: string, sha256: string, actualBytes?: number): void {
+    transaction(this.db, () => {
+      this.run(
+        `UPDATE messages
+         SET media_extract = ?, media_model = ?, media_sha256 = ?,
+             media_bytes = COALESCE(?, media_bytes),
+             media_status = 'done', media_ref = NULL
+         WHERE id = ?`,
+        extract, model, sha256, actualBytes ?? null, id,
+      );
+      this.reindex(id);
+    });
+  }
+
+  /** Marks media extraction failed; clears `media_ref` ONLY on permanent failure. */
+  failMedia(id: number, permanent: boolean): StoredMessage | null {
+    const row = this.get(
+      `UPDATE messages
+       SET media_status = ?, media_ref = CASE WHEN ? = 1 THEN NULL ELSE media_ref END
+       WHERE id = ? RETURNING *`,
+      permanent ? 'failed' : 'none', permanent ? 1 : 0, id,
+    );
+    return row ? toMessage(row) : null;
+  }
+
+  /** Permanently skips an unsupported or oversized file and drops `media_ref`. */
+  skipMedia(id: number, actualBytes?: number): void {
+    this.run(
+      `UPDATE messages
+       SET media_status = 'skipped', media_ref = NULL, media_bytes = COALESCE(?, media_bytes)
+       WHERE id = ?`,
+      actualBytes ?? null, id,
+    );
+  }
+
+  /** Startup recovery: resets interrupted in-flight media extractions without losing `media_ref`. */
+  recoverStaleMedia(): number {
+    return this.run(
+      `UPDATE messages
+       SET media_status = CASE WHEN media_ref IS NULL THEN 'failed' ELSE 'none' END
+       WHERE media_status = 'processing'`,
+    ).changes;
+  }
+
+  /** Returns recent eligible unopened images/documents for contextual selection (respecting optional ICE audience). */
+  recentPendingMedia(chatIds: readonly string[], beforeId: number, limit: number, audience?: { chatId: string; iceId: string }): StoredMessage[] {
+    if (limit <= 0 || chatIds.length === 0) return [];
+    const localChatId = audience?.chatId ?? null;
+    const iceId = audience?.iceId ?? null;
+    return this.all(
+      `SELECT * FROM messages
+       WHERE chat_id IN (SELECT value FROM json_each(?))
+         AND id < ?
+         AND is_bot = 0
+         AND kind IN ('image', 'document')
+         AND COALESCE(media_status, 'none') = 'none'
+         AND media_ref IS NOT NULL
+         AND (? IS NULL OR chat_id = ? OR ice_audience = ?)
+       ORDER BY ts DESC, id DESC LIMIT ?`,
+      JSON.stringify(chatIds), beforeId, iceId, localChatId, iceId, limit,
+    ).map(toMessage);
   }
 
   // ---------------------------------------------------------------- transcripts

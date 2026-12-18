@@ -3,7 +3,10 @@ import type { Clock, Logger } from '../app/ports.ts';
 import { systemClock } from '../app/ports.ts';
 
 const LEVEL_RANK: Record<LogLevel, number> = { debug: 10, info: 20, warn: 30, error: 40 };
-const CONTENT_KEYS = new Set(['text', 'transcript', 'instruction', 'reply', 'quotedText']);
+const CONTENT_KEYS = new Set([
+  'text', 'transcript', 'instruction', 'reply', 'quotedText',
+  'extract', 'mediaExtract', 'fileName', 'mediaName', 'caption',
+]);
 
 export interface LoggerOptions {
   level: LogLevel;

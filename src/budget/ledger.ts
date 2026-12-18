@@ -4,18 +4,27 @@ import { costMicros, priceFor, PRICING, usdToMicros, type PriceTable, type Token
 
 const billingDate = new Intl.DateTimeFormat('sv-SE', { timeZone: 'America/Los_Angeles', dateStyle: 'short' });
 
+export const DEFAULT_MONTHLY_BUDGET_USD = 100;
+
 export type BudgetDenyReason = 'monthly_limit';
 
 export interface BudgetSnapshot {
   month: string;
   monthSpentMicros: number;
+  /** Monthly ceiling in micro-dollars (0 means tracking only, no blocking). */
   monthlyLimitMicros: number;
-  monthlyRemainingMicros: number;
+  /** Remaining allowance in micro-dollars, or null when unlimited (`monthlyLimitMicros === 0`). */
+  monthlyRemainingMicros: number | null;
   activeReservations: number;
 }
 
+export interface BudgetLedgerOptions {
+  pricing?: PriceTable;
+  monthlyBudgetUsd?: number;
+}
+
 export interface ReserveInput {
-  task: 'transcribe' | 'expand' | 'respond' | 'consolidate';
+  task: 'transcribe' | 'expand' | 'respond' | 'consolidate' | 'extract_media' | 'select_media';
   model: string;
   passive: boolean;
   /**
@@ -37,9 +46,18 @@ type ReserveResult =
 export class BudgetLedger {
   readonly db: DatabaseSync;
   private readonly pricing: PriceTable;
+  private readonly monthlyLimitMicros: number;
 
-  constructor(file: string, pricing: PriceTable = PRICING) {
-    this.pricing = pricing;
+  constructor(file: string, pricingOrOpts: PriceTable | BudgetLedgerOptions = PRICING) {
+    const isOpts =
+      typeof pricingOrOpts === 'object' &&
+      pricingOrOpts !== null &&
+      ('pricing' in pricingOrOpts || 'monthlyBudgetUsd' in pricingOrOpts) &&
+      !Object.values(pricingOrOpts).some((v) => typeof v === 'object' && v !== null && 'inputPerMTok' in v);
+    const opts = isOpts ? (pricingOrOpts as BudgetLedgerOptions) : { pricing: pricingOrOpts as PriceTable };
+    this.pricing = opts.pricing ?? PRICING;
+    const budgetUsd = opts.monthlyBudgetUsd ?? DEFAULT_MONTHLY_BUDGET_USD;
+    this.monthlyLimitMicros = budgetUsd > 0 ? usdToMicros(budgetUsd) : 0;
     this.db = new DatabaseSync(file);
     // Hold the file lock until shutdown so recovery cannot settle another process's work.
     try {
@@ -94,9 +112,14 @@ export class BudgetLedger {
         COUNT(*) FILTER (WHERE status = 'reserved') AS active
       FROM budget_ledger WHERE month = ? AND status <> 'released'`).get(month)!;
     const monthSpentMicros = Number(row.spent);
-    const monthlyLimitMicros = usdToMicros(10);
-    return { month, monthSpentMicros, monthlyLimitMicros, activeReservations: Number(row.active),
-      monthlyRemainingMicros: Math.max(0, monthlyLimitMicros - monthSpentMicros) };
+    const monthlyLimitMicros = this.monthlyLimitMicros;
+    return {
+      month,
+      monthSpentMicros,
+      monthlyLimitMicros,
+      activeReservations: Number(row.active),
+      monthlyRemainingMicros: monthlyLimitMicros > 0 ? Math.max(0, monthlyLimitMicros - monthSpentMicros) : null,
+    };
   }
 
   /** Atomically checks caps and records a preventive reservation before an API call. */
@@ -108,7 +131,11 @@ export class BudgetLedger {
 
     return transaction(this.db, () => {
       const snap = this.snapshotFor(month);
-      if (!input.continuation && (!snap.monthlyRemainingMicros || reservedMicros > snap.monthlyRemainingMicros)) {
+      if (
+        !input.continuation &&
+        snap.monthlyLimitMicros > 0 &&
+        ((snap.monthlyRemainingMicros ?? 0) === 0 || reservedMicros > (snap.monthlyRemainingMicros ?? 0))
+      ) {
         return { ok: false, reason: 'monthly_limit' };
       }
 

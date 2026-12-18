@@ -2,7 +2,7 @@ import type { Lang } from '../domain/types.ts';
 
 export function introReply(botName: string): string {
   return [
-    `Olá! Sou o ${botName}, intérprete bilíngue (português ⇄ chinês) para texto e áudio.`,
+    `Olá! Sou o ${botName}, intérprete bilíngue (português ⇄ chinês) para texto, áudio, imagens e documentos.`,
     `• *@${botName}* — explica a última mensagem ou a mensagem respondida no contexto do grupo`,
     `• *<texto> @${botName} t* ou *@${botName} t* — traduz direto (o texto escrito, a mensagem respondida ou a última mensagem)`,
     `• *@${botName} <pergunta>* — tira dúvidas (ou responda a uma mensagem minha para continuar)`,
@@ -27,8 +27,20 @@ export function audioUnavailableReply(lang: Lang, reason: 'too_long' | 'disabled
 
 export function unsupportedMediaReply(lang: Lang): string {
   return lang === 'zh'
-    ? '目前仅支持解读文字和语音消息，暂不支持图片、视频或文件。'
-    : 'Interpreto apenas mensagens de texto e áudio; não leio imagens, vídeos ou arquivos.';
+    ? '目前支持文字、语音、图片（JPG/PNG/WEBP，最大 6 MB）及文档（PDF、XLSX、DOCX、CSV、TXT，最大 12 MB），暂不支持视频或其他格式。'
+    : 'Interpreto texto, áudio, imagens (JPG/PNG/WEBP até 6 MB) e documentos (PDF, XLSX, DOCX, CSV e TXT até 12 MB); não leio vídeos ou outros formatos.';
+}
+
+export function mediaTooLargeReply(lang: Lang, maxMb: number): string {
+  return lang === 'zh'
+    ? `该文件超过 ${maxMb} MB 上限，无法读取。`
+    : `Esse arquivo ultrapassa o limite de ${maxMb} MB e não pôde ser aberto.`;
+}
+
+export function mediaUnavailableReply(lang: Lang): string {
+  return lang === 'zh'
+    ? '无法获取或读取该文件（可能已过期、损坏或暂时不可用）。'
+    : 'Não consegui abrir ou ler esse arquivo (pode ter expirado, estar corrompido ou indisponível no momento).';
 }
 
 export function errorReply(lang: Lang): string {

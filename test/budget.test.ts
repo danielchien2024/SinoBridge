@@ -5,7 +5,7 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { BudgetLedger } from '../src/budget/ledger.ts';
-import { costMicros, GEMINI_MODEL, priceFor, PRICING, UnknownModelPriceError, usdToMicros } from '../src/budget/pricing.ts';
+import { costMicros, GEMINI_MEDIA_MODEL, GEMINI_MODEL, priceFor, PRICING, UnknownModelPriceError, usdToMicros } from '../src/budget/pricing.ts';
 
 const unitPrices = {
   'unit-model': { inputPerMTok: 1.0, outputPerMTok: 1.0 },
@@ -18,6 +18,10 @@ describe('budget ledger', () => {
       costMicros(priceFor(PRICING, GEMINI_MODEL), { inputTokens: 1000, audioInputTokens: 600, outputTokens: 100, thoughtsTokens: 75 }),
       1500 + 750,
     );
+    assert.equal(
+      costMicros(priceFor(PRICING, GEMINI_MEDIA_MODEL), { inputTokens: 1_000_000, outputTokens: 1_000_000 }),
+      3_000_000 + 15_000_000,
+    );
 
     const ledger = new BudgetLedger(':memory:', unitPrices);
     for (const model of ['unpriced-model', 'constructor']) {
@@ -29,7 +33,7 @@ describe('budget ledger', () => {
   });
 
   it('admits the first estimate atomically, keeps admitted work running and resets next month', () => {
-    const ledger = new BudgetLedger(':memory:', unitPrices);
+    const ledger = new BudgetLedger(':memory:', { pricing: unitPrices, monthlyBudgetUsd: 10 });
     const now = Date.UTC(2026, 11, 10);
     const reserve = (usd: number, continuation = false, ts = now) => ledger.reserve({
       task: 'respond', model: 'unit-model', passive: false, now: ts, continuation,
@@ -139,5 +143,25 @@ describe('budget ledger', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('defaults to US$ 100 monthly budget and allows MONTHLY_BUDGET_USD=0 to track without blocking', () => {
+    const now = Date.UTC(2026, 11, 18);
+    const defLedger = new BudgetLedger(':memory:', unitPrices);
+    assert.equal(defLedger.snapshot(now).monthlyLimitMicros, usdToMicros(100));
+    assert.equal(defLedger.snapshot(now).monthlyRemainingMicros, usdToMicros(100));
+    assert.equal(defLedger.reserve({ task: 'extract_media', model: 'unit-model', passive: false, estimate: { inputTokens: 90_000_000, outputTokens: 0 }, now }).ok, true);
+    assert.equal(defLedger.reserve({ task: 'select_media', model: 'unit-model', passive: false, estimate: { inputTokens: 15_000_000, outputTokens: 0 }, now }).ok, false);
+    defLedger.close();
+
+    const unlimited = new BudgetLedger(':memory:', { pricing: unitPrices, monthlyBudgetUsd: 0 });
+    assert.equal(unlimited.snapshot(now).monthlyLimitMicros, 0);
+    assert.equal(unlimited.snapshot(now).monthlyRemainingMicros, null);
+    const big = unlimited.reserve({ task: 'extract_media', model: 'unit-model', passive: false, estimate: { inputTokens: 250_000_000, outputTokens: 0 }, now });
+    assert.equal(big.ok, true);
+    if (big.ok) unlimited.settle(big.id, 'unit-model', { inputTokens: 250_000_000, outputTokens: 0 }, now + 10);
+    assert.equal(unlimited.snapshot(now).monthSpentMicros, usdToMicros(250));
+    assert.equal(unlimited.reserve({ task: 'respond', model: 'unit-model', passive: false, estimate: { inputTokens: 50_000_000, outputTokens: 0 }, now }).ok, true);
+    unlimited.close();
   });
 });

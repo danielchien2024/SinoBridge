@@ -1,6 +1,6 @@
 # SinoBridge
 
-O **ICEstente** interpreta conversas em português brasileiro e chinês simplificado no WhatsApp. Traduz, explica nuances, transcreve áudios e acompanha decisões, prazos e relações de trabalho. O nome visível é configurável.
+O **ICEstente** interpreta conversas em português brasileiro e chinês simplificado no WhatsApp. Traduz, explica nuances, transcreve áudios, lê imagens e documentos sob demanda e acompanha decisões, prazos e relações de trabalho. O nome visível é configurável.
 
 ## Como usar
 
@@ -31,8 +31,8 @@ Crie `.env` a partir de [`.env.example`](.env.example) somente na primeira insta
 
 - `AUTHORIZED_NUMBERS` aceita telefones com DDI ou LIDs separados por vírgulas. Confira os identificadores reconhecidos pelo WhatsApp. Uma lista vazia impede o atendimento e pode provocar saídas de grupos.
 - `ICE_ID` identifica uma única conta estável dessa lista. Vazio desativa a memória pessoal e as consultas entre grupos.
-- `GEMINI_API_KEY` habilita os recursos de IA. `TIMEZONE` define o horário das mensagens e das notas. `DM_DEFAULT_LANG` define o idioma de referência no privado (`pt` ou `zh`).
-- `AUDIO_TRANSCRIPTION` aceita `eager` para transcrever ao receber, `lazy` sob demanda ou `off`. O limite padrão é 600 segundos. `FORWARD_BATCH_WINDOW_MS` agrupa encaminhamentos por 2,5 segundos por padrão. Zero desativa o agrupamento temporal.
+- `GEMINI_API_KEY` habilita os recursos de IA. `MONTHLY_BUDGET_USD` define o teto mensal em dólares (padrão `100`; `0` registra gastos sem bloquear). `TIMEZONE` define o horário das mensagens e das notas. `DM_DEFAULT_LANG` define o idioma de referência no privado (`pt` ou `zh`).
+- `AUDIO_TRANSCRIPTION` aceita `eager` para transcrever ao receber, `lazy` sob demanda ou `off`. O limite padrão é 600 segundos. Imagens (`jpeg`, `png`, `webp` até 6 MB) e documentos (`.pdf`, `.xlsx`, `.docx`, `.csv`, `.txt` até 12 MB) são lidos sob demanda (0 download passivo na chegada). `FORWARD_BATCH_WINDOW_MS` agrupa encaminhamentos por 2,5 segundos por padrão. Zero desativa o agrupamento temporal.
 
 ## Hospedagem contínua
 
@@ -44,7 +44,7 @@ Use um número dedicado e informe os participantes sobre o armazenamento e o pro
 
 1. Antes de conectar, confira `UNAUTHORIZED_GROUP_ACTION` e `REJECT_CALLS`. Por padrão o bot sai de grupos sem autorizador após reconfirmação e tenta recusar chamadas.
 2. Com autorização para operação real, use `npm run start:shadow`. No primeiro acesso, leia o QR do terminal com o WhatsApp ou configure `WA_PAIRING_NUMBER` para parear por código. Proteja o QR e o código como credenciais.
-3. Confira `shadowMode=true` em `startup.ready` e `wa.connected`. **A sombra suprime o envio de mensagens. Conexão, saídas de grupos, recusa de chamadas, gravações e custos continuam reais.** O limite mensal de US$ 10 controla novas admissões. Trabalhos já admitidos podem elevar o gasto acima desse valor.
+3. Confira `shadowMode=true` em `startup.ready` e `wa.connected`. **A sombra suprime o envio de mensagens. Conexão, saídas de grupos, recusa de chamadas, gravações e custos continuam reais.** O limite mensal configurado em `MONTHLY_BUDGET_USD` (padrão US$ 100; `0` registra sem bloquear) controla novas admissões. Trabalhos já admitidos podem elevar o gasto acima desse valor.
 4. `npm start` respeita `WA_SHADOW_MODE`, cujo padrão é `true`. Use `false` somente quando o envio estiver aprovado. Encerre com Ctrl+C antes de reiniciar. Execute uma instância por diretório de dados.
 
 Os logs JSON omitem o conteúdo por padrão. Para inspeção local autorizada, `LOG_MESSAGE_CONTENT=true` inclui textos, respostas e transcrições. Desative após o teste. A opção `--reset-session` apaga o pareamento salvo e exige nova autenticação. Reserve-a para recuperação de uma sessão inválida.

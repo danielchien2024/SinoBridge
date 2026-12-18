@@ -5,6 +5,7 @@ export type DetectedLang = Lang | 'und';
 export type ChatType = 'group' | 'direct';
 export type MessageKind = 'text' | 'audio' | 'image' | 'video' | 'document' | 'sticker' | 'other';
 export type TranscriptStatus = 'none' | 'pending' | 'processing' | 'done' | 'failed' | 'skipped';
+export type MediaStatus = 'none' | 'processing' | 'done' | 'failed' | 'skipped';
 
 /** A person as reported by the transport. `jid` may be a phone JID or a LID. */
 export interface PersonRef {
@@ -20,6 +21,16 @@ export interface AudioInfo {
   mimeType: string;
   /** Opaque, transport-specific reference used to download the media later. */
   mediaRef: string;
+}
+
+export interface MediaInfo {
+  mimeType: string;
+  fileName?: string;
+  fileBytes?: number;
+  /** Opaque, transport-specific pointer used for on-demand download (never raw file bytes). */
+  mediaRef?: string;
+  /** Deterministic rejection at ingestion (no download performed). */
+  skipReason?: 'too_large' | 'unsupported_format';
 }
 
 export interface QuotedRef {
@@ -42,6 +53,7 @@ export interface InboundMessage {
   /** Body text or media caption. */
   text?: string;
   audio?: AudioInfo;
+  media?: MediaInfo;
   quoted?: QuotedRef;
   /** JIDs mentioned in the message. */
   mentions: string[];
@@ -76,6 +88,11 @@ export interface StoredMessage {
   isForwarded: boolean;
   audioSeconds: number | null;
   mediaRef: string | null;
+  mediaMime: string | null;
+  mediaName: string | null;
+  mediaBytes: number | null;
+  mediaStatus: MediaStatus;
+  mediaExtract: string | null;
   transcript: string | null;
   transcriptLang: DetectedLang | null;
   transcriptStatus: TranscriptStatus;

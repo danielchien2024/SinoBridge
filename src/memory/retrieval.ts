@@ -24,7 +24,7 @@ export function matchesTopic(text: string, terms: readonly string[]): boolean {
 }
 
 function body(message: StoredMessage): string {
-  return message.transcript ?? message.text ?? '';
+  return [message.mediaName, message.text, message.transcript, message.mediaExtract].filter(Boolean).join(' ');
 }
 
 /** Keep the evidence for each note even when the original itself does not need to be quoted. */

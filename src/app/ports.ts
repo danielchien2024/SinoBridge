@@ -28,6 +28,8 @@ export interface WhatsAppPort {
   leaveGroup(chatId: string): Promise<void>;
   /** Downloads an audio payload into memory (never requires persistent media files on disk). */
   downloadAudio(mediaRef: string): Promise<{ bytes: Uint8Array; mimeType: string } | null>;
+  /** Downloads an image or document payload into memory on demand (never persisted on disk). */
+  downloadMedia(mediaRef: string): Promise<{ bytes: Uint8Array; mimeType: string } | null>;
   sendMessage(chatId: string, text: string, opts?: { replyToWaId?: string }): Promise<{ waId: string; suppressed?: boolean }>;
   /** Attempts to reject an incoming call; returns false if unsupported or impossible. */
   rejectCall(callId: string, fromJid: string): Promise<boolean>;
@@ -43,6 +45,53 @@ export interface TranscribeInput {
 export interface TranscribeOutput {
   text: string;
   lang: DetectedLang;
+  usage: TokenUsage;
+}
+
+export interface ExtractMediaInput {
+  kind: 'image' | 'document';
+  mimeType: string;
+  fileName: string | null;
+  caption: string | null;
+  /** Raw bytes for native `inlineData` formats (images, .pdf, .xlsx, .docx). */
+  data?: Uint8Array;
+  /** Decoded UTF-8 text for .csv/.txt files (mutually exclusive with `data`). */
+  textContent?: string;
+  textTruncated?: boolean;
+  textStats?: { keptLines: number; totalLines: number; keptChars: number; totalChars: number };
+  model: string;
+  maxOutputTokens: number;
+}
+
+export interface ExtractMediaOutput {
+  extract: string;
+  usage: TokenUsage;
+  truncated?: boolean;
+}
+
+export interface MediaSelectionCandidate {
+  id: number;
+  date: string;
+  chatName?: string;
+  sender: string;
+  kind: 'image' | 'document';
+  fileName: string | null;
+  mimeType: string | null;
+  bytes: number | null;
+  caption: string | null;
+}
+
+export interface SelectMediaInput {
+  query: string;
+  recentContext: readonly string[];
+  candidates: readonly MediaSelectionCandidate[];
+  maxSelect: number;
+  model: string;
+  maxOutputTokens: number;
+}
+
+export interface SelectMediaOutput {
+  selectedIds: number[];
   usage: TokenUsage;
 }
 
@@ -122,6 +171,8 @@ export class LlmError extends Error {
 export interface LlmPort {
   consolidate(input: ConsolidateInput): Promise<{ notes: MemoryNote[] | null; usage: TokenUsage }>;
   transcribe(input: TranscribeInput): Promise<TranscribeOutput>;
+  extractMedia(input: ExtractMediaInput): Promise<ExtractMediaOutput>;
+  selectMedia(input: SelectMediaInput): Promise<SelectMediaOutput>;
   expandQuery(input: ExpandQueryInput): Promise<ExpandQueryOutput>;
   respond(input: RespondInput): Promise<RespondOutput>;
 }

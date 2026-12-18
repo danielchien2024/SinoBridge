@@ -15,7 +15,8 @@ import {
   type WAMessageKey,
 } from 'baileys';
 import { isGroupJid, isLidJid, normalizeJid, phoneFromJid } from '../domain/identity.ts';
-import type { AudioInfo, InboundCall, InboundMessage, MessageKind, PersonRef, QuotedRef } from '../domain/types.ts';
+import { classifyMediaAttachment } from '../domain/media.ts';
+import type { AudioInfo, InboundCall, InboundMessage, MediaInfo, MessageKind, PersonRef, QuotedRef } from '../domain/types.ts';
 
 const IGNORED_CONTENT_TYPES = new Set<string>([
   'protocolMessage',
@@ -158,27 +159,61 @@ function extractQuoted(ctx: WAContextInfo | undefined): QuotedRef | undefined {
   };
 }
 
+function toFileBytes(raw: unknown): number | undefined {
+  if (raw === null || raw === undefined) return undefined;
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) return Math.floor(raw);
+  if (typeof raw === 'bigint' && raw >= 0n) return Number(raw);
+  if (typeof raw === 'object' && 'toNumber' in raw && typeof (raw as { toNumber: unknown }).toNumber === 'function') {
+    const n = (raw as { toNumber: () => number }).toNumber();
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : undefined;
+  }
+  return undefined;
+}
+
 /**
- * Serializes only the minimal WhatsApp download pointer (key + audioMessage metadata, never audio bytes)
- * so pending transcriptions survive restarts, 503 retries, and budget deferrals. Purged to NULL once done.
+ * Serializes only the minimal WhatsApp download pointer (key + essential media metadata, never raw bytes or thumbnails)
+ * so pending transcriptions and on-demand extractions survive restarts and retries. Purged to NULL once done.
  */
-export function serializeAudioMediaRef(raw: WAMessage): string | null {
+export function serializeMediaRef(raw: WAMessage): string | null {
   const inner = normalizeMessageContent(raw.message);
-  if (!inner?.audioMessage || !raw.key) return null;
-  const { contextInfo: _ctx, waveform: _wf, ...audioMeta } = inner.audioMessage;
-  return JSON.stringify({ key: raw.key, message: { audioMessage: audioMeta } }, BufferJSON.replacer);
+  if (!inner || !raw.key) return null;
+  if (inner.audioMessage) {
+    const { contextInfo: _ctx, waveform: _wf, ...audioMeta } = inner.audioMessage;
+    return JSON.stringify({ key: raw.key, message: { audioMessage: audioMeta } }, BufferJSON.replacer);
+  }
+  if (inner.imageMessage) {
+    const {
+      contextInfo: _ctx,
+      jpegThumbnail: _thumb,
+      scansSidecar: _scans,
+      midQualityFileSha256: _mid,
+      annotations: _ann,
+      interactiveAnnotations: _iann,
+      ...imageMeta
+    } = inner.imageMessage;
+    return JSON.stringify({ key: raw.key, message: { imageMessage: imageMeta } }, BufferJSON.replacer);
+  }
+  if (inner.documentMessage) {
+    const { contextInfo: _ctx, jpegThumbnail: _thumb, ...docMeta } = inner.documentMessage;
+    return JSON.stringify({ key: raw.key, message: { documentMessage: docMeta } }, BufferJSON.replacer);
+  }
+  return null;
 }
 
 /** Restores a minimal WAMessage download descriptor from a persisted `media_ref` string. */
-export function deserializeAudioMediaRef(mediaRef: string): WAMessage | null {
+export function deserializeMediaRef(mediaRef: string): WAMessage | null {
   if (!mediaRef.startsWith('{')) return null;
   try {
     const parsed = JSON.parse(mediaRef, BufferJSON.reviver) as WAMessage;
-    return parsed?.key && parsed?.message?.audioMessage ? parsed : null;
+    const msg = parsed?.message;
+    return parsed?.key && (msg?.audioMessage || msg?.imageMessage || msg?.documentMessage) ? parsed : null;
   } catch {
     return null;
   }
 }
+
+export const serializeAudioMediaRef = serializeMediaRef;
+export const deserializeAudioMediaRef = deserializeMediaRef;
 
 /**
  * Normalizes a Baileys v7 WAMessage into a transport-agnostic InboundMessage.
@@ -214,7 +249,7 @@ export function normalizeMessage(
   const quoted = extractQuoted(ctx);
 
   let audio: AudioInfo | undefined;
-  const audioMediaRef = kind === 'audio' && content.audioMessage ? (opts.mediaRef ?? serializeAudioMediaRef(raw)) : null;
+  const audioMediaRef = kind === 'audio' && content.audioMessage ? (opts.mediaRef ?? serializeMediaRef(raw)) : null;
   if (kind === 'audio' && content.audioMessage && audioMediaRef) {
     const rawMime = content.audioMessage.mimetype ?? 'audio/ogg';
     const cleanMime = rawMime.split(';')[0]?.trim() || 'audio/ogg';
@@ -223,6 +258,46 @@ export function normalizeMessage(
       mimeType: cleanMime,
       mediaRef: audioMediaRef,
     };
+  }
+
+  let media: MediaInfo | undefined;
+  if (kind === 'image' && content.imageMessage) {
+    const fileBytes = toFileBytes(content.imageMessage.fileLength);
+    const decision = classifyMediaAttachment('image', content.imageMessage.mimetype, undefined, fileBytes);
+    if (decision.supported) {
+      const ref = opts.mediaRef ?? serializeMediaRef(raw);
+      media = {
+        mimeType: decision.spec.mimeType,
+        ...(fileBytes !== undefined ? { fileBytes } : {}),
+        ...(ref ? { mediaRef: ref } : {}),
+      };
+    } else {
+      media = {
+        mimeType: decision.mimeType,
+        ...(fileBytes !== undefined ? { fileBytes } : {}),
+        skipReason: decision.reason,
+      };
+    }
+  } else if (kind === 'document' && content.documentMessage) {
+    const fileName = content.documentMessage.fileName?.trim() || undefined;
+    const fileBytes = toFileBytes(content.documentMessage.fileLength);
+    const decision = classifyMediaAttachment('document', content.documentMessage.mimetype, fileName, fileBytes);
+    if (decision.supported) {
+      const ref = opts.mediaRef ?? serializeMediaRef(raw);
+      media = {
+        mimeType: decision.spec.mimeType,
+        ...(fileName ? { fileName } : {}),
+        ...(fileBytes !== undefined ? { fileBytes } : {}),
+        ...(ref ? { mediaRef: ref } : {}),
+      };
+    } else {
+      media = {
+        mimeType: decision.mimeType,
+        ...(fileName ? { fileName } : {}),
+        ...(fileBytes !== undefined ? { fileBytes } : {}),
+        skipReason: decision.reason,
+      };
+    }
   }
 
   return {
@@ -236,6 +311,7 @@ export function normalizeMessage(
     kind,
     ...(text ? { text } : {}),
     ...(audio ? { audio } : {}),
+    ...(media ? { media } : {}),
     ...(quoted ? { quoted } : {}),
     mentions,
     isForwarded,

@@ -95,6 +95,8 @@ export function classifyInteraction(msg: InboundMessage, opts: ClassifyOptions):
       return isBotRef(ids.jid, bot) || isBotRef(ids.lid ?? undefined, bot);
     })();
 
+  const hasMedia = msg.kind === 'image' || msg.kind === 'document';
+
   if (opts.chatType === 'direct') {
     if (msg.isForwarded) {
       return { type: 'request', intent: msg.kind === 'text' ? 'translate' : 'explain', instruction: '', target: { kind: 'self' } };
@@ -106,14 +108,14 @@ export function classifyInteraction(msg: InboundMessage, opts: ClassifyOptions):
         type: 'request',
         intent: 'translate',
         instruction: translateText,
-        target: targetFor(msg, translateText ? { kind: 'self' } : { kind: 'previous' }),
+        target: targetFor(msg, hasMedia || translateText ? { kind: 'self' } : { kind: 'previous' }),
       };
     }
-    if (replyToBot) return { type: 'request', intent: 'continue', instruction, target: targetFor(msg, { kind: 'none' }) };
+    if (replyToBot) return { type: 'request', intent: 'continue', instruction, target: targetFor(msg, hasMedia ? { kind: 'self' } : { kind: 'none' }) };
     if (msg.quoted) return { type: 'request', intent: instruction ? 'ask' : 'explain', instruction, target: targetFor(msg, { kind: 'none' }) };
-    if (mentioned && instruction === '') return { type: 'request', intent: 'explain', instruction: '', target: { kind: 'previous' } };
+    if (mentioned && instruction === '') return { type: 'request', intent: 'explain', instruction: '', target: hasMedia ? { kind: 'self' } : { kind: 'previous' } };
     if (msg.kind === 'audio' || instruction === '') return { type: 'request', intent: 'explain', instruction: '', target: { kind: 'self' } };
-    return { type: 'request', intent: 'ask', instruction, target: { kind: 'none' } };
+    return { type: 'request', intent: 'ask', instruction, target: hasMedia ? { kind: 'self' } : { kind: 'none' } };
   }
 
   // Group chat: silent on forwarded messages and unless invoked via @mention or reply to bot.
@@ -125,14 +127,14 @@ export function classifyInteraction(msg: InboundMessage, opts: ClassifyOptions):
       type: 'request',
       intent: 'translate',
       instruction: translateText,
-      target: targetFor(msg, translateText ? { kind: 'self' } : { kind: 'previous' }),
+      target: targetFor(msg, hasMedia || translateText ? { kind: 'self' } : { kind: 'previous' }),
     };
   }
   if (mentioned) {
-    if (instruction === '') return { type: 'request', intent: 'explain', instruction: '', target: targetFor(msg, { kind: 'previous' }) };
-    return { type: 'request', intent: 'ask', instruction, target: targetFor(msg, { kind: 'none' }) };
+    if (instruction === '') return { type: 'request', intent: 'explain', instruction: '', target: targetFor(msg, hasMedia ? { kind: 'self' } : { kind: 'previous' }) };
+    return { type: 'request', intent: 'ask', instruction, target: targetFor(msg, hasMedia ? { kind: 'self' } : { kind: 'none' }) };
   }
-  if (replyToBot) return { type: 'request', intent: 'continue', instruction, target: targetFor(msg, { kind: 'none' }) };
+  if (replyToBot) return { type: 'request', intent: 'continue', instruction, target: targetFor(msg, hasMedia ? { kind: 'self' } : { kind: 'none' }) };
   return { type: 'none' };
 }
 

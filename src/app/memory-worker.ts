@@ -54,7 +54,12 @@ export class MemoryWorker {
     let next = state.cursor;
     let inputTokens = 300 + estimateTokens(JSON.stringify(state.notes));
     for (const item of delta) {
-      const cost = 36 + estimateTokens(item.message.text) + estimateTokens(item.message.transcript);
+      const cost =
+        36 +
+        estimateTokens(item.message.mediaName) +
+        estimateTokens(item.message.text) +
+        estimateTokens(item.message.transcript) +
+        estimateTokens(item.message.mediaExtract);
       if (messages.length && inputTokens + cost > config.retrieval.contextTokenBudget) break;
       inputTokens += cost;
       next = item.seq;

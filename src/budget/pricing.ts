@@ -1,6 +1,7 @@
 /** Model pricing in USD per 1M tokens. Unknown models are rejected (fail closed). */
 
 export const GEMINI_MODEL = 'gemini-4-hydrogen';
+export const GEMINI_MEDIA_MODEL = 'gemini-4-neon';
 
 export interface ModelPrice {
   inputPerMTok: number;
@@ -9,9 +10,10 @@ export interface ModelPrice {
 
 export type PriceTable = Readonly<Record<string, ModelPrice>>;
 
-// One production model. Text and audio share the same input rate.
+// Text, audio, selection, responses, and memory use hydrogen; image/document extraction uses neon.
 export const PRICING: PriceTable = {
   [GEMINI_MODEL]: { inputPerMTok: 1.5, outputPerMTok: 7.5 },
+  [GEMINI_MEDIA_MODEL]: { inputPerMTok: 3.0, outputPerMTok: 15.0 },
 };
 
 export interface TokenUsage {

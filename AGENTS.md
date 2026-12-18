@@ -18,8 +18,8 @@ SinoBridge: intérprete conversacional bilíngue pt-BR ⇄ zh-Hans com memória 
 - **Idioma:** código, identificadores e commits em inglês; documentação e textos para o usuário em pt-BR (e respostas bilíngues pt-BR/zh-Hans quando aplicável).
 - **Commits:** Conventional Commits (`feat:`, `fix:`, `docs:`, `chore:`…), pequenos e focados.
 - **Testes:** `node:test` em `test/**/*.test.ts`. Todo caso de uso deve ter teste com fakes, sem rede.
-- **Logs:** JSON estruturado; **nunca** registrar o conteúdo das mensagens ou transcrições, exceto com `LOG_MESSAGE_CONTENT=true`.
-- **Dados:** tudo em `DATA_DIR` (padrão `%LOCALAPPDATA%\SinoBridge` no Windows e `~/.local/share/sinobridge` no Linux), fora do Git e do OneDrive.
+- **Logs:** JSON estruturado; **nunca** registrar o conteúdo das mensagens, legendas, nomes de arquivo, extrações ou transcrições, exceto com `LOG_MESSAGE_CONTENT=true`.
+- **Dados:** tudo em `DATA_DIR` (padrão `%LOCALAPPDATA%\SinoBridge` no Windows e `~/.local/share/sinobridge` no Linux), fora do Git e do OneDrive. Notas permanentes do revisor ficam versionadas em [docs/revisor.md](docs/revisor.md); `.scratch/` é estritamente para arquivos temporários ignorados pelo Git.
 
 ## Comandos
 ```powershell
@@ -29,8 +29,8 @@ npm run typecheck     # tsc --noEmit
 
 ## Economia de tokens e segurança
 - Autorização por presença e detecção de gatilhos são 100% determinísticas (0 chamadas de IA).
-- Toda chamada de IA passa pelo `BudgetLedger` com reserva preventiva. A primeira chamada deve caber no saldo mensal de US$ 10. Cada consolidação requer admissão própria.
-- Áudios são transcritos uma única vez e reutilizados; `media_ref` é descartado após concluir.
+- Toda chamada de IA passa pelo `BudgetLedger` com reserva preventiva. A primeira chamada deve caber no saldo mensal configurado em `MONTHLY_BUDGET_USD` (padrão US$ 100; `0` registra sem bloquear). Cada consolidação requer admissão própria.
+- Áudios são transcritos uma única vez e reutilizados; imagens (≤ 6 MB) e documentos suportados (≤ 12 MB) são extraídos sob demanda uma única vez com `gemini-4-neon` (1 por vez, cache SHA-256). `media_ref` é descartado após concluir ou em falha definitiva, e preservado em falhas transitórias.
 - Envie ao modelo apenas o contexto recuperado seletivamente sob orçamento de tokens, nunca o histórico inteiro.
 - Agentes: leia arquivos de forma direcionada e evite reler documentos grandes sem necessidade.
 

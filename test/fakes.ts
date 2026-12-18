@@ -3,6 +3,8 @@ import { createLogger } from '../src/ops/logger.ts';
 import type {
   Clock,
   ConsolidateInput,
+  ExtractMediaInput,
+  ExtractMediaOutput,
   MemoryNote,
   ExpandQueryInput,
   ExpandQueryOutput,
@@ -11,6 +13,8 @@ import type {
   Logger,
   RespondInput,
   RespondOutput,
+  SelectMediaInput,
+  SelectMediaOutput,
   TranscribeInput,
   TranscribeOutput,
   WhatsAppPort,
@@ -60,6 +64,8 @@ export class FakeWhatsApp implements WhatsAppPort {
   readonly metadataErrorChats = new Set<string>();
   readonly audios = new Map<string, { bytes: Uint8Array; mimeType: string }>();
   readonly downloadErrorRefs = new Set<string>();
+  readonly mediaFiles = new Map<string, { bytes: Uint8Array; mimeType: string }>();
+  readonly mediaDownloadErrors = new Map<string, Error>();
   readonly leftGroups: string[] = [];
   readonly sent: Array<{ chatId: string; text: string; replyToWaId?: string; waId: string }> = [];
   readonly rejectedCalls: Array<{ callId: string; fromJid: string }> = [];
@@ -67,6 +73,7 @@ export class FakeWhatsApp implements WhatsAppPort {
   connected = true;
   sendError: Error | null = null;
   downloadCalls = 0;
+  mediaDownloadCalls = 0;
   private seq = 1;
 
   getBotIdentity(): BotIdentity {
@@ -95,6 +102,13 @@ export class FakeWhatsApp implements WhatsAppPort {
     return this.audios.get(mediaRef) ?? null;
   }
 
+  async downloadMedia(mediaRef: string): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
+    this.mediaDownloadCalls++;
+    const err = this.mediaDownloadErrors.get(mediaRef);
+    if (err) throw err;
+    return this.mediaFiles.get(mediaRef) ?? null;
+  }
+
   async sendMessage(chatId: string, text: string, opts?: { replyToWaId?: string }): Promise<{ waId: string }> {
     if (this.sendError) throw this.sendError;
     const waId = `bot_msg_${this.seq++}`;
@@ -119,12 +133,24 @@ export class FakeLlm implements LlmPort {
     return this.onConsolidate(input);
   }
   readonly expandCalls: ExpandQueryInput[] = [];
+  readonly extractMediaCalls: ExtractMediaInput[] = [];
+  readonly selectMediaCalls: SelectMediaInput[] = [];
   readonly respondCalls: RespondInput[] = [];
 
   onTranscribe: (input: TranscribeInput) => Promise<TranscribeOutput> = async () => ({
     text: 'Transcrição simulada',
     lang: 'pt',
     usage: { inputTokens: 400, audioInputTokens: 320, outputTokens: 40 },
+  });
+
+  onExtractMedia: (input: ExtractMediaInput) => Promise<ExtractMediaOutput> = async (input) => ({
+    extract: `Tipo: ${input.kind}\nResumo: Extração simulada (${input.mimeType}).`,
+    usage: { inputTokens: 800, outputTokens: 120 },
+  });
+
+  onSelectMedia: (input: SelectMediaInput) => Promise<SelectMediaOutput> = async () => ({
+    selectedIds: [],
+    usage: { inputTokens: 200, outputTokens: 20 },
   });
 
   onExpand: (input: ExpandQueryInput) => Promise<ExpandQueryOutput> = async () => ({
@@ -141,6 +167,16 @@ export class FakeLlm implements LlmPort {
   async transcribe(input: TranscribeInput): Promise<TranscribeOutput> {
     this.transcribeCalls.push(input);
     return this.onTranscribe(input);
+  }
+
+  async extractMedia(input: ExtractMediaInput): Promise<ExtractMediaOutput> {
+    this.extractMediaCalls.push(input);
+    return this.onExtractMedia(input);
+  }
+
+  async selectMedia(input: SelectMediaInput): Promise<SelectMediaOutput> {
+    this.selectMediaCalls.push(input);
+    return this.onSelectMedia(input);
   }
 
   async expandQuery(input: ExpandQueryInput): Promise<ExpandQueryOutput> {

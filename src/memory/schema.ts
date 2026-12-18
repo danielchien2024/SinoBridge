@@ -59,6 +59,13 @@ CREATE TABLE messages (
   ice_audience TEXT,
   audio_seconds INTEGER,
   media_ref TEXT,
+  media_mime TEXT,
+  media_name TEXT,
+  media_bytes INTEGER,
+  media_status TEXT DEFAULT 'none',
+  media_extract TEXT,
+  media_sha256 TEXT,
+  media_model TEXT,
   transcript TEXT,
   transcript_lang TEXT,
   transcript_status TEXT NOT NULL DEFAULT 'none'
@@ -76,6 +83,9 @@ CREATE INDEX idx_messages_transcript_queue ON messages (transcript_status, id)
 
 CREATE INDEX idx_messages_audio_sha256 ON messages (audio_sha256)
   WHERE audio_sha256 IS NOT NULL AND transcript_status = 'done';
+
+CREATE INDEX idx_messages_media_sha256 ON messages (media_sha256)
+  WHERE media_sha256 IS NOT NULL AND media_status = 'done';
 
 -- Full-text index over original text + transcript (bot messages are not indexed).
 -- Han characters are space-separated before indexing, so any 1+ char Chinese term matches.

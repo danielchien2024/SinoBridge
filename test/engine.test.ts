@@ -13,24 +13,25 @@ import { openDatabase } from '../src/memory/database.ts';
 import { Store } from '../src/memory/store.ts';
 import { FakeClock, FakeLlm, FakeLogSink, FakeWhatsApp, makeTestConfig } from './fakes.ts';
 
-function setup(envOverrides: Record<string, string | undefined> = {}, budget = new BudgetLedger(':memory:')) {
+function setup(envOverrides: Record<string, string | undefined> = {}, budget?: BudgetLedger) {
   const db = openDatabase(':memory:');
   const store = new Store(db);
   const clock = new FakeClock('2026-12-09T15:00:00Z');
   const wa = new FakeWhatsApp();
   const llm = new FakeLlm();
   const config = makeTestConfig(envOverrides);
+  const ledger = budget ?? new BudgetLedger(':memory:', { monthlyBudgetUsd: config.monthlyBudgetUsd });
   const sink = new FakeLogSink({ logMessageContent: config.logMessageContent, clock });
-  const engine = new SinoBridgeEngine({ store, wa, llm, budget, config, clock, log: sink.logger });
+  const engine = new SinoBridgeEngine({ store, wa, llm, budget: ledger, config, clock, log: sink.logger });
 
   const groupId = '1203630100@g.us';
   wa.groups.set(groupId, [
     { jid: '5511900000000@s.whatsapp.net', phone: '5511900000000' }, // bot
-    { jid: '5511999991111@s.whatsapp.net', phone: '5511999991111' }, // authorizer + admin
+    { jid: '5511999991111@s.whatsapp.net', phone: '5511999991111' }, // authorizer
     { jid: '8613800138000@s.whatsapp.net', phone: '8613800138000' }, // friend (non-authorizer)
   ]);
 
-  return { db, store, clock, wa, llm, config, sink, budget, engine, groupId };
+  return { db, store, clock, wa, llm, config, sink, budget: ledger, engine, groupId };
 }
 
 function groupMsg(groupId: string, overrides: Partial<InboundMessage>): InboundMessage {
@@ -254,7 +255,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
   });
 
   it('allows rapid legitimate requests without rate drops, enforces budget limits and crash recovery', async () => {
-    const { engine, wa, llm, store, budget, clock, groupId } = setup();
+    const { engine, wa, llm, store, budget, clock, groupId } = setup({ MONTHLY_BUDGET_USD: '10' });
 
     // Rapid consecutive requests from the same user succeed with zero cooldown drops.
     const rapid1 = await engine.onMessage(
@@ -927,7 +928,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal(s2.wa.sent.length, 0, 'errorReply must not be sent while disconnected');
 
     // 3. Budget notice must not burn its kv flag if sending fails or authorization/connection is lost.
-    const s3 = setup();
+    const s3 = setup({ MONTHLY_BUDGET_USD: '10' });
     // Exhaust monthly budget first via direct reservation.
     const rCap = s3.budget.reserve({ task: 'respond', model: GEMINI_MODEL, passive: false, estimate: { inputTokens: 100_000, outputTokens: 0 }, now: s3.clock.now() });
     assert.equal(rCap.ok, true);
@@ -1777,7 +1778,7 @@ describe('Phase 4 contextual memory', () => {
   });
 
   it('continues two paid audios across the monthly cap but never lends admission to cache hits or consolidation', async () => {
-    const { engine, llm, wa, budget, clock } = setup({ ICE_ID: '5511999992222', FORWARD_BATCH_WINDOW_MS: '5000' });
+    const { engine, llm, wa, budget, clock } = setup({ ICE_ID: '5511999992222', FORWARD_BATCH_WINDOW_MS: '5000', MONTHLY_BUDGET_USD: '10' });
     llm.onTranscribe = async () => ({ text: 'Estoque recebido', lang: 'pt', usage: { inputTokens: 10, outputTokens: 9_000_000 } });
     const audio = (ref: string, bytes: number) => {
       wa.audios.set(ref, { bytes: Uint8Array.of(bytes), mimeType: 'audio/ogg' });
@@ -1976,7 +1977,7 @@ describe('Phase 4 contextual memory', () => {
       assert.equal(docRes.costMicros, 0);
       assert.equal(store.getRequest(docRes.requestId)?.statusReason, 'unsupported_media');
     }
-    assert.match(wa.sent.at(-1)!.text, /texto e áudio/i);
+    assert.match(wa.sent.at(-1)!.text, /texto, áudio, imagens e documentos|não leio vídeos/i);
     assert.equal(llm.respondCalls.length, 0);
     await engine.memory.idle();
     assert.equal(store.memory('ice:5511999992222'), null);
@@ -1989,7 +1990,7 @@ describe('Phase 4 contextual memory', () => {
       messageId: 'g_vid_ask', sender: { jid: ice }, text: '@SinoBridge', quoted: { messageId: 'g_vid' }, timestamp: clock.now() + 2000,
     }));
     assert.equal(vidQuote.status, 'replied');
-    assert.match(wa.sent.at(-1)!.text, /文字和语音/);
+    assert.match(wa.sent.at(-1)!.text, /暂不支持视频/);
     assert.equal(llm.respondCalls.length, 0);
     await engine.memory.idle();
     assert.equal(store.memory(groupId), null);

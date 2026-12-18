@@ -2,12 +2,16 @@ import { ApiError, GoogleGenAI, ThinkingLevel, type GenerateContentConfig, type 
 import {
   LlmError,
   type ConsolidateInput,
+  type ExtractMediaInput,
+  type ExtractMediaOutput,
   type MemoryNote,
   type ExpandQueryInput,
   type ExpandQueryOutput,
   type LlmPort,
   type RespondInput,
   type RespondOutput,
+  type SelectMediaInput,
+  type SelectMediaOutput,
   type TranscribeInput,
   type TranscribeOutput,
 } from '../app/ports.ts';
@@ -16,12 +20,17 @@ import { detectLang, estimateTokens } from '../domain/text.ts';
 import type { DetectedLang } from '../domain/types.ts';
 import {
   buildExpandUserPrompt,
+  buildExtractMediaUserPrompt,
   buildRespondSystemPrompt,
   buildRespondUserPrompt,
+  buildSelectMediaUserPrompt,
   messageTimeFormatter,
   EXPAND_QUERY_JSON_SCHEMA,
   EXPAND_QUERY_SYSTEM_PROMPT,
+  EXTRACT_MEDIA_SYSTEM_PROMPT,
   RESPOND_MEMORY_JSON_SCHEMA,
+  SELECT_MEDIA_JSON_SCHEMA,
+  SELECT_MEDIA_SYSTEM_PROMPT,
   TRANSCRIBE_JSON_SCHEMA,
   TRANSCRIBE_SYSTEM_PROMPT,
 } from './prompts.ts';
@@ -219,6 +228,84 @@ export class GeminiLlmAdapter implements LlmPort {
     return { text, lang, usage };
   }
 
+  async extractMedia(input: ExtractMediaInput): Promise<ExtractMediaOutput> {
+    const userPrompt = buildExtractMediaUserPrompt(input);
+    const contents = input.data
+      ? [
+          { inlineData: { mimeType: input.mimeType, data: Buffer.from(input.data).toString('base64') } },
+          { text: userPrompt },
+        ]
+      : [{ text: userPrompt }];
+
+    const res = await this.call({
+      model: input.model,
+      contents,
+      config: {
+        systemInstruction: EXTRACT_MEDIA_SYSTEM_PROMPT,
+        maxOutputTokens: input.maxOutputTokens,
+        temperature: 0,
+      },
+    });
+
+    const truncated = finishReasonOf(res) === 'MAX_TOKENS';
+    const raw = res.text?.trim() ?? '';
+    if (!raw) {
+      throw new LlmError(
+        truncated ? 'Media extraction truncated (MAX_TOKENS)' : 'Empty media extraction output from Gemini',
+        { retryable: true, possiblyBilled: true },
+      );
+    }
+    const extract = truncated ? `${raw}\nAlertas/Pendências: [leitura parcial — limite de saída atingido]` : raw;
+
+    const estInput = input.data
+      ? Math.max(1200, Math.min(30_000, Math.ceil(input.data.byteLength / 300))) + estimateTokens(userPrompt)
+      : estimateTokens(EXTRACT_MEDIA_SYSTEM_PROMPT) + estimateTokens(userPrompt);
+    const usage = extractUsage(res, {
+      inputTokens: estInput,
+      outputTokens: Math.max(64, estimateTokens(raw)),
+    });
+
+    return { extract, usage, ...(truncated ? { truncated: true } : {}) };
+  }
+
+  async selectMedia(input: SelectMediaInput): Promise<SelectMediaOutput> {
+    const userPrompt = buildSelectMediaUserPrompt(input);
+
+    const res = await this.call({
+      model: input.model,
+      contents: [{ text: userPrompt }],
+      config: {
+        systemInstruction: SELECT_MEDIA_SYSTEM_PROMPT,
+        maxOutputTokens: input.maxOutputTokens,
+        temperature: 0,
+        responseMimeType: 'application/json',
+        responseJsonSchema: SELECT_MEDIA_JSON_SCHEMA,
+      },
+    });
+
+    if (finishReasonOf(res) === 'MAX_TOKENS') {
+      throw new LlmError('Media selection truncated (MAX_TOKENS)', { retryable: false, possiblyBilled: true });
+    }
+
+    const parsed = parseJsonObject(res.text, 'selectMedia');
+    const rawIds = Array.isArray(parsed['selectedIds']) ? parsed['selectedIds'] : [];
+    const allowed = new Set(input.candidates.map((c) => c.id));
+    const selectedIds: number[] = [];
+    for (const id of rawIds) {
+      if (typeof id === 'number' && Number.isSafeInteger(id) && allowed.has(id) && !selectedIds.includes(id)) {
+        selectedIds.push(id);
+        if (selectedIds.length >= input.maxSelect) break;
+      }
+    }
+
+    const usage = extractUsage(res, {
+      inputTokens: estimateTokens(SELECT_MEDIA_SYSTEM_PROMPT) + estimateTokens(userPrompt),
+      outputTokens: Math.max(32, estimateTokens(res.text)),
+    });
+
+    return { selectedIds, usage };
+  }
+
   async expandQuery(input: ExpandQueryInput): Promise<ExpandQueryOutput> {
     const userPrompt = buildExpandUserPrompt(input.text, input.lang);
 
@@ -268,6 +355,8 @@ export class GeminiLlmAdapter implements LlmPort {
     const contents = JSON.stringify({ scope: input.scope, previous: input.notes, messages: input.messages.map(m => ({
       id: m.id, date: formatter.format(m.timestamp), sender: m.senderName ?? m.senderId,
       forwarded: m.isForwarded, text: m.text, transcript: m.transcript,
+      ...(m.mediaName ? { fileName: m.mediaName } : {}),
+      ...(m.mediaExtract ? { mediaExtract: m.mediaExtract } : {}),
     })) });
     const res = await this.call({ model: input.model, contents, config: {
       systemInstruction: instruction, temperature: 0, maxOutputTokens: input.maxOutputTokens,
