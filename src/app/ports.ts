@@ -28,8 +28,8 @@ export interface WhatsAppPort {
   leaveGroup(chatId: string): Promise<void>;
   /** Downloads an audio payload into memory (never requires persistent media files on disk). */
   downloadAudio(mediaRef: string): Promise<{ bytes: Uint8Array; mimeType: string } | null>;
-  /** Downloads an image or document payload into memory on demand (never persisted on disk). */
-  downloadMedia(mediaRef: string): Promise<{ bytes: Uint8Array; mimeType: string } | null>;
+  /** Downloads an image or document payload into memory on demand (never persisted on disk), aborting if `maxBytes` is exceeded. */
+  downloadMedia(mediaRef: string, opts?: { maxBytes?: number }): Promise<{ bytes: Uint8Array; mimeType: string } | null>;
   sendMessage(chatId: string, text: string, opts?: { replyToWaId?: string }): Promise<{ waId: string; suppressed?: boolean }>;
   /** Attempts to reject an incoming call; returns false if unsupported or impossible. */
   rejectCall(callId: string, fromJid: string): Promise<boolean>;
@@ -51,8 +51,6 @@ export interface TranscribeOutput {
 export interface ExtractMediaInput {
   kind: 'image' | 'document';
   mimeType: string;
-  fileName: string | null;
-  caption: string | null;
   /** Raw bytes for native `inlineData` formats (images, .pdf, .xlsx, .docx). */
   data?: Uint8Array;
   /** Decoded UTF-8 text for .csv/.txt files (mutually exclusive with `data`). */
@@ -147,6 +145,19 @@ export interface RespondOutput {
   usage: TokenUsage;
   truncated?: boolean;
   shouldConsolidate?: boolean;
+}
+
+/** Thrown when a streamed media download exceeds its format byte cap and is aborted early. */
+export class MediaTooLargeError extends Error {
+  readonly maxBytes: number;
+  readonly receivedBytes: number;
+
+  constructor(maxBytes: number, receivedBytes: number) {
+    super(`Media download exceeded max size (${receivedBytes} > ${maxBytes} bytes)`);
+    this.name = 'MediaTooLargeError';
+    this.maxBytes = maxBytes;
+    this.receivedBytes = receivedBytes;
+  }
 }
 
 /**

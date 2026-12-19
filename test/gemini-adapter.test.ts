@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { ApiError, type GenerateContentResponse } from '@google/genai';
-import { extractTruncatedRespondJson, extractUsage, GeminiLlmAdapter, mapGeminiError, type GeminiModelsClient } from '../src/ai/gemini.ts';
-import { buildRespondSystemPrompt, buildRespondUserPrompt, TRANSCRIBE_SYSTEM_PROMPT } from '../src/ai/prompts.ts';
+import { extractTruncatedRespondJson, extractUsage, GeminiLlmAdapter, mapGeminiError, toBufferView, type GeminiModelsClient } from '../src/ai/gemini.ts';
+import { buildExtractMediaUserPrompt, buildRespondSystemPrompt, buildRespondUserPrompt, TRANSCRIBE_SYSTEM_PROMPT } from '../src/ai/prompts.ts';
 import { LlmError, type RespondInput } from '../src/app/ports.ts';
 import { GEMINI_MEDIA_MODEL, GEMINI_MODEL } from '../src/budget/pricing.ts';
 import type { StoredMessage } from '../src/domain/types.ts';
@@ -327,27 +327,45 @@ describe('Gemini adapter & prompts (offline)', () => {
     };
     const adapter = new GeminiLlmAdapter({ client });
 
-    // 1. Native inlineData extraction (.xlsx) on gemini-4-neon
+    // 1. Native inlineData extraction (.xlsx) on gemini-4-neon: zero-copy base64 subarray view & content-only prompt
+    const backing = new Uint8Array([9, 9, 80, 75, 3, 4, 8, 8]);
+    const slice = backing.subarray(2, 6);
+    const view = toBufferView(slice);
+    assert.equal(view.buffer, backing.buffer, 'toBufferView must reuse underlying ArrayBuffer without copying');
+    assert.equal(view.byteOffset, 2);
+    assert.equal(view.byteLength, 4);
+
     const xlsxRes = await adapter.extractMedia({
       kind: 'document',
       mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      fileName: 'Frete.xlsx',
-      caption: 'Planilha revisada',
-      data: new Uint8Array([80, 75, 3, 4]),
+      data: slice,
       model: GEMINI_MEDIA_MODEL,
       maxOutputTokens: 2048,
     });
     assert.equal(calls[0]?.model, GEMINI_MEDIA_MODEL);
     assert.equal(calls[0]?.config?.['temperature'], 0);
-    assert.ok(JSON.stringify(calls[0]?.contents).includes('spreadsheetml.sheet'));
+    const firstContents = calls[0]?.contents as Array<{ inlineData?: { mimeType: string; data: string }; text?: string }>;
+    assert.equal(firstContents[0]?.inlineData?.mimeType, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    assert.equal(firstContents[0]?.inlineData?.data, Buffer.from([80, 75, 3, 4]).toString('base64'));
+    assert.equal(firstContents[1]?.text?.includes('arquivo:'), false, 'extraction prompt must never include fileName');
+    assert.equal(firstContents[1]?.text?.includes('legenda_original:'), false, 'extraction prompt must never include caption');
     assert.ok(xlsxRes.extract.includes('US$ 4.200'));
 
-    // 2. UTF-8 text extraction (.csv) with truncation alert (no inlineData)
+    // 2. UTF-8 text extraction (.csv) with truncation alert (no inlineData, no fileName/caption)
+    const csvPrompt = buildExtractMediaUserPrompt({
+      kind: 'document',
+      mimeType: 'text/csv',
+      textContent: 'item,valor\nA,100',
+      textTruncated: true,
+      textStats: { keptLines: 2, totalLines: 900, keptChars: 16, totalChars: 50_000 },
+      model: GEMINI_MEDIA_MODEL,
+      maxOutputTokens: 2048,
+    });
+    assert.equal(csvPrompt.includes('arquivo:'), false);
+    assert.equal(csvPrompt.includes('legenda_original:'), false);
     await adapter.extractMedia({
       kind: 'document',
       mimeType: 'text/csv',
-      fileName: 'itens.csv',
-      caption: null,
       textContent: 'item,valor\nA,100',
       textTruncated: true,
       textStats: { keptLines: 2, totalLines: 900, keptChars: 16, totalChars: 50_000 },

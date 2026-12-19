@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { describe, it } from 'node:test';
 import { DisconnectReason, type BaileysEventMap, type GroupMetadata, type WAMessage } from 'baileys';
 import { SinoBridgeEngine } from '../src/app/engine.ts';
 import { LlmError } from '../src/app/ports.ts';
 import { BudgetLedger } from '../src/budget/ledger.ts';
+import { MAX_DOCUMENT_BYTES, MAX_IMAGE_BYTES } from '../src/domain/media.ts';
 import { openDatabase } from '../src/memory/database.ts';
 import { Store } from '../src/memory/store.ts';
 import { createSqliteAuthState } from '../src/whatsapp/auth-store.ts';
@@ -1049,6 +1051,184 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
         assert.match(sock.sent[0]!.text, /@ICEstente help/);
       }
 
+      await wa.stop();
+      authHandle.close();
+      db.close();
+    }
+  });
+
+  it('aborts streamed Baileys media downloads immediately on exceeding 6 MB / 12 MB caps without reliable metadata size', async () => {
+    const clock = new FakeClock('2026-12-18T15:00:00Z');
+    const db = openDatabase(':memory:');
+    const store = new Store(db);
+    const config = makeTestConfig({ BOT_NAME: 'ICEstente', WA_SHADOW_MODE: 'false' });
+    const sink = new FakeLogSink({ clock });
+    const budget = new BudgetLedger(':memory:');
+    const llm = new FakeLlm();
+    const authHandle = createSqliteAuthState(':memory:');
+    const groupId = '1203630444@g.us';
+
+    const chunkSize = 1024 * 1024; // 1 MB per streamed chunk
+    const stats = new Map<string, { yielded: number; totalChunks: number; aborted: boolean; destroyed: boolean }>();
+    const sockets: FakeBaileysSocket[] = [];
+
+    const wa = new BaileysAdapter({
+      config,
+      store,
+      log: sink.logger,
+      clock,
+      authHandle,
+      fetchVersion: async () => [2, 3000, 1],
+      socketFactory: () => {
+        const s = new FakeBaileysSocket();
+        s.groups.set(groupId, {
+          id: groupId,
+          subject: 'Grupo Mídia',
+          owner: undefined,
+          participants: [
+            { id: '999000111@lid' },
+            { id: '5511999991111@s.whatsapp.net' },
+            { id: '8613800138000@s.whatsapp.net' },
+          ],
+        });
+        sockets.push(s);
+        return s;
+      },
+      mediaDownloader: async (raw, _sock, opts) => {
+        const id = raw.key.id ?? 'unknown';
+        const totalChunks = raw.message?.imageMessage ? 10 : 16; // 10 MB image (>6 MB) or 16 MB PDF (>12 MB)
+        const entry = { yielded: 0, totalChunks, aborted: false, destroyed: false };
+        stats.set(id, entry);
+        opts?.signal?.addEventListener('abort', () => {
+          entry.aborted = true;
+        });
+
+        let sent = 0;
+        const stream = new Readable({
+          read() {
+            if (sent >= totalChunks) {
+              this.push(null);
+              return;
+            }
+            sent++;
+            entry.yielded = sent;
+            this.push(Buffer.alloc(chunkSize, sent));
+          },
+          destroy(err, cb) {
+            entry.destroyed = true;
+            cb(err);
+          },
+        });
+        return stream;
+      },
+    });
+
+    const engine = new SinoBridgeEngine({ store, wa, llm, budget, config, clock, log: sink.logger });
+    wa.bindHooks({
+      onMessage: (m) => engine.onMessage(m),
+      onCall: (c) => engine.onCall(c),
+      onParticipantsChanged: (id, change) => engine.onParticipantsChanged(id, change),
+      onDisconnect: () => engine.onDisconnect(),
+      onReconnect: () => engine.onReconnect(),
+      registerIdentities: (refs) => engine.auth.registerIdentities(refs),
+      processPendingLeaves: () => engine.processPendingLeaves(),
+      drainTranscriptions: () => engine.drainTranscriptions(),
+    });
+
+    try {
+      await wa.start();
+      const sock = sockets[0]!;
+      sock.emit('connection.update', { connection: 'open' });
+      await new Promise((r) => setTimeout(r, 15));
+
+      const tsSec = Math.floor(clock.now() / 1000) + 1;
+      // 1. Image with omitted fileLength (actual stream = 10 MB) -> must abort right after crossing 6 MB!
+      // 2. PDF with understated fileLength=2048 (actual stream = 16 MB) -> must abort right after crossing 12 MB!
+      sock.emit('messages.upsert', {
+        type: 'notify',
+        messages: [
+          {
+            key: { remoteJid: groupId, id: 'stream_big_img', fromMe: false, participant: '8613800138000@s.whatsapp.net' },
+            pushName: 'Wei',
+            messageTimestamp: tsSec,
+            message: {
+              imageMessage: {
+                mimetype: 'image/jpeg',
+                directPath: '/v/stream_img',
+                mediaKey: new Uint8Array([1, 2, 3]),
+              },
+            },
+          } as unknown as WAMessage,
+          {
+            key: { remoteJid: groupId, id: 'ask_stream_img', fromMe: false, participant: '5511999991111@s.whatsapp.net' },
+            pushName: 'Daniel',
+            messageTimestamp: tsSec + 1,
+            message: {
+              extendedTextMessage: {
+                text: '@ICEstente',
+                contextInfo: { mentionedJid: ['999000111@lid'], stanzaId: 'stream_big_img', quotedMessage: { imageMessage: {} } },
+              },
+            },
+          } as unknown as WAMessage,
+          {
+            key: { remoteJid: groupId, id: 'stream_big_pdf', fromMe: false, participant: '8613800138000@s.whatsapp.net' },
+            pushName: 'Wei',
+            messageTimestamp: tsSec + 2,
+            message: {
+              documentMessage: {
+                mimetype: 'application/pdf',
+                fileName: 'Relatorio_Realmente_Grande.pdf',
+                fileLength: 2048,
+                directPath: '/v/stream_pdf',
+                mediaKey: new Uint8Array([4, 5, 6]),
+              },
+            },
+          } as unknown as WAMessage,
+          {
+            key: { remoteJid: groupId, id: 'ask_stream_pdf', fromMe: false, participant: '5511999991111@s.whatsapp.net' },
+            pushName: 'Daniel',
+            messageTimestamp: tsSec + 3,
+            message: {
+              extendedTextMessage: {
+                text: '@ICEstente',
+                contextInfo: { mentionedJid: ['999000111@lid'], stanzaId: 'stream_big_pdf', quotedMessage: { documentMessage: {} } },
+              },
+            },
+          } as unknown as WAMessage,
+        ],
+      });
+
+      await wa.waitForInFlight();
+      await engine.flushBatches();
+
+      const imgStat = stats.get('stream_big_img')!;
+      assert.ok(imgStat);
+      assert.equal(imgStat.aborted, true, 'image download signal must be aborted on cap breach');
+      assert.equal(imgStat.destroyed, true, 'image stream must be destroyed immediately');
+      assert.ok(imgStat.yielded < imgStat.totalChunks, `image stream must stop early (${imgStat.yielded}/${imgStat.totalChunks})`);
+
+      const pdfStat = stats.get('stream_big_pdf')!;
+      assert.ok(pdfStat);
+      assert.equal(pdfStat.aborted, true, 'PDF download signal must be aborted on cap breach');
+      assert.equal(pdfStat.destroyed, true, 'PDF stream must be destroyed immediately');
+      assert.ok(pdfStat.yielded < pdfStat.totalChunks, `PDF stream must stop early (${pdfStat.yielded}/${pdfStat.totalChunks})`);
+
+      const imgRow = store.getMessageByWaId(groupId, 'stream_big_img')!;
+      assert.equal(imgRow.mediaStatus, 'skipped');
+      assert.equal(imgRow.mediaRef, null, 'media_ref must be discarded after oversized stream abort');
+      assert.ok((imgRow.mediaBytes ?? 0) > MAX_IMAGE_BYTES);
+
+      const pdfRow = store.getMessageByWaId(groupId, 'stream_big_pdf')!;
+      assert.equal(pdfRow.mediaStatus, 'skipped');
+      assert.equal(pdfRow.mediaRef, null, 'media_ref must be discarded after oversized stream abort');
+      assert.ok((pdfRow.mediaBytes ?? 0) > MAX_DOCUMENT_BYTES);
+
+      assert.equal(llm.extractMediaCalls.length, 0);
+      assert.equal(llm.respondCalls.length, 0);
+      assert.equal(sock.sent.length, 2);
+      assert.match(sock.sent[0]!.text, /6 MB/);
+      assert.match(sock.sent[1]!.text, /12 MB/);
+    } finally {
       await wa.stop();
       authHandle.close();
       db.close();

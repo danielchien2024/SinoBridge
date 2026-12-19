@@ -485,14 +485,17 @@ export class Store {
     return row ? toMessage(row) : null;
   }
 
-  /** Permanently skips an unsupported or oversized file and drops `media_ref`. */
+  /** Permanently skips an unsupported or oversized file, drops `media_ref`, and refreshes FTS. */
   skipMedia(id: number, actualBytes?: number): void {
-    this.run(
-      `UPDATE messages
-       SET media_status = 'skipped', media_ref = NULL, media_bytes = COALESCE(?, media_bytes)
-       WHERE id = ?`,
-      actualBytes ?? null, id,
-    );
+    transaction(this.db, () => {
+      this.run(
+        `UPDATE messages
+         SET media_status = 'skipped', media_ref = NULL, media_bytes = COALESCE(?, media_bytes)
+         WHERE id = ?`,
+        actualBytes ?? null, id,
+      );
+      this.reindex(id);
+    });
   }
 
   /** Startup recovery: resets interrupted in-flight media extractions without losing `media_ref`. */
@@ -504,8 +507,14 @@ export class Store {
     ).changes;
   }
 
-  /** Returns recent eligible unopened images/documents for contextual selection (respecting optional ICE audience). */
-  recentPendingMedia(chatIds: readonly string[], beforeId: number, limit: number, audience?: { chatId: string; iceId: string }): StoredMessage[] {
+  /** Returns recent eligible unopened images/documents within the age window for contextual selection (respecting optional ICE audience). */
+  recentPendingMedia(
+    chatIds: readonly string[],
+    beforeId: number,
+    limit: number,
+    sinceTs: number,
+    audience?: { chatId: string; iceId: string },
+  ): StoredMessage[] {
     if (limit <= 0 || chatIds.length === 0) return [];
     const localChatId = audience?.chatId ?? null;
     const iceId = audience?.iceId ?? null;
@@ -513,13 +522,14 @@ export class Store {
       `SELECT * FROM messages
        WHERE chat_id IN (SELECT value FROM json_each(?))
          AND id < ?
+         AND ts >= ?
          AND is_bot = 0
          AND kind IN ('image', 'document')
          AND COALESCE(media_status, 'none') = 'none'
          AND media_ref IS NOT NULL
          AND (? IS NULL OR chat_id = ? OR ice_audience = ?)
        ORDER BY ts DESC, id DESC LIMIT ?`,
-      JSON.stringify(chatIds), beforeId, iceId, localChatId, iceId, limit,
+      JSON.stringify(chatIds), beforeId, sinceTs, iceId, localChatId, iceId, limit,
     ).map(toMessage);
   }
 

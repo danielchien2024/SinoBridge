@@ -16,7 +16,7 @@ import makeWASocket, {
 import qrcode from 'qrcode-terminal';
 import type { ParticipantChange } from '../app/auth-service.ts';
 import type { Clock, GroupInfo, Logger, WhatsAppPort } from '../app/ports.ts';
-import { systemClock } from '../app/ports.ts';
+import { MediaTooLargeError, systemClock } from '../app/ports.ts';
 import type { Config } from '../config.ts';
 import { isGroupJid, normalizeJid, phoneFromJid } from '../domain/identity.ts';
 import type { BotIdentity } from '../domain/interaction.ts';
@@ -68,6 +68,13 @@ export interface BaileysSocketLike {
   updateMediaMessage(msg: WAMessage): Promise<WAMessage>;
 }
 
+export type MediaDownloadResult = Buffer | Uint8Array | AsyncIterable<Uint8Array>;
+export type MediaDownloader = (
+  msg: WAMessage,
+  sock: BaileysSocketLike,
+  opts?: { signal?: AbortSignal },
+) => Promise<MediaDownloadResult>;
+
 export interface BaileysAdapterOptions {
   config: Config;
   store: Store;
@@ -80,7 +87,7 @@ export interface BaileysAdapterOptions {
   /** Optional override for WA Web version fetch (unit tests). */
   fetchVersion?: () => Promise<[number, number, number] | undefined>;
   /** Optional override for media download (unit tests). */
-  mediaDownloader?: (msg: WAMessage, sock: BaileysSocketLike) => Promise<Buffer>;
+  mediaDownloader?: MediaDownloader;
   /** Optional handler called when a QR code is emitted for terminal pairing. */
   onQr?: (qr: string) => void;
   /** Optional handler called when an 8-digit pairing code is generated. */
@@ -103,6 +110,51 @@ const SILENT_LOGGER: NonNullable<UserFacingSocketConfig['logger']> = {
   error: noop,
 };
 
+async function readBoundedMedia(
+  source: MediaDownloadResult,
+  maxBytes: number | undefined,
+  controller: AbortController,
+): Promise<Buffer> {
+  if (source instanceof Uint8Array) {
+    if (maxBytes !== undefined && source.byteLength > maxBytes) {
+      throw new MediaTooLargeError(maxBytes, source.byteLength);
+    }
+    return Buffer.isBuffer(source) ? source : Buffer.from(source.buffer, source.byteOffset, source.byteLength);
+  }
+
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  const stream = source as { destroy?: (err?: Error) => void; on?: (ev: string, fn: () => void) => void };
+  try {
+    for await (const rawChunk of source) {
+      const chunk = rawChunk instanceof Uint8Array ? rawChunk : Buffer.from(rawChunk);
+      total += chunk.byteLength;
+      if (maxBytes !== undefined && total > maxBytes) {
+        chunks.length = 0;
+        stream.on?.('error', noop);
+        controller.abort();
+        stream.destroy?.();
+        throw new MediaTooLargeError(maxBytes, total);
+      }
+      chunks.push(chunk);
+    }
+  } catch (err) {
+    if (!(err instanceof MediaTooLargeError)) {
+      chunks.length = 0;
+      stream.on?.('error', noop);
+      controller.abort();
+      stream.destroy?.();
+    }
+    throw err;
+  }
+
+  if (chunks.length === 1) {
+    const only = chunks[0]!;
+    return Buffer.isBuffer(only) ? only : Buffer.from(only.buffer, only.byteOffset, only.byteLength);
+  }
+  return Buffer.concat(chunks, total);
+}
+
 /**
  * Baileys v7 adapter implementing `WhatsAppPort`.
  * - Persists auth & Signal keys in an isolated `node:sqlite` DB (`wa-session.db`).
@@ -117,7 +169,7 @@ export class BaileysAdapter implements WhatsAppPort {
   private readonly clock: Clock;
   private readonly socketFactory: (cfg: UserFacingSocketConfig) => BaileysSocketLike;
   private readonly fetchVersion: () => Promise<[number, number, number] | undefined>;
-  private readonly mediaDownloader: (msg: WAMessage, sock: BaileysSocketLike) => Promise<Buffer>;
+  private readonly mediaDownloader: MediaDownloader;
   private readonly onQr: (qr: string) => void;
   private readonly onPairingCode: (code: string) => void;
 
@@ -166,11 +218,11 @@ export class BaileysAdapter implements WhatsAppPort {
       });
     this.mediaDownloader =
       opts.mediaDownloader ??
-      (async (msg, sock) =>
+      ((msg, sock, dlOpts) =>
         downloadMediaMessage(
           msg,
-          'buffer',
-          {},
+          'stream',
+          dlOpts?.signal ? { options: { signal: dlOpts.signal } } : {},
           { logger: SILENT_LOGGER, reuploadRequest: (m) => sock.updateMediaMessage(m) },
         ));
     this.onQr =
@@ -228,15 +280,21 @@ export class BaileysAdapter implements WhatsAppPort {
     return this.downloadStoredMedia(mediaRef, 'audio/ogg');
   }
 
-  async downloadMedia(mediaRef: string): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
-    return this.downloadStoredMedia(mediaRef, 'application/octet-stream');
+  async downloadMedia(mediaRef: string, opts?: { maxBytes?: number }): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
+    return this.downloadStoredMedia(mediaRef, 'application/octet-stream', opts?.maxBytes);
   }
 
-  private async downloadStoredMedia(mediaRef: string, fallbackMime: string): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
+  private async downloadStoredMedia(
+    mediaRef: string,
+    fallbackMime: string,
+    maxBytes?: number,
+  ): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
     if (!this.sock || this.phase !== 'open') throw new Error('WhatsApp socket is not connected');
     const raw = deserializeMediaRef(mediaRef);
     if (!raw) return null;
-    const buf = await this.mediaDownloader(raw, this.sock);
+    const controller = new AbortController();
+    const source = await this.mediaDownloader(raw, this.sock, { signal: controller.signal });
+    const buf = await readBoundedMedia(source, maxBytes, controller);
     const inner = normalizeMessageContent(raw.message);
     const rawMime =
       inner?.audioMessage?.mimetype ??

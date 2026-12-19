@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { buildExtractMediaUserPrompt } from '../src/ai/prompts.ts';
 import { SinoBridgeEngine } from '../src/app/engine.ts';
+import { PENDING_MEDIA_WINDOW_MS } from '../src/app/media-extractor.ts';
 import { LlmError } from '../src/app/ports.ts';
 import { BudgetLedger } from '../src/budget/ledger.ts';
 import { GEMINI_MEDIA_MODEL, GEMINI_MODEL } from '../src/budget/pricing.ts';
@@ -419,9 +421,10 @@ describe('Stage 1 media extraction & contextual selection (offline)', () => {
     assert.equal(llm.extractMediaCalls.length, 0, '0 extractions when selector returns empty');
 
     // 2. Unquoted question in dm_ice where selector picks 4 IDs -> clamped strictly to max 3 extractions on neon + answered in SAME interaction!
+    let extractSeq = 0;
     llm.onSelectMedia = async () => ({ selectedIds: [...fileIds], usage: { inputTokens: 180, outputTokens: 20 } });
-    llm.onExtractMedia = async (input) => ({
-      extract: `Tipo: Fatura\nValores/Itens: ${input.fileName} = US$ 1.000`,
+    llm.onExtractMedia = async () => ({
+      extract: `Tipo: Fatura\nValores/Itens: Item #${++extractSeq} = US$ 1.000`,
       usage: { inputTokens: 500, outputTokens: 60 },
     });
     const rThree = await engine.onMessage(dmIceMsg('dm_q_three', { text: 'Quais os valores nas faturas do grupo?', timestamp: clock.now() + 2000 }));
@@ -476,5 +479,311 @@ describe('Stage 1 media extraction & contextual selection (offline)', () => {
     // Subsequent call still admitted even well above US$ 100!
     const r2 = await engine.onMessage(dmIceMsg('dm_zero_2', { text: 'Confirmado?', timestamp: clock.now() + 1000 }));
     assert.equal(r2.status, 'replied');
+  });
+
+  it('keeps SHA-256 extraction content-only (no caption or fileName) so cross-chat cache reuse never leaks metadata', async () => {
+    const { engine, wa, llm, store, clock, groupId } = setupMedia();
+    const otherGroup = '1203630511@g.us';
+    wa.groups.set(otherGroup, [
+      { jid: '5511900000000@s.whatsapp.net', phone: '5511900000000' },
+      { jid: AUTH, phone: '5511999991111' },
+      { jid: '8613800138000@s.whatsapp.net', phone: '8613800138000' },
+    ]);
+    wa.groupNames.set(otherGroup, 'Fornecedor B');
+
+    const sharedPdf = new Uint8Array([37, 80, 68, 70, 45, 49, 46, 55, 10, 42]);
+    wa.mediaFiles.set('ref_chat_a', { bytes: sharedPdf, mimeType: 'application/pdf' });
+    wa.mediaFiles.set('ref_chat_b', { bytes: sharedPdf, mimeType: 'application/pdf' });
+
+    llm.onExtractMedia = async (input) => {
+      assert.equal('fileName' in input, false, 'extraction input must not include fileName');
+      assert.equal('caption' in input, false, 'extraction input must not include caption');
+      const prompt = buildExtractMediaUserPrompt(input);
+      assert.equal(prompt.includes('Segredo_Cliente_Alpha.pdf'), false);
+      assert.equal(prompt.includes('Margem confidencial'), false);
+      return {
+        extract: 'Tipo: Documento PDF\nResumo: Especificação técnica padrão do lote 42.',
+        usage: { inputTokens: 700, outputTokens: 90 },
+      };
+    };
+
+    // 1. Chat A extracts the PDF with a confidential filename and caption.
+    const rA = await engine.onMessage(grpMsg(groupId, {
+      messageId: 'chat_a_pdf',
+      sender: { jid: AUTH, phone: '5511999991111' },
+      senderName: 'Daniel',
+      kind: 'document',
+      text: '@ICEstente Margem confidencial de 40% só para Alpha',
+      media: { mimeType: 'application/pdf', fileName: 'Segredo_Cliente_Alpha.pdf', fileBytes: sharedPdf.byteLength, mediaRef: 'ref_chat_a' },
+      timestamp: clock.now(),
+    }));
+    assert.equal(rA.status, 'replied');
+    assert.equal(llm.extractMediaCalls.length, 1);
+
+    // 2. Chat B receives the exact same PDF bytes with its own filename & caption -> SHA-256 cache hit at 0 LLM cost!
+    const rB = await engine.onMessage(grpMsg(otherGroup, {
+      messageId: 'chat_b_pdf',
+      sender: { jid: AUTH, phone: '5511999991111' },
+      senderName: 'Daniel',
+      kind: 'document',
+      text: '@ICEstente Conferir especificação padrão',
+      media: { mimeType: 'application/pdf', fileName: 'Manual_Publico.pdf', fileBytes: sharedPdf.byteLength, mediaRef: 'ref_chat_b' },
+      timestamp: clock.now() + 2000,
+    }));
+    assert.equal(rB.status, 'replied');
+    assert.equal(llm.extractMediaCalls.length, 1, 'identical SHA-256 bytes in another chat must reuse extraction at 0 cost');
+
+    // Chat B keeps its own filename/caption and never sees Chat A's filename/caption anywhere.
+    const storedA = store.getMessageByWaId(groupId, 'chat_a_pdf')!;
+    const storedB = store.getMessageByWaId(otherGroup, 'chat_b_pdf')!;
+    assert.equal(storedB.mediaName, 'Manual_Publico.pdf');
+    assert.equal(storedB.text, '@ICEstente Conferir especificação padrão');
+    assert.equal(storedB.mediaExtract, 'Tipo: Documento PDF\nResumo: Especificação técnica padrão do lote 42.');
+    assert.equal(storedB.mediaExtract.includes('Alpha'), false);
+    assert.equal(storedB.mediaExtract.includes('Margem confidencial'), false);
+
+    const respondB = llm.respondCalls.at(-1)!;
+    assert.equal(respondB.targets[0]?.mediaName, 'Manual_Publico.pdf');
+    assert.equal(respondB.targets[0]?.text, '@ICEstente Conferir especificação padrão');
+    assert.equal(JSON.stringify(respondB).includes('Segredo_Cliente_Alpha'), false);
+    assert.equal(JSON.stringify(respondB).includes('Margem confidencial'), false);
+    assert.equal(store.search(otherGroup, buildFtsQuery(['Alpha'])!, 5).length, 0);
+    assert.equal(store.search(otherGroup, buildFtsQuery(['Manual', 'Publico'])!, 5)[0]?.id, storedB.id);
+
+    // Chat A still preserves its own filename, caption, FTS search, and memory consolidation.
+    assert.equal(storedA.mediaName, 'Segredo_Cliente_Alpha.pdf');
+    assert.equal(store.search(groupId, buildFtsQuery(['Segredo', 'Alpha'])!, 5)[0]?.id, storedA.id);
+    assert.equal(store.search(groupId, buildFtsQuery(['confidencial'])!, 5)[0]?.id, storedA.id);
+    await engine.memory.idle();
+    const memA = llm.consolidateCalls.find((c) => c.messages.some((m) => m.id === storedA.id))?.messages.find((m) => m.id === storedA.id);
+    assert.equal(memA?.mediaName, 'Segredo_Cliente_Alpha.pdf');
+    assert.equal(memA?.text, '@ICEstente Margem confidencial de 40% só para Alpha');
+  });
+
+  it('limits complementary pending-media lookup to 72h while preserving older unopened files matched by text search', async () => {
+    const { engine, wa, llm, store, clock, groupId } = setupMedia({ HISTORY_WINDOW_MESSAGES: '10' });
+    const t0 = clock.now();
+
+    // 1. Old unopened PDF stored at t0 (outside 72h later).
+    const oldPdfBytes = new Uint8Array([37, 80, 68, 70, 77, 1]);
+    wa.mediaFiles.set('ref_old_pdf', { bytes: oldPdfBytes, mimeType: 'application/pdf' });
+    await engine.onMessage(grpMsg(groupId, {
+      messageId: 'g_old_pdf',
+      senderName: 'Wei',
+      kind: 'document',
+      text: 'Minuta antiga do container X99',
+      media: { mimeType: 'application/pdf', fileName: 'Contrato_Porto_2025.pdf', fileBytes: oldPdfBytes.byteLength, mediaRef: 'ref_old_pdf' },
+      timestamp: t0,
+    }));
+    const oldPdfId = store.getMessageByWaId(groupId, 'g_old_pdf')!.id;
+
+    // Advance 72h + 1 minute (> 72h window) and push g_old_pdf outside the 10-message recent window.
+    clock.advance(PENDING_MEDIA_WINDOW_MS + 60_000);
+    for (let i = 1; i <= 12; i++) {
+      await engine.onMessage(grpMsg(groupId, {
+        messageId: `g_fill_${i}`,
+        senderName: 'Ana',
+        text: `Conversa rotineira numero ${i}`,
+        timestamp: clock.now() - (15 - i) * 1000,
+      }));
+    }
+
+    // 2. Unrelated question in group -> old file is >72h and not in context/FTS -> 0 selectMedia calls!
+    const rGrpUnrelated = await engine.onMessage(grpMsg(groupId, {
+      messageId: 'g_ask_unrelated',
+      sender: { jid: AUTH, phone: '5511999991111' },
+      senderName: 'Daniel',
+      text: '@ICEstente qual horario combinamos para o almoco?',
+      timestamp: clock.now(),
+    }));
+    assert.equal(rGrpUnrelated.status, 'replied');
+    assert.equal(llm.selectMediaCalls.length, 0, 'must not call selectMedia when only unopened files are >72h and unmatched');
+
+    // 3. Unrelated question in dm_ice -> group old file is >72h and not in context/FTS -> 0 selectMedia calls!
+    const rDmUnrelated = await engine.onMessage(dmIceMsg('dm_ask_unrelated', {
+      text: 'Qual horario combinamos para o almoco?',
+      timestamp: clock.now() + 1000,
+    }));
+    assert.equal(rDmUnrelated.status, 'replied');
+    assert.equal(llm.selectMediaCalls.length, 0, 'dm_ice must not call selectMedia for >72h unmatched group files');
+
+    // 4. Add 12 recent (<72h) unopened images so complementary lookup is full, then ask about the OLD file by filename/caption:
+    //    text search brings g_old_pdf into context and it MUST survive candidate truncation!
+    for (let i = 1; i <= 12; i++) {
+      wa.mediaFiles.set(`ref_recent_${i}`, { bytes: new Uint8Array([0xff, 0xd8, i]), mimeType: 'image/jpeg' });
+      await engine.onMessage(grpMsg(groupId, {
+        messageId: `g_recent_img_${i}`,
+        senderName: 'Ana',
+        kind: 'image',
+        media: { mimeType: 'image/jpeg', fileBytes: 3, mediaRef: `ref_recent_${i}` },
+        timestamp: clock.now() + 2000 + i * 100,
+      }));
+    }
+
+    llm.onSelectMedia = async (input) => {
+      assert.ok(
+        input.candidates.some((c) => c.id === oldPdfId && c.fileName === 'Contrato_Porto_2025.pdf'),
+        'older unopened file matched by text search must enter selection candidates even alongside 12 recent files',
+      );
+      return { selectedIds: [oldPdfId], usage: { inputTokens: 200, outputTokens: 20 } };
+    };
+    llm.onExtractMedia = async () => ({
+      extract: 'Tipo: Contrato PDF\nResumo: Container X99 vence dia 30.',
+      usage: { inputTokens: 600, outputTokens: 80 },
+    });
+
+    const rDmMatched = await engine.onMessage(dmIceMsg('dm_ask_old_pdf', {
+      text: 'O que diz o Contrato_Porto_2025 sobre o container X99?',
+      timestamp: clock.now() + 5000,
+    }));
+    assert.equal(rDmMatched.status, 'replied');
+    assert.equal(llm.selectMediaCalls.length, 1);
+    assert.equal(store.getMessage(oldPdfId)?.mediaStatus, 'done');
+    assert.ok(llm.respondCalls.at(-1)!.context.some((m) => m.id === oldPdfId && m.mediaExtract?.includes('Container X99')));
+
+    // 5. Same preservation check in group via text search (for another >72h unopened file matched by caption/type/sender),
+    //    plus a file within 72h (71h old) that IS still eligible via complementary lookup even outside recent 10!
+    const oldCsvBytes = new TextEncoder().encode('item,preco\nB,500');
+    wa.mediaFiles.set('ref_old_csv', { bytes: oldCsvBytes, mimeType: 'text/csv' });
+    await engine.onMessage(grpMsg(groupId, {
+      messageId: 'g_old_csv',
+      senderName: 'Carlos',
+      kind: 'document',
+      text: 'Planilha historica da alfandega',
+      media: { mimeType: 'text/csv', fileName: 'Alfandega_2025.csv', fileBytes: oldCsvBytes.byteLength, mediaRef: 'ref_old_csv' },
+      timestamp: clock.now() + 6000,
+    }));
+    const oldCsvId = store.getMessageByWaId(groupId, 'g_old_csv')!.id;
+
+    // Advance 72h + 1 minute so the 12 images and g_old_csv are now >72h old, and push them outside recent 10.
+    clock.advance(PENDING_MEDIA_WINDOW_MS + 60_000);
+    for (let i = 1; i <= 12; i++) {
+      await engine.onMessage(grpMsg(groupId, {
+        messageId: `g_fill2_${i}`,
+        senderName: 'Ana',
+        text: `Mensagem recente ciclo dois ${i}`,
+        timestamp: clock.now() - (15 - i) * 1000,
+      }));
+    }
+
+    // Unrelated group ask -> 0 selectMedia calls again!
+    const selCallsBefore = llm.selectMediaCalls.length;
+    await engine.onMessage(grpMsg(groupId, {
+      messageId: 'g_ask_unrelated_2',
+      sender: { jid: AUTH, phone: '5511999991111' },
+      text: '@ICEstente tudo certo por ai?',
+      timestamp: clock.now(),
+    }));
+    assert.equal(llm.selectMediaCalls.length, selCallsBefore);
+
+    // Group ask matching caption -> text search recovers g_old_csv into selectMedia candidates!
+    llm.onSelectMedia = async (input) => {
+      assert.deepEqual(input.candidates.map((c) => c.id), [oldCsvId]);
+      return { selectedIds: [oldCsvId], usage: { inputTokens: 150, outputTokens: 15 } };
+    };
+    const rGrpMatched = await engine.onMessage(grpMsg(groupId, {
+      messageId: 'g_ask_old_csv',
+      sender: { jid: AUTH, phone: '5511999991111' },
+      text: '@ICEstente qual o preco na planilha da alfandega?',
+      timestamp: clock.now() + 1000,
+    }));
+    assert.equal(rGrpMatched.status, 'replied');
+    assert.equal(llm.selectMediaCalls.length, selCallsBefore + 1);
+    assert.equal(store.getMessage(oldCsvId)?.mediaStatus, 'done');
+
+    // 6. Unopened file within 72h (71h old) and outside recent 10 messages IS still picked up by complementary lookup.
+    wa.mediaFiles.set('ref_within_72h', { bytes: new Uint8Array([0xff, 0xd8, 99]), mimeType: 'image/jpeg' });
+    await engine.onMessage(grpMsg(groupId, {
+      messageId: 'g_img_71h',
+      senderName: 'Wei',
+      kind: 'image',
+      media: { mimeType: 'image/jpeg', fileBytes: 3, mediaRef: 'ref_within_72h' },
+      timestamp: clock.now() + 2000,
+    }));
+    const img71hId = store.getMessageByWaId(groupId, 'g_img_71h')!.id;
+    clock.advance(71 * 60 * 60 * 1000);
+    for (let i = 1; i <= 12; i++) {
+      await engine.onMessage(grpMsg(groupId, {
+        messageId: `g_fill3_${i}`,
+        senderName: 'Ana',
+        text: `Ciclo tres mensagem ${i}`,
+        timestamp: clock.now() - (15 - i) * 1000,
+      }));
+    }
+    llm.onSelectMedia = async (input) => {
+      assert.deepEqual(input.candidates.map((c) => c.id), [img71hId]);
+      return { selectedIds: [], usage: { inputTokens: 150, outputTokens: 15 } };
+    };
+    await engine.onMessage(grpMsg(groupId, {
+      messageId: 'g_ask_within_72h',
+      sender: { jid: AUTH, phone: '5511999991111' },
+      text: '@ICEstente alguma novidade?',
+      timestamp: clock.now(),
+    }));
+    assert.equal(llm.selectMediaCalls.length, selCallsBefore + 2);
+  });
+
+  it('aborts download and skips oversized media when metadata omits or understates file size', async () => {
+    const { engine, wa, llm, store, clock, groupId } = setupMedia();
+
+    // Image with omitted fileBytes and PDF with understated fileBytes (1 KB reported, 13 MB real).
+    wa.mediaFiles.set('ref_unreported_img', { bytes: new Uint8Array(MAX_IMAGE_BYTES + 1024), mimeType: 'image/jpeg' });
+    wa.mediaFiles.set('ref_understated_pdf', { bytes: new Uint8Array(MAX_DOCUMENT_BYTES + 2048), mimeType: 'application/pdf' });
+
+    await engine.onMessage(grpMsg(groupId, {
+      messageId: 'g_img_no_size',
+      kind: 'image',
+      media: { mimeType: 'image/jpeg', mediaRef: 'ref_unreported_img' },
+      timestamp: clock.now(),
+    }));
+    await engine.onMessage(grpMsg(groupId, {
+      messageId: 'g_pdf_small_meta',
+      kind: 'document',
+      media: { mimeType: 'application/pdf', fileName: 'Catalogo.pdf', fileBytes: 1024, mediaRef: 'ref_understated_pdf' },
+      timestamp: clock.now() + 1000,
+    }));
+
+    const rImg = await engine.onMessage(grpMsg(groupId, {
+      messageId: 'q_img_no_size',
+      sender: { jid: AUTH, phone: '5511999991111' },
+      text: '@ICEstente',
+      quoted: { messageId: 'g_img_no_size' },
+      timestamp: clock.now() + 2000,
+    }));
+    assert.equal(rImg.status, 'replied');
+    assert.match(wa.sent.at(-1)!.text, /6 MB/);
+    const imgRow = store.getMessageByWaId(groupId, 'g_img_no_size')!;
+    assert.equal(imgRow.mediaStatus, 'skipped');
+    assert.equal(imgRow.mediaRef, null);
+    assert.ok((imgRow.mediaBytes ?? 0) > MAX_IMAGE_BYTES);
+
+    const rPdf = await engine.onMessage(grpMsg(groupId, {
+      messageId: 'q_pdf_small_meta',
+      sender: { jid: AUTH, phone: '5511999991111' },
+      text: '@ICEstente',
+      quoted: { messageId: 'g_pdf_small_meta' },
+      timestamp: clock.now() + 3000,
+    }));
+    assert.equal(rPdf.status, 'replied');
+    assert.match(wa.sent.at(-1)!.text, /12 MB/);
+    const pdfRow = store.getMessageByWaId(groupId, 'g_pdf_small_meta')!;
+    assert.equal(pdfRow.mediaStatus, 'skipped');
+    assert.equal(pdfRow.mediaRef, null);
+    assert.ok((pdfRow.mediaBytes ?? 0) > MAX_DOCUMENT_BYTES);
+    assert.equal(llm.extractMediaCalls.length, 0);
+    assert.equal(llm.respondCalls.length, 0);
+
+    // Repeating quote on the already-skipped PDF performs 0 extra downloads and still replies with 12 MB cap!
+    const downloadsBefore = wa.mediaDownloadCalls;
+    const rPdfAgain = await engine.onMessage(grpMsg(groupId, {
+      messageId: 'q_pdf_small_meta_2',
+      sender: { jid: AUTH, phone: '5511999991111' },
+      text: '@ICEstente',
+      quoted: { messageId: 'g_pdf_small_meta' },
+      timestamp: clock.now() + 4000,
+    }));
+    assert.equal(rPdfAgain.status, 'replied');
+    assert.match(wa.sent.at(-1)!.text, /12 MB/);
+    assert.equal(wa.mediaDownloadCalls, downloadsBefore);
   });
 });

@@ -114,15 +114,10 @@ export const SELECT_MEDIA_JSON_SCHEMA = {
 } as const;
 
 export function buildExtractMediaUserPrompt(input: ExtractMediaInput): string {
-  const meta: string[] = [
-    `tipo: ${input.kind}`,
-    `mime: ${input.mimeType}`,
-    ...(input.fileName ? [`arquivo: ${input.fileName}`] : []),
-    ...(input.caption?.trim() ? [`legenda_original: ${input.caption.trim()}`] : []),
-  ];
   const lines = [
     '<MEDIA_META>',
-    ...meta,
+    `tipo: ${input.kind}`,
+    `mime: ${input.mimeType}`,
     '</MEDIA_META>',
     '',
     'Extraia a ficha estruturada, fiel e enxuta deste arquivo.',

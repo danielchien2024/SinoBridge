@@ -168,6 +168,13 @@ export function extractTruncatedRespondJson(raw: string): { text: string; should
   return text ? { text, shouldConsolidate } : null;
 }
 
+/** Wraps a Uint8Array in a Buffer view without copying its underlying ArrayBuffer. */
+export function toBufferView(bytes: Uint8Array): Buffer {
+  return Buffer.isBuffer(bytes)
+    ? bytes
+    : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
 export class GeminiLlmAdapter implements LlmPort {
   private readonly models: GeminiModelsClient;
   private readonly botName: string;
@@ -191,7 +198,7 @@ export class GeminiLlmAdapter implements LlmPort {
   }
 
   async transcribe(input: TranscribeInput): Promise<TranscribeOutput> {
-    const audioBase64 = Buffer.from(input.audio).toString('base64');
+    const audioBase64 = toBufferView(input.audio).toString('base64');
 
     const res = await this.call({
       model: input.model,
@@ -232,7 +239,7 @@ export class GeminiLlmAdapter implements LlmPort {
     const userPrompt = buildExtractMediaUserPrompt(input);
     const contents = input.data
       ? [
-          { inlineData: { mimeType: input.mimeType, data: Buffer.from(input.data).toString('base64') } },
+          { inlineData: { mimeType: input.mimeType, data: toBufferView(input.data).toString('base64') } },
           { text: userPrompt },
         ]
       : [{ text: userPrompt }];

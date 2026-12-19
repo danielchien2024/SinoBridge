@@ -693,6 +693,7 @@ export class SinoBridgeEngine {
         requestId,
         chatId: msg.chatId,
         triggerId,
+        requestTimestamp: triggerMessage.timestamp,
         query: queryText,
         context: ctx.messages,
         groupNames: Object.fromEntries(groups),

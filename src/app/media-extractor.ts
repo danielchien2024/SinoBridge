@@ -2,17 +2,25 @@ import { createHash } from 'node:crypto';
 import type { BudgetDenyReason, BudgetLedger } from '../budget/ledger.ts';
 import { GEMINI_MEDIA_MODEL, GEMINI_MODEL } from '../budget/pricing.ts';
 import type { Config } from '../config.ts';
-import { classifyMediaAttachment, decodeTextMedia, isMediaAttachmentKind, resolveMediaSpec } from '../domain/media.ts';
+import {
+  classifyMediaAttachment,
+  decodeTextMedia,
+  isMediaAttachmentKind,
+  MAX_DOCUMENT_BYTES,
+  MAX_IMAGE_BYTES,
+  resolveMediaSpec,
+} from '../domain/media.ts';
 import { estimateTokens } from '../domain/text.ts';
 import type { InboundMessage, MediaStatus, StoredMessage, TranscriptStatus } from '../domain/types.ts';
 import { messageTimeFormatter } from '../ai/prompts.ts';
 import type { Store } from '../memory/store.ts';
 import { callPaid, type PaidWork } from './paid-call.ts';
-import type { Clock, LlmPort, Logger, MediaSelectionCandidate, WhatsAppPort } from './ports.ts';
+import { MediaTooLargeError, type Clock, type LlmPort, type Logger, type MediaSelectionCandidate, type WhatsAppPort } from './ports.ts';
 
 const EXTRACT_MAX_OUTPUT_TOKENS = 2048;
 const SELECT_MAX_OUTPUT_TOKENS = 256;
 export const MAX_CONTEXTUAL_MEDIA_SELECT = 3;
+export const PENDING_MEDIA_WINDOW_MS = 72 * 60 * 60 * 1000;
 const MAX_SELECTION_CANDIDATES = 12;
 
 export interface ExtractAttemptResult {
@@ -264,6 +272,7 @@ export class MediaExtractor {
     requestId: number;
     chatId: string;
     triggerId: number;
+    requestTimestamp: number;
     query: string;
     context: readonly StoredMessage[];
     groupNames: Readonly<Record<string, string>>;
@@ -283,22 +292,34 @@ export class MediaExtractor {
       m.id !== input.triggerId &&
       input.readable(m);
 
-    const byId = new Map<number, StoredMessage>();
+    const seen = new Set<number>();
+    const fromContext: StoredMessage[] = [];
     for (const m of input.context) {
-      if (isEligiblePending(m)) byId.set(m.id, m);
+      if (isEligiblePending(m) && !seen.has(m.id)) {
+        seen.add(m.id);
+        fromContext.push(m);
+      }
     }
+    fromContext.sort((a, b) => b.timestamp - a.timestamp || b.id - a.id);
+
+    const fromRecent: StoredMessage[] = [];
+    const sinceTs = input.requestTimestamp - PENDING_MEDIA_WINDOW_MS;
     for (const m of this.store.recentPendingMedia(
       input.candidateChatIds,
       input.triggerId,
       MAX_SELECTION_CANDIDATES,
+      sinceTs,
       input.iceAudience,
     )) {
-      if (isEligiblePending(m)) byId.set(m.id, m);
+      if (isEligiblePending(m) && !seen.has(m.id)) {
+        seen.add(m.id);
+        fromRecent.push(m);
+      }
     }
 
-    const candidates = [...byId.values()]
-      .sort((a, b) => b.timestamp - a.timestamp || b.id - a.id)
-      .slice(0, MAX_SELECTION_CANDIDATES);
+    const candidates = [...fromContext, ...fromRecent]
+      .slice(0, MAX_SELECTION_CANDIDATES)
+      .sort((a, b) => b.timestamp - a.timestamp || b.id - a.id);
 
     if (candidates.length === 0) return { status: 'ok', updatedMessages: [], extractedIds: [] };
 
@@ -422,10 +443,26 @@ export class MediaExtractor {
       return { message: this.store.getMessage(msg.id), status: 'unauthorized' };
     }
 
+    const preSpec = resolveMediaSpec(msg.kind, msg.mediaMime, msg.mediaName);
+    const maxBytes = preSpec?.maxBytes ?? (msg.kind === 'image' ? MAX_IMAGE_BYTES : MAX_DOCUMENT_BYTES);
+    const maxMb = preSpec?.maxMb ?? (msg.kind === 'image' ? 6 : 12);
+
     let payload: { bytes: Uint8Array; mimeType: string } | null = null;
     try {
-      payload = msg.mediaRef ? await this.wa.downloadMedia(msg.mediaRef) : null;
+      payload = msg.mediaRef ? await this.wa.downloadMedia(msg.mediaRef, { maxBytes }) : null;
     } catch (err) {
+      if (err instanceof MediaTooLargeError) {
+        this.store.skipMedia(msg.id, err.receivedBytes);
+        this.log.info('media.skipped_size', {
+          messageId: msg.id,
+          chatId: msg.chatId,
+          kind: msg.kind,
+          mimeType: preSpec?.mimeType ?? msg.mediaMime,
+          bytes: err.receivedBytes,
+          maxBytes: err.maxBytes,
+        });
+        return { message: this.store.getMessage(msg.id), status: 'skipped', reason: 'too_large', maxMb };
+      }
       const permanent = isPermanentDownloadError(err);
       const updated = this.store.failMedia(msg.id, permanent);
       this.log.warn('media.extract_failed', {
@@ -564,8 +601,6 @@ export class MediaExtractor {
           this.llm.extractMedia({
             kind,
             mimeType: spec.mimeType,
-            fileName: msg.mediaName,
-            caption: msg.text,
             textContent: decoded.text,
             textTruncated: decoded.truncated,
             textStats: {
@@ -601,8 +636,6 @@ export class MediaExtractor {
         this.llm.extractMedia({
           kind,
           mimeType: spec.mimeType,
-          fileName: msg.mediaName,
-          caption: msg.text,
           data: bytes,
           model: GEMINI_MEDIA_MODEL,
           maxOutputTokens: EXTRACT_MAX_OUTPUT_TOKENS,

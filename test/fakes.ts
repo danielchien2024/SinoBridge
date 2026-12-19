@@ -1,23 +1,24 @@
 import { loadConfig, type Config } from '../src/config.ts';
 import { createLogger } from '../src/ops/logger.ts';
-import type {
-  Clock,
-  ConsolidateInput,
-  ExtractMediaInput,
-  ExtractMediaOutput,
-  MemoryNote,
-  ExpandQueryInput,
-  ExpandQueryOutput,
-  GroupInfo,
-  LlmPort,
-  Logger,
-  RespondInput,
-  RespondOutput,
-  SelectMediaInput,
-  SelectMediaOutput,
-  TranscribeInput,
-  TranscribeOutput,
-  WhatsAppPort,
+import {
+  MediaTooLargeError,
+  type Clock,
+  type ConsolidateInput,
+  type ExtractMediaInput,
+  type ExtractMediaOutput,
+  type MemoryNote,
+  type ExpandQueryInput,
+  type ExpandQueryOutput,
+  type GroupInfo,
+  type LlmPort,
+  type Logger,
+  type RespondInput,
+  type RespondOutput,
+  type SelectMediaInput,
+  type SelectMediaOutput,
+  type TranscribeInput,
+  type TranscribeOutput,
+  type WhatsAppPort,
 } from '../src/app/ports.ts';
 import type { BotIdentity } from '../src/domain/interaction.ts';
 import type { PersonRef } from '../src/domain/types.ts';
@@ -102,11 +103,16 @@ export class FakeWhatsApp implements WhatsAppPort {
     return this.audios.get(mediaRef) ?? null;
   }
 
-  async downloadMedia(mediaRef: string): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
+  async downloadMedia(mediaRef: string, opts?: { maxBytes?: number }): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
     this.mediaDownloadCalls++;
     const err = this.mediaDownloadErrors.get(mediaRef);
     if (err) throw err;
-    return this.mediaFiles.get(mediaRef) ?? null;
+    const file = this.mediaFiles.get(mediaRef);
+    if (!file) return null;
+    if (opts?.maxBytes !== undefined && file.bytes.byteLength > opts.maxBytes) {
+      throw new MediaTooLargeError(opts.maxBytes, file.bytes.byteLength);
+    }
+    return file;
   }
 
   async sendMessage(chatId: string, text: string, opts?: { replyToWaId?: string }): Promise<{ waId: string }> {
