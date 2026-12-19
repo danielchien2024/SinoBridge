@@ -23,7 +23,7 @@ describe('budget ledger', () => {
       3_000_000 + 15_000_000,
     );
 
-    const ledger = new BudgetLedger(':memory:', unitPrices);
+    const ledger = new BudgetLedger(':memory:', { pricing: unitPrices });
     for (const model of ['unpriced-model', 'constructor']) {
       assert.throws(
         () => ledger.reserve({ task: 'respond', model, passive: false, estimate: { inputTokens: 100, outputTokens: 10 }, now: 1000 }),
@@ -72,7 +72,7 @@ describe('budget ledger', () => {
       `);
       existing.close();
 
-      const first = new BudgetLedger(file, unitPrices);
+      const first = new BudgetLedger(file, { pricing: unitPrices });
       try {
         assert.equal(first.snapshot(now).monthSpentMicros, 300_000);
         const work = first.reserve({ task: 'consolidate', model: 'unit-model', passive: true,
@@ -115,8 +115,8 @@ describe('budget ledger', () => {
       legacy.close();
 
       // Open twice to confirm idempotent migration.
-      new BudgetLedger(file, unitPrices).close();
-      const ledger = new BudgetLedger(file, unitPrices);
+      new BudgetLedger(file, { pricing: unitPrices }).close();
+      const ledger = new BudgetLedger(file, { pricing: unitPrices });
       try {
         const r1 = ledger.reserve({ task: 'transcribe', model: 'unit-model', passive: false, estimate: { inputTokens: 500, outputTokens: 50 }, now });
         assert.ok(r1.ok);
@@ -147,7 +147,7 @@ describe('budget ledger', () => {
 
   it('defaults to US$ 100 monthly budget and allows MONTHLY_BUDGET_USD=0 to track without blocking', () => {
     const now = Date.UTC(2026, 11, 18);
-    const defLedger = new BudgetLedger(':memory:', unitPrices);
+    const defLedger = new BudgetLedger(':memory:', { pricing: unitPrices });
     assert.equal(defLedger.snapshot(now).monthlyLimitMicros, usdToMicros(100));
     assert.equal(defLedger.snapshot(now).monthlyRemainingMicros, usdToMicros(100));
     assert.equal(defLedger.reserve({ task: 'extract_media', model: 'unit-model', passive: false, estimate: { inputTokens: 90_000_000, outputTokens: 0 }, now }).ok, true);

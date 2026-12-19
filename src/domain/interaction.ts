@@ -11,7 +11,7 @@ import type { ChatType, InboundMessage, Intent, Lang, TargetRef } from './types.
  *   is delegated directly to Gemini via `<USER_INSTRUCTION>` and `<CONVERSATION_CONTEXT>`.
  */
 
-export type Interaction =
+type Interaction =
   | { type: 'none' }
   | { type: 'help' }
   | { type: 'request'; intent: Intent; instruction: string; target: TargetRef };
@@ -22,22 +22,18 @@ export interface BotIdentity {
   name: string;
 }
 
-export interface ClassifyOptions {
+interface ClassifyOptions {
   bot: BotIdentity;
   chatType: ChatType;
-}
-
-function escapeRegex(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 function botMentionPatterns(bot: BotIdentity): string[] {
   const pats: string[] = [];
   for (const id of bot.ids) {
     const user = jidUser(id);
-    if (user) pats.push(`@${escapeRegex(user)}(?!\\d)`);
+    if (user) pats.push(`@${RegExp.escape(user)}(?!\\d)`);
   }
-  pats.push(`@${escapeRegex(bot.name)}(?![\\p{L}\\p{N}])`);
+  pats.push(`@${RegExp.escape(bot.name)}(?![\\p{L}\\p{N}])`);
   return pats;
 }
 
@@ -72,10 +68,6 @@ function parseDirectTranslate(instruction: string): string | null {
   return (m[1] ?? '').trim();
 }
 
-export function mentionsBot(msg: InboundMessage, bot: BotIdentity, textMention = stripBotMentions(msg.text ?? '', bot).mentioned): boolean {
-  return msg.mentions.some(m => isBotRef(m, bot)) || textMention;
-}
-
 function targetFor(msg: InboundMessage, fallback: TargetRef): TargetRef {
   return msg.quoted ? { kind: 'quoted', waId: msg.quoted.messageId } : fallback;
 }
@@ -85,7 +77,7 @@ export function classifyInteraction(msg: InboundMessage, opts: ClassifyOptions):
   const { bot } = opts;
   const raw = (msg.text ?? '').trim();
   const stripped = stripBotMentions(raw, bot);
-  const mentioned = mentionsBot(msg, bot, stripped.mentioned);
+  const mentioned = msg.mentions.some((m) => isBotRef(m, bot)) || stripped.mentioned;
   const instruction = stripped.text;
   const quotedSender = msg.quoted?.sender;
   const replyToBot =
@@ -138,12 +130,12 @@ export function classifyInteraction(msg: InboundMessage, opts: ClassifyOptions):
   return { type: 'none' };
 }
 
-export interface LangProfile {
+interface LangProfile {
   pt: number;
   zh: number;
 }
 
-export interface ResponseLangInput {
+interface ResponseLangInput {
   intent?: Intent;
   instruction: string;
   chatType: ChatType;

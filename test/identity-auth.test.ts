@@ -213,9 +213,14 @@ describe('identity & presence-based authorization', () => {
 
     // In-flight getGroupMetadata resolving AFTER a disconnect must NOT cache active status.
     wa.connected = true;
+    let enteredMeta!: () => void;
+    const metaEntered = new Promise<void>((r) => {
+      enteredMeta = r;
+    });
     let releaseMeta!: () => void;
     const origGet = wa.getGroupMetadata.bind(wa);
     wa.getGroupMetadata = async (id: string) => {
+      enteredMeta();
       await new Promise<void>((r) => {
         releaseMeta = r;
       });
@@ -223,7 +228,7 @@ describe('identity & presence-based authorization', () => {
     };
 
     const evalPromise = auth.evaluateGroup(groupId);
-    await new Promise((r) => setTimeout(r, 10));
+    await metaEntered;
     wa.connected = false;
     auth.onDisconnect();
     releaseMeta();

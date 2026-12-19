@@ -10,7 +10,7 @@ export function hasHan(text: string): boolean {
   return HAN.test(text);
 }
 
-export function countHan(text: string): number {
+function countHan(text: string): number {
   return text.match(HAN_G)?.length ?? 0;
 }
 

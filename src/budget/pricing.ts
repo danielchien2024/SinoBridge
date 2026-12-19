@@ -3,7 +3,7 @@
 export const GEMINI_MODEL = 'gemini-4-hydrogen';
 export const GEMINI_MEDIA_MODEL = 'gemini-4-neon';
 
-export interface ModelPrice {
+interface ModelPrice {
   inputPerMTok: number;
   outputPerMTok: number;
 }
@@ -44,5 +44,4 @@ export function costMicros(price: ModelPrice, usage: TokenUsage): number {
   return Math.ceil(usage.inputTokens * price.inputPerMTok + usage.outputTokens * price.outputPerMTok);
 }
 
-export const microsToUsd = (micros: number): number => micros / 1_000_000;
 export const usdToMicros = (usd: number): number => Math.round(usd * 1_000_000);

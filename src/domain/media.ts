@@ -4,20 +4,20 @@ import type { MessageKind } from './types.ts';
 
 export const MAX_IMAGE_BYTES = 6 * 1024 * 1024;
 export const MAX_DOCUMENT_BYTES = 12 * 1024 * 1024;
-export const MAX_TEXT_MEDIA_LINES = 600;
-export const MAX_TEXT_MEDIA_CHARS = 32_000;
+const MAX_TEXT_MEDIA_LINES = 600;
+const MAX_TEXT_MEDIA_CHARS = 32_000;
 
-export type MediaDelivery = 'inline' | 'text';
-export type MediaSkipReason = 'too_large' | 'unsupported_format';
+type MediaDelivery = 'inline' | 'text';
+type MediaSkipReason = 'too_large' | 'unsupported_format';
 
-export interface MediaSpec {
+interface MediaSpec {
   mimeType: string;
   delivery: MediaDelivery;
   maxBytes: number;
   maxMb: number;
 }
 
-export type MediaAttachmentDecision =
+type MediaAttachmentDecision =
   | { supported: true; spec: MediaSpec }
   | { supported: false; reason: MediaSkipReason; maxMb?: number; mimeType: string };
 
@@ -61,13 +61,13 @@ const EXT_SPECS: Record<string, MediaSpec> = {
   '.txt': DOC_MIME_SPECS['text/plain']!,
 };
 
-export function cleanMime(rawMime?: string | null): string {
+function cleanMime(rawMime?: string | null): string {
   const base = (rawMime ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
   if (base === 'image/jpg') return 'image/jpeg';
   return base;
 }
 
-export function fileExtension(fileName?: string | null): string | null {
+function fileExtension(fileName?: string | null): string | null {
   const name = fileName?.trim();
   if (!name) return null;
   const dot = name.lastIndexOf('.');
@@ -131,7 +131,7 @@ export function isMediaAttachmentKind(kind: MessageKind): boolean {
   return kind === 'image' || kind === 'document';
 }
 
-export interface DecodedTextMedia {
+interface DecodedTextMedia {
   corrupted: boolean;
   text: string;
   truncated: boolean;

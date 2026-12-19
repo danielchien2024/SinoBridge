@@ -856,7 +856,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal(other2.store.getMessageByWaId(gB, 'pred_m2')?.transcriptStatus, 'done');
 
     // 3. Unpriced transcribe model (budget_config_error) must stop drainQueue immediately without looping.
-    const bad = setup({}, new BudgetLedger(':memory:', {}));
+    const bad = setup({}, new BudgetLedger(':memory:', { pricing: {} }));
     bad.wa.audios.set('bad_ref_1', { bytes: new Uint8Array([5, 6]), mimeType: 'audio/ogg' });
     bad.wa.audios.set('bad_ref_2', { bytes: new Uint8Array([7, 8]), mimeType: 'audio/ogg' });
     await bad.engine.onMessage(groupMsg(bad.groupId, { messageId: 'bad_a1', kind: 'audio', audio: { seconds: 8, mimeType: 'audio/ogg', mediaRef: 'bad_ref_1' } }));
@@ -1970,14 +1970,19 @@ describe('Phase 4 contextual memory', () => {
     assert.equal(wa.sent.length, 0);
     assert.equal(llm.respondCalls.length, 0);
 
-    // 2. Captionless forwarded document in dm_ice -> deterministic pt notice, 0 tokens, NO memory activation.
-    const docRes = await engine.onMessage(dmIce('dm_doc', { kind: 'document', text: undefined, isForwarded: true }));
+    // 2. Captionless forwarded unsupported format (.zip) in dm_ice -> deterministic pt notice, 0 tokens, NO memory activation.
+    const docRes = await engine.onMessage(dmIce('dm_zip', {
+      kind: 'document',
+      text: undefined,
+      isForwarded: true,
+      media: { mimeType: 'application/zip', fileName: 'backup.zip', fileBytes: 4096, skipReason: 'unsupported_format' },
+    }));
     assert.equal(docRes.status, 'replied');
     if (docRes.status === 'replied') {
       assert.equal(docRes.costMicros, 0);
       assert.equal(store.getRequest(docRes.requestId)?.statusReason, 'unsupported_media');
     }
-    assert.match(wa.sent.at(-1)!.text, /texto, áudio, imagens e documentos|não leio vídeos/i);
+    assert.match(wa.sent.at(-1)!.text, /não leio vídeos ou outros formatos/i);
     assert.equal(llm.respondCalls.length, 0);
     await engine.memory.idle();
     assert.equal(store.memory('ice:5511999992222'), null);
@@ -1995,9 +2000,16 @@ describe('Phase 4 contextual memory', () => {
     await engine.memory.idle();
     assert.equal(store.memory(groupId), null);
 
-    // 4. findPreviousRelevant skips captionless image and targets previous text.
+    // 4. findPreviousRelevant skips captionless video and unsupported document format, targeting previous text.
     await engine.onMessage(groupMsg(groupId, { messageId: 'g_prev_txt', text: 'Fatura enviada hoje.', timestamp: clock.now() + 4000 }));
-    await engine.onMessage(groupMsg(groupId, { messageId: 'g_prev_img', kind: 'image', text: undefined, timestamp: clock.now() + 5000 }));
+    await engine.onMessage(groupMsg(groupId, { messageId: 'g_prev_vid', kind: 'video', text: undefined, timestamp: clock.now() + 5000 }));
+    await engine.onMessage(groupMsg(groupId, {
+      messageId: 'g_prev_zip',
+      kind: 'document',
+      text: undefined,
+      media: { mimeType: 'application/zip', fileName: 'anexo.zip', fileBytes: 1024, skipReason: 'unsupported_format' },
+      timestamp: clock.now() + 6000,
+    }));
 
     const prevExplain = await engine.onMessage(groupMsg(groupId, {
       messageId: 'g_lone_prev', sender: { jid: '5511999991111@s.whatsapp.net' }, text: '@SinoBridge', timestamp: clock.now() + 7000,
@@ -2005,10 +2017,10 @@ describe('Phase 4 contextual memory', () => {
     assert.equal(prevExplain.status, 'replied');
     assert.equal(llm.respondCalls.at(-1)?.targets[0]?.waId, 'g_prev_txt');
 
-    // Image WITH caption still goes to Gemini normally.
-    const capImg = await engine.onMessage(dmIce('dm_img_cap', { kind: 'image', text: '这个报价单对吗？', isForwarded: true }));
-    assert.equal(capImg.status, 'replied');
-    assert.equal(llm.respondCalls.at(-1)?.targets[0]?.waId, 'dm_img_cap');
+    // Unsupported media WITH caption still goes to Gemini normally.
+    const capVid = await engine.onMessage(dmIce('dm_vid_cap', { kind: 'video', text: '这个视频发错了吗？', isForwarded: true }));
+    assert.equal(capVid.status, 'replied');
+    assert.equal(llm.respondCalls.at(-1)?.targets[0]?.waId, 'dm_vid_cap');
     await engine.memory.idle();
   });
 

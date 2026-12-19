@@ -26,7 +26,7 @@ import { initialMediaMeta, MediaExtractor, mergeExtractedContext } from './media
 import { type Clock, type LlmPort, type Logger, type RespondOutput, type WhatsAppPort } from './ports.ts';
 import { Transcriber } from './transcriber.ts';
 
-export type MessageOutcome =
+type MessageOutcome =
   | { status: 'ignored'; reason: string }
   | { status: 'duplicate'; messageId: number }
   | { status: 'stored_silent'; messageId: number }
@@ -36,7 +36,7 @@ export type MessageOutcome =
   | { status: 'replied'; requestId: number; responseWaId: string; responseLang: Lang; sources: number[]; costMicros: number }
   | { status: 'failed'; requestId: number; reason: string };
 
-export interface RecoveryReport {
+interface RecoveryReport {
   staleReservationsSettled: number;
   staleTranscriptsRequeued: number;
   staleMediaRequeued: number;

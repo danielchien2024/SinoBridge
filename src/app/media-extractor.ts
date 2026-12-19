@@ -19,11 +19,11 @@ import { MediaTooLargeError, type Clock, type LlmPort, type Logger, type MediaSe
 
 const EXTRACT_MAX_OUTPUT_TOKENS = 2048;
 const SELECT_MAX_OUTPUT_TOKENS = 256;
-export const MAX_CONTEXTUAL_MEDIA_SELECT = 3;
+const MAX_CONTEXTUAL_MEDIA_SELECT = 3;
 export const PENDING_MEDIA_WINDOW_MS = 72 * 60 * 60 * 1000;
 const MAX_SELECTION_CANDIDATES = 12;
 
-export interface ExtractAttemptResult {
+interface ExtractAttemptResult {
   message: StoredMessage | null;
   status: 'done' | 'skipped' | 'deferred_budget' | 'unauthorized' | 'failed' | 'unavailable';
   reason?: string;
@@ -33,7 +33,7 @@ export interface ExtractAttemptResult {
   budgetReason?: BudgetDenyReason;
 }
 
-export interface TargetMediaSummary {
+interface TargetMediaSummary {
   targets: StoredMessage[];
   extractedIds: number[];
   tooLargeMaxMb: number | null;
@@ -43,7 +43,7 @@ export interface TargetMediaSummary {
   budgetDenied?: BudgetDenyReason;
 }
 
-export interface ContextualMediaResult {
+interface ContextualMediaResult {
   status: 'ok' | 'unauthorized' | 'budget_denied';
   budgetReason?: BudgetDenyReason;
   updatedMessages: StoredMessage[];
@@ -52,7 +52,7 @@ export interface ContextualMediaResult {
 
 const PERMANENT_DOWNLOAD_RE = /\b(403|404|410)\b|gone|expired|not found|empty media key|invalid media|bad decrypt|decrypt|mac mismatch|corrupt/i;
 
-export interface InitialMediaMeta {
+interface InitialMediaMeta {
   mediaRef: string | null;
   mediaMime: string | null;
   mediaName: string | null;

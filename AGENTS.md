@@ -17,7 +17,7 @@ SinoBridge: intérprete conversacional bilíngue pt-BR ⇄ zh-Hans com memória 
 - **Arquitetura:** `src/domain` é código puro, sem I/O. Persistência em `src/memory`, controle de gastos em `src/budget`, portas e casos de uso em `src/app`, utilidades operacionais em `src/ops`. Adaptadores externos (`whatsapp/`, `ai/`) implementam apenas as portas de `src/app/ports.ts`.
 - **Idioma:** código, identificadores e commits em inglês; documentação e textos para o usuário em pt-BR (e respostas bilíngues pt-BR/zh-Hans quando aplicável).
 - **Commits:** Conventional Commits (`feat:`, `fix:`, `docs:`, `chore:`…), pequenos e focados.
-- **Testes:** `node:test` em `test/**/*.test.ts`. Todo caso de uso deve ter teste com fakes, sem rede.
+- **Testes:** `node:test` em `test/**/*.test.ts`. Todo caso de uso deve ter teste determinístico com fakes, sem rede e sem esperas artificiais por tempo fixo.
 - **Logs:** JSON estruturado; **nunca** registrar o conteúdo das mensagens, legendas, nomes de arquivo, extrações ou transcrições, exceto com `LOG_MESSAGE_CONTENT=true`.
 - **Dados:** tudo em `DATA_DIR` (padrão `%LOCALAPPDATA%\SinoBridge` no Windows e `~/.local/share/sinobridge` no Linux), fora do Git e do OneDrive. Notas permanentes do revisor ficam versionadas em [docs/revisor.md](docs/revisor.md); `.scratch/` é estritamente para arquivos temporários ignorados pelo Git.
 

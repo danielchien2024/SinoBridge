@@ -8,7 +8,7 @@ import type { Store } from '../memory/store.ts';
 import { callPaid, type PaidWork } from './paid-call.ts';
 import { type Clock, type LlmPort, type Logger, type WhatsAppPort } from './ports.ts';
 
-export interface TranscribeAttemptResult {
+interface TranscribeAttemptResult {
   message: StoredMessage | null;
   status: 'done' | 'deferred_budget' | 'unauthorized' | 'failed' | 'unavailable';
   budgetReason?: BudgetDenyReason;

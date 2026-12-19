@@ -8,7 +8,7 @@ const CONTENT_KEYS = new Set([
   'extract', 'mediaExtract', 'fileName', 'mediaName', 'caption',
 ]);
 
-export interface LoggerOptions {
+interface LoggerOptions {
   level: LogLevel;
   logMessageContent: boolean;
   clock?: Clock;

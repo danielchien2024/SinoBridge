@@ -12,7 +12,7 @@ export interface ResolvedPerson {
   phone: string | null;
 }
 
-export type GroupAccess =
+type GroupAccess =
   | { status: 'authorized'; authorizers: string[] }
   | { status: 'unauthorized' }
   | { status: 'uncertain'; reason: 'metadata_unavailable' | 'no_participants' | 'unresolved_identities' };

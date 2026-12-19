@@ -4,11 +4,11 @@ import { costMicros, priceFor, PRICING, usdToMicros, type PriceTable, type Token
 
 const billingDate = new Intl.DateTimeFormat('sv-SE', { timeZone: 'America/Los_Angeles', dateStyle: 'short' });
 
-export const DEFAULT_MONTHLY_BUDGET_USD = 100;
+const DEFAULT_MONTHLY_BUDGET_USD = 100;
 
 export type BudgetDenyReason = 'monthly_limit';
 
-export interface BudgetSnapshot {
+interface BudgetSnapshot {
   month: string;
   monthSpentMicros: number;
   /** Monthly ceiling in micro-dollars (0 means tracking only, no blocking). */
@@ -18,7 +18,7 @@ export interface BudgetSnapshot {
   activeReservations: number;
 }
 
-export interface BudgetLedgerOptions {
+interface BudgetLedgerOptions {
   pricing?: PriceTable;
   monthlyBudgetUsd?: number;
 }
@@ -48,13 +48,7 @@ export class BudgetLedger {
   private readonly pricing: PriceTable;
   private readonly monthlyLimitMicros: number;
 
-  constructor(file: string, pricingOrOpts: PriceTable | BudgetLedgerOptions = PRICING) {
-    const isOpts =
-      typeof pricingOrOpts === 'object' &&
-      pricingOrOpts !== null &&
-      ('pricing' in pricingOrOpts || 'monthlyBudgetUsd' in pricingOrOpts) &&
-      !Object.values(pricingOrOpts).some((v) => typeof v === 'object' && v !== null && 'inputPerMTok' in v);
-    const opts = isOpts ? (pricingOrOpts as BudgetLedgerOptions) : { pricing: pricingOrOpts as PriceTable };
+  constructor(file: string, opts: BudgetLedgerOptions = {}) {
     this.pricing = opts.pricing ?? PRICING;
     const budgetUsd = opts.monthlyBudgetUsd ?? DEFAULT_MONTHLY_BUDGET_USD;
     this.monthlyLimitMicros = budgetUsd > 0 ? usdToMicros(budgetUsd) : 0;

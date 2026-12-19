@@ -121,29 +121,10 @@ describe('Stage 1 media extraction & contextual selection (offline)', () => {
     assert.equal(corrupt.corrupted, true);
   });
 
-  it('rejects oversized files via metadata with 0 downloads and handles .xlsx/.docx generic MIME, .csv truncation, SHA-256 cache, and caption+extract preservation', async () => {
+  it('handles on-demand .xlsx/.docx generic MIME, .csv truncation, caption+extract preservation, and log privacy', async () => {
     const { engine, wa, llm, store, clock, sink, groupId } = setupMedia();
 
-    // 1. Oversized image (7 MB) and oversized PDF (13 MB) rejected deterministically WITHOUT downloading!
-    const rBigImg = await engine.onMessage(dmIceMsg('big_img', {
-      kind: 'image',
-      media: { mimeType: 'image/jpeg', fileBytes: 7 * 1024 * 1024, mediaRef: 'should_never_download_img' },
-      timestamp: clock.now(),
-    }));
-    assert.equal(rBigImg.status, 'replied');
-    assert.match(wa.sent.at(-1)!.text, /6 MB/);
-    const rBigPdf = await engine.onMessage(dmIceMsg('big_pdf', {
-      kind: 'document',
-      media: { mimeType: 'application/pdf', fileName: 'Catalogo_Gigante.pdf', fileBytes: 13 * 1024 * 1024, mediaRef: 'should_never_download_pdf' },
-      timestamp: clock.now() + 1000,
-    }));
-    assert.equal(rBigPdf.status, 'replied');
-    assert.match(wa.sent.at(-1)!.text, /12 MB/);
-    assert.equal(wa.mediaDownloadCalls, 0, 'oversized files must never be downloaded');
-    assert.equal(llm.extractMediaCalls.length, 0);
-    assert.equal(llm.respondCalls.length, 0);
-
-    // 2. Group arrival: 0 passive downloads; fileName + caption indexed in FTS BEFORE opening!
+    // 1. Group arrival: 0 passive downloads; fileName + caption indexed in FTS BEFORE opening!
     const xlsxBytes = new Uint8Array([80, 75, 3, 4, 1, 2, 3]);
     wa.mediaFiles.set('ref_xlsx', { bytes: xlsxBytes, mimeType: 'application/octet-stream' });
     const silentXlsx = await engine.onMessage(grpMsg(groupId, {
@@ -159,7 +140,7 @@ describe('Stage 1 media extraction & contextual selection (offline)', () => {
     assert.equal(ftsBefore[0]?.waId, 'g_xlsx', 'unopened document fileName must be searchable via FTS');
     assert.equal(store.getMessageByWaId(groupId, 'g_xlsx')?.mediaStatus, 'none');
 
-    // 3. Lone @ICEstente right after the document extracts it directly via gemini-4-neon with normalized OOXML MIME!
+    // 2. Lone @ICEstente right after the document extracts it directly via gemini-4-neon with normalized OOXML MIME!
     llm.onExtractMedia = async () => ({
       extract: 'Tipo: Planilha XLSX\nValores/Itens: Frete marítimo US$ 4.850 · Embarque 28/12',
       usage: { inputTokens: 1200, outputTokens: 150, thoughtsTokens: 40 },
@@ -193,7 +174,7 @@ describe('Stage 1 media extraction & contextual selection (offline)', () => {
     assert.equal(memMsg?.text, 'Tabela revisada do despacho');
     assert.ok(memMsg?.mediaExtract?.includes('US$ 4.850'));
 
-    // 4. .docx with generic application/octet-stream normalizes MIME to official OOXML Word MIME on neon!
+    // 3. .docx with generic application/octet-stream normalizes MIME to official OOXML Word MIME on neon!
     const docxBytes = new Uint8Array([80, 75, 3, 4, 9, 8, 7]);
     wa.mediaFiles.set('ref_docx', { bytes: docxBytes, mimeType: 'application/octet-stream' });
     const rDocx = await engine.onMessage(dmIceMsg('dm_docx', {
@@ -209,21 +190,7 @@ describe('Stage 1 media extraction & contextual selection (offline)', () => {
       'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
     );
 
-    // 5. SHA-256 cache reuse at 0 cost when identical bytes are sent again!
-    wa.mediaFiles.set('ref_xlsx_dup', { bytes: xlsxBytes, mimeType: 'application/octet-stream' });
-    const callsBeforeDup = llm.extractMediaCalls.length;
-    const rDup = await engine.onMessage(dmIceMsg('dm_xlsx_dup', {
-      kind: 'document',
-      isForwarded: true,
-      media: { mimeType: 'application/octet-stream', fileName: 'Copia.xlsx', fileBytes: xlsxBytes.byteLength, mediaRef: 'ref_xlsx_dup' },
-      timestamp: clock.now() + 4000,
-    }));
-    assert.equal(rDup.status, 'replied');
-    assert.equal(llm.extractMediaCalls.length, callsBeforeDup, 'identical SHA-256 bytes must reuse extraction at 0 LLM cost');
-    assert.equal(store.getMessageByWaId(ICE, 'dm_xlsx_dup')?.mediaRef, null);
-    assert.ok(store.getMessageByWaId(ICE, 'dm_xlsx_dup')?.mediaExtract?.includes('US$ 4.850'));
-
-    // 5. .csv sent as truncated UTF-8 textContent (not inlineData) to gemini-4-neon.
+    // 4. .csv sent as truncated UTF-8 textContent (not inlineData) to gemini-4-neon.
     const bigCsv = Array.from({ length: 800 }, (_, i) => `SKU-${i + 1},Produto ${i + 1},${(i + 1) * 10}`).join('\n');
     const csvBytes = new TextEncoder().encode(bigCsv);
     wa.mediaFiles.set('ref_csv', { bytes: csvBytes, mimeType: 'application/octet-stream' });
@@ -241,7 +208,7 @@ describe('Stage 1 media extraction & contextual selection (offline)', () => {
     assert.equal(csvCall.textTruncated, true);
     assert.ok(csvCall.textContent?.includes('SKU-1'));
 
-    // 6. Privacy check: with LOG_MESSAGE_CONTENT=false, logs must NEVER leak fileName, caption, or extract!
+    // 5. Privacy check: with LOG_MESSAGE_CONTENT=false, logs must NEVER leak fileName, caption, or extract!
     const allLogs = sink.lines.join('\n');
     assert.equal(allLogs.includes('Custos_Embarque_14.xlsx'), false);
     assert.equal(allLogs.includes('Relatorio_Itens.csv'), false);
@@ -341,14 +308,23 @@ describe('Stage 1 media extraction & contextual selection (offline)', () => {
     wa.mediaFiles.set('conc_2', { bytes: new Uint8Array([20, 21]), mimeType: 'image/jpeg' });
     let active = 0;
     let maxActive = 0;
+    let firstEntered!: () => void;
+    const onFirstEntered = new Promise<void>((r) => { firstEntered = r; });
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((r) => { releaseFirst = r; });
+    let callCount = 0;
     llm.onExtractMedia = async () => {
+      const idx = ++callCount;
       active++;
       maxActive = Math.max(maxActive, active);
-      await new Promise((r) => setTimeout(r, 25));
+      if (idx === 1) {
+        firstEntered();
+        await firstGate;
+      }
       active--;
       return { extract: 'Tipo: Foto\nResumo: OK', usage: { inputTokens: 300, outputTokens: 40 } };
     };
-    const [c1, c2] = await Promise.all([
+    const both = Promise.all([
       engine.onMessage(grpMsg(groupId, {
         messageId: 'c_img_1', sender: { jid: AUTH }, kind: 'image', text: '@ICEstente',
         media: { mimeType: 'image/jpeg', fileBytes: 2, mediaRef: 'conc_1' }, timestamp: clock.now() + 6000,
@@ -358,6 +334,11 @@ describe('Stage 1 media extraction & contextual selection (offline)', () => {
         media: { mimeType: 'image/jpeg', fileBytes: 2, mediaRef: 'conc_2' }, timestamp: clock.now() + 6000,
       })),
     ]);
+    await onFirstEntered;
+    await new Promise<void>((r) => setImmediate(r));
+    assert.equal(active, 1, 'second extraction must wait while slot is held');
+    releaseFirst();
+    const [c1, c2] = await both;
     assert.equal(c1.status, 'replied');
     assert.equal(c2.status, 'replied');
     assert.equal(maxActive, 1, 'at most 1 media download/extraction may run in memory at a time');
@@ -536,6 +517,7 @@ describe('Stage 1 media extraction & contextual selection (offline)', () => {
     // Chat B keeps its own filename/caption and never sees Chat A's filename/caption anywhere.
     const storedA = store.getMessageByWaId(groupId, 'chat_a_pdf')!;
     const storedB = store.getMessageByWaId(otherGroup, 'chat_b_pdf')!;
+    assert.equal(storedB.mediaRef, null, 'media_ref must be cleared on SHA-256 reuse');
     assert.equal(storedB.mediaName, 'Manual_Publico.pdf');
     assert.equal(storedB.text, '@ICEstente Conferir especificação padrão');
     assert.equal(storedB.mediaExtract, 'Tipo: Documento PDF\nResumo: Especificação técnica padrão do lote 42.');
@@ -563,6 +545,16 @@ describe('Stage 1 media extraction & contextual selection (offline)', () => {
   it('limits complementary pending-media lookup to 72h while preserving older unopened files matched by text search', async () => {
     const { engine, wa, llm, store, clock, groupId } = setupMedia({ HISTORY_WINDOW_MESSAGES: '10' });
     const t0 = clock.now();
+    const fillMessages = async (prefix: string) => {
+      for (let i = 1; i <= 12; i++) {
+        await engine.onMessage(grpMsg(groupId, {
+          messageId: `${prefix}_${i}`,
+          senderName: 'Ana',
+          text: `Conversa rotineira ${prefix} ${i}`,
+          timestamp: clock.now() - (15 - i) * 1000,
+        }));
+      }
+    };
 
     // 1. Old unopened PDF stored at t0 (outside 72h later).
     const oldPdfBytes = new Uint8Array([37, 80, 68, 70, 77, 1]);
@@ -579,16 +571,9 @@ describe('Stage 1 media extraction & contextual selection (offline)', () => {
 
     // Advance 72h + 1 minute (> 72h window) and push g_old_pdf outside the 10-message recent window.
     clock.advance(PENDING_MEDIA_WINDOW_MS + 60_000);
-    for (let i = 1; i <= 12; i++) {
-      await engine.onMessage(grpMsg(groupId, {
-        messageId: `g_fill_${i}`,
-        senderName: 'Ana',
-        text: `Conversa rotineira numero ${i}`,
-        timestamp: clock.now() - (15 - i) * 1000,
-      }));
-    }
+    await fillMessages('g_fill1');
 
-    // 2. Unrelated question in group -> old file is >72h and not in context/FTS -> 0 selectMedia calls!
+    // 2. Unrelated questions in group and dm_ice -> 0 selectMedia calls!
     const rGrpUnrelated = await engine.onMessage(grpMsg(groupId, {
       messageId: 'g_ask_unrelated',
       sender: { jid: AUTH, phone: '5511999991111' },
@@ -599,7 +584,6 @@ describe('Stage 1 media extraction & contextual selection (offline)', () => {
     assert.equal(rGrpUnrelated.status, 'replied');
     assert.equal(llm.selectMediaCalls.length, 0, 'must not call selectMedia when only unopened files are >72h and unmatched');
 
-    // 3. Unrelated question in dm_ice -> group old file is >72h and not in context/FTS -> 0 selectMedia calls!
     const rDmUnrelated = await engine.onMessage(dmIceMsg('dm_ask_unrelated', {
       text: 'Qual horario combinamos para o almoco?',
       timestamp: clock.now() + 1000,
@@ -607,7 +591,7 @@ describe('Stage 1 media extraction & contextual selection (offline)', () => {
     assert.equal(rDmUnrelated.status, 'replied');
     assert.equal(llm.selectMediaCalls.length, 0, 'dm_ice must not call selectMedia for >72h unmatched group files');
 
-    // 4. Add 12 recent (<72h) unopened images so complementary lookup is full, then ask about the OLD file by filename/caption:
+    // 3. Add 12 recent (<72h) unopened images so complementary lookup is full, then ask about the OLD file by filename/caption:
     //    text search brings g_old_pdf into context and it MUST survive candidate truncation!
     for (let i = 1; i <= 12; i++) {
       wa.mediaFiles.set(`ref_recent_${i}`, { bytes: new Uint8Array([0xff, 0xd8, i]), mimeType: 'image/jpeg' });
@@ -641,8 +625,7 @@ describe('Stage 1 media extraction & contextual selection (offline)', () => {
     assert.equal(store.getMessage(oldPdfId)?.mediaStatus, 'done');
     assert.ok(llm.respondCalls.at(-1)!.context.some((m) => m.id === oldPdfId && m.mediaExtract?.includes('Container X99')));
 
-    // 5. Same preservation check in group via text search (for another >72h unopened file matched by caption/type/sender),
-    //    plus a file within 72h (71h old) that IS still eligible via complementary lookup even outside recent 10!
+    // 4. Same preservation check in group via text search (for another >72h unopened file matched by caption).
     const oldCsvBytes = new TextEncoder().encode('item,preco\nB,500');
     wa.mediaFiles.set('ref_old_csv', { bytes: oldCsvBytes, mimeType: 'text/csv' });
     await engine.onMessage(grpMsg(groupId, {
@@ -655,18 +638,9 @@ describe('Stage 1 media extraction & contextual selection (offline)', () => {
     }));
     const oldCsvId = store.getMessageByWaId(groupId, 'g_old_csv')!.id;
 
-    // Advance 72h + 1 minute so the 12 images and g_old_csv are now >72h old, and push them outside recent 10.
     clock.advance(PENDING_MEDIA_WINDOW_MS + 60_000);
-    for (let i = 1; i <= 12; i++) {
-      await engine.onMessage(grpMsg(groupId, {
-        messageId: `g_fill2_${i}`,
-        senderName: 'Ana',
-        text: `Mensagem recente ciclo dois ${i}`,
-        timestamp: clock.now() - (15 - i) * 1000,
-      }));
-    }
+    await fillMessages('g_fill2');
 
-    // Unrelated group ask -> 0 selectMedia calls again!
     const selCallsBefore = llm.selectMediaCalls.length;
     await engine.onMessage(grpMsg(groupId, {
       messageId: 'g_ask_unrelated_2',
@@ -676,7 +650,6 @@ describe('Stage 1 media extraction & contextual selection (offline)', () => {
     }));
     assert.equal(llm.selectMediaCalls.length, selCallsBefore);
 
-    // Group ask matching caption -> text search recovers g_old_csv into selectMedia candidates!
     llm.onSelectMedia = async (input) => {
       assert.deepEqual(input.candidates.map((c) => c.id), [oldCsvId]);
       return { selectedIds: [oldCsvId], usage: { inputTokens: 150, outputTokens: 15 } };
@@ -691,7 +664,7 @@ describe('Stage 1 media extraction & contextual selection (offline)', () => {
     assert.equal(llm.selectMediaCalls.length, selCallsBefore + 1);
     assert.equal(store.getMessage(oldCsvId)?.mediaStatus, 'done');
 
-    // 6. Unopened file within 72h (71h old) and outside recent 10 messages IS still picked up by complementary lookup.
+    // 5. Unopened file within 72h (71h old) and outside recent 10 messages IS still picked up by complementary lookup.
     wa.mediaFiles.set('ref_within_72h', { bytes: new Uint8Array([0xff, 0xd8, 99]), mimeType: 'image/jpeg' });
     await engine.onMessage(grpMsg(groupId, {
       messageId: 'g_img_71h',
@@ -702,14 +675,8 @@ describe('Stage 1 media extraction & contextual selection (offline)', () => {
     }));
     const img71hId = store.getMessageByWaId(groupId, 'g_img_71h')!.id;
     clock.advance(71 * 60 * 60 * 1000);
-    for (let i = 1; i <= 12; i++) {
-      await engine.onMessage(grpMsg(groupId, {
-        messageId: `g_fill3_${i}`,
-        senderName: 'Ana',
-        text: `Ciclo tres mensagem ${i}`,
-        timestamp: clock.now() - (15 - i) * 1000,
-      }));
-    }
+    await fillMessages('g_fill3');
+
     llm.onSelectMedia = async (input) => {
       assert.deepEqual(input.candidates.map((c) => c.id), [img71hId]);
       return { selectedIds: [], usage: { inputTokens: 150, outputTokens: 15 } };
@@ -723,10 +690,27 @@ describe('Stage 1 media extraction & contextual selection (offline)', () => {
     assert.equal(llm.selectMediaCalls.length, selCallsBefore + 2);
   });
 
-  it('aborts download and skips oversized media when metadata omits or understates file size', async () => {
+  it('rejects oversized media via metadata with 0 downloads and aborts downloads when size is omitted or understated', async () => {
     const { engine, wa, llm, store, clock, groupId } = setupMedia();
 
-    // Image with omitted fileBytes and PDF with understated fileBytes (1 KB reported, 13 MB real).
+    // 1. Metadata already exceeds 6 MB (image) / 12 MB (PDF) -> rejected with 0 downloads and 0 LLM calls.
+    const rBigImg = await engine.onMessage(dmIceMsg('big_img', {
+      kind: 'image',
+      media: { mimeType: 'image/jpeg', fileBytes: 7 * 1024 * 1024, mediaRef: 'should_never_download_img' },
+      timestamp: clock.now(),
+    }));
+    assert.equal(rBigImg.status, 'replied');
+    assert.match(wa.sent.at(-1)!.text, /6 MB/);
+    const rBigPdf = await engine.onMessage(dmIceMsg('big_pdf', {
+      kind: 'document',
+      media: { mimeType: 'application/pdf', fileName: 'Catalogo_Gigante.pdf', fileBytes: 13 * 1024 * 1024, mediaRef: 'should_never_download_pdf' },
+      timestamp: clock.now() + 1000,
+    }));
+    assert.equal(rBigPdf.status, 'replied');
+    assert.match(wa.sent.at(-1)!.text, /12 MB/);
+    assert.equal(wa.mediaDownloadCalls, 0, 'metadata-oversized files must never be downloaded');
+
+    // 2. Omitted fileBytes (image > 6 MB) and understated fileBytes (1 KB reported, > 12 MB PDF real) -> aborted & skipped.
     wa.mediaFiles.set('ref_unreported_img', { bytes: new Uint8Array(MAX_IMAGE_BYTES + 1024), mimeType: 'image/jpeg' });
     wa.mediaFiles.set('ref_understated_pdf', { bytes: new Uint8Array(MAX_DOCUMENT_BYTES + 2048), mimeType: 'application/pdf' });
 
@@ -734,13 +718,13 @@ describe('Stage 1 media extraction & contextual selection (offline)', () => {
       messageId: 'g_img_no_size',
       kind: 'image',
       media: { mimeType: 'image/jpeg', mediaRef: 'ref_unreported_img' },
-      timestamp: clock.now(),
+      timestamp: clock.now() + 2000,
     }));
     await engine.onMessage(grpMsg(groupId, {
       messageId: 'g_pdf_small_meta',
       kind: 'document',
       media: { mimeType: 'application/pdf', fileName: 'Catalogo.pdf', fileBytes: 1024, mediaRef: 'ref_understated_pdf' },
-      timestamp: clock.now() + 1000,
+      timestamp: clock.now() + 3000,
     }));
 
     const rImg = await engine.onMessage(grpMsg(groupId, {
@@ -748,7 +732,7 @@ describe('Stage 1 media extraction & contextual selection (offline)', () => {
       sender: { jid: AUTH, phone: '5511999991111' },
       text: '@ICEstente',
       quoted: { messageId: 'g_img_no_size' },
-      timestamp: clock.now() + 2000,
+      timestamp: clock.now() + 4000,
     }));
     assert.equal(rImg.status, 'replied');
     assert.match(wa.sent.at(-1)!.text, /6 MB/);
@@ -762,7 +746,7 @@ describe('Stage 1 media extraction & contextual selection (offline)', () => {
       sender: { jid: AUTH, phone: '5511999991111' },
       text: '@ICEstente',
       quoted: { messageId: 'g_pdf_small_meta' },
-      timestamp: clock.now() + 3000,
+      timestamp: clock.now() + 5000,
     }));
     assert.equal(rPdf.status, 'replied');
     assert.match(wa.sent.at(-1)!.text, /12 MB/);
@@ -773,14 +757,14 @@ describe('Stage 1 media extraction & contextual selection (offline)', () => {
     assert.equal(llm.extractMediaCalls.length, 0);
     assert.equal(llm.respondCalls.length, 0);
 
-    // Repeating quote on the already-skipped PDF performs 0 extra downloads and still replies with 12 MB cap!
+    // 3. Repeating quote on the already-skipped PDF performs 0 extra downloads and still replies with 12 MB cap.
     const downloadsBefore = wa.mediaDownloadCalls;
     const rPdfAgain = await engine.onMessage(grpMsg(groupId, {
       messageId: 'q_pdf_small_meta_2',
       sender: { jid: AUTH, phone: '5511999991111' },
       text: '@ICEstente',
       quoted: { messageId: 'g_pdf_small_meta' },
-      timestamp: clock.now() + 4000,
+      timestamp: clock.now() + 6000,
     }));
     assert.equal(rPdfAgain.status, 'replied');
     assert.match(wa.sent.at(-1)!.text, /12 MB/);

@@ -34,9 +34,9 @@ import {
   normalizeMessage,
 } from './normalize.ts';
 
-export type ConnectionPhase = 'idle' | 'connecting' | 'qr' | 'open' | 'reconnecting' | 'logged_out' | 'stopped';
+type ConnectionPhase = 'idle' | 'connecting' | 'qr' | 'open' | 'reconnecting' | 'logged_out' | 'stopped';
 
-export interface BaileysEngineHooks {
+interface BaileysEngineHooks {
   onMessage(msg: InboundMessage): Promise<unknown>;
   onCall(call: InboundCall): Promise<unknown>;
   onParticipantsChanged(chatId: string, change?: ParticipantChange): Promise<unknown>;
@@ -68,14 +68,14 @@ export interface BaileysSocketLike {
   updateMediaMessage(msg: WAMessage): Promise<WAMessage>;
 }
 
-export type MediaDownloadResult = Buffer | Uint8Array | AsyncIterable<Uint8Array>;
-export type MediaDownloader = (
+type MediaDownloadResult = Buffer | Uint8Array | AsyncIterable<Uint8Array>;
+type MediaDownloader = (
   msg: WAMessage,
   sock: BaileysSocketLike,
   opts?: { signal?: AbortSignal },
 ) => Promise<MediaDownloadResult>;
 
-export interface BaileysAdapterOptions {
+interface BaileysAdapterOptions {
   config: Config;
   store: Store;
   log: Logger;

@@ -5,7 +5,7 @@ import type { PersonRef, StoredMessage } from '../domain/types.ts';
 import type { ChatRow, ChatStatus, ResolvedIdentity, Store } from '../memory/store.ts';
 import type { Clock, Logger, WhatsAppPort } from './ports.ts';
 
-export interface DirectAuthResult {
+interface DirectAuthResult {
   authorized: boolean;
   identity: ResolvedIdentity;
 }

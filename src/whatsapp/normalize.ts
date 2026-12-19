@@ -174,7 +174,7 @@ function toFileBytes(raw: unknown): number | undefined {
  * Serializes only the minimal WhatsApp download pointer (key + essential media metadata, never raw bytes or thumbnails)
  * so pending transcriptions and on-demand extractions survive restarts and retries. Purged to NULL once done.
  */
-export function serializeMediaRef(raw: WAMessage): string | null {
+function serializeMediaRef(raw: WAMessage): string | null {
   const inner = normalizeMessageContent(raw.message);
   if (!inner || !raw.key) return null;
   if (inner.audioMessage) {
@@ -212,8 +212,25 @@ export function deserializeMediaRef(mediaRef: string): WAMessage | null {
   }
 }
 
-export const serializeAudioMediaRef = serializeMediaRef;
-export const deserializeAudioMediaRef = deserializeMediaRef;
+function buildMediaInfo(
+  raw: WAMessage,
+  kind: 'image' | 'document',
+  attachment: { mimetype?: string | null; fileLength?: unknown; fileName?: string | null },
+  mediaRefOverride?: string,
+): MediaInfo {
+  const fileName = kind === 'document' ? attachment.fileName?.trim() || undefined : undefined;
+  const fileBytes = toFileBytes(attachment.fileLength);
+  const decision = classifyMediaAttachment(kind, attachment.mimetype, fileName, fileBytes);
+  const base = {
+    ...(fileName ? { fileName } : {}),
+    ...(fileBytes !== undefined ? { fileBytes } : {}),
+  };
+  if (!decision.supported) {
+    return { mimeType: decision.mimeType, ...base, skipReason: decision.reason };
+  }
+  const ref = mediaRefOverride ?? serializeMediaRef(raw);
+  return { mimeType: decision.spec.mimeType, ...base, ...(ref ? { mediaRef: ref } : {}) };
+}
 
 /**
  * Normalizes a Baileys v7 WAMessage into a transport-agnostic InboundMessage.
@@ -260,45 +277,12 @@ export function normalizeMessage(
     };
   }
 
-  let media: MediaInfo | undefined;
-  if (kind === 'image' && content.imageMessage) {
-    const fileBytes = toFileBytes(content.imageMessage.fileLength);
-    const decision = classifyMediaAttachment('image', content.imageMessage.mimetype, undefined, fileBytes);
-    if (decision.supported) {
-      const ref = opts.mediaRef ?? serializeMediaRef(raw);
-      media = {
-        mimeType: decision.spec.mimeType,
-        ...(fileBytes !== undefined ? { fileBytes } : {}),
-        ...(ref ? { mediaRef: ref } : {}),
-      };
-    } else {
-      media = {
-        mimeType: decision.mimeType,
-        ...(fileBytes !== undefined ? { fileBytes } : {}),
-        skipReason: decision.reason,
-      };
-    }
-  } else if (kind === 'document' && content.documentMessage) {
-    const fileName = content.documentMessage.fileName?.trim() || undefined;
-    const fileBytes = toFileBytes(content.documentMessage.fileLength);
-    const decision = classifyMediaAttachment('document', content.documentMessage.mimetype, fileName, fileBytes);
-    if (decision.supported) {
-      const ref = opts.mediaRef ?? serializeMediaRef(raw);
-      media = {
-        mimeType: decision.spec.mimeType,
-        ...(fileName ? { fileName } : {}),
-        ...(fileBytes !== undefined ? { fileBytes } : {}),
-        ...(ref ? { mediaRef: ref } : {}),
-      };
-    } else {
-      media = {
-        mimeType: decision.mimeType,
-        ...(fileName ? { fileName } : {}),
-        ...(fileBytes !== undefined ? { fileBytes } : {}),
-        skipReason: decision.reason,
-      };
-    }
-  }
+  const media =
+    kind === 'image' && content.imageMessage
+      ? buildMediaInfo(raw, 'image', content.imageMessage, opts.mediaRef)
+      : kind === 'document' && content.documentMessage
+        ? buildMediaInfo(raw, 'document', content.documentMessage, opts.mediaRef)
+        : undefined;
 
   return {
     chatId,
